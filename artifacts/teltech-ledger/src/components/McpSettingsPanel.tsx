@@ -13,10 +13,12 @@ import {
   ChevronDown,
   ChevronRight,
   Zap,
+  BookOpen,
 } from "lucide-react";
 import { toast } from "sonner";
 import { API } from "../lib/api";
 import { confirmDialog } from "./finance-ui";
+import { McpApiLibraryPanel } from "./McpApiLibraryPanel";
 
 interface McpApiKeyRow {
   id: string;
@@ -196,7 +198,7 @@ const MODULE_OPTIONS = [
 ];
 
 export function McpSettingsPanel() {
-  const [activeTab, setActiveTab] = useState<"keys" | "audit">("keys");
+  const [activeTab, setActiveTab] = useState<"keys" | "audit" | "docs">("keys");
   const [keys, setKeys] = useState<McpApiKeyRow[]>([]);
   const [totalTools, setTotalTools] = useState<number>(96);
   const [toolsByScope, setToolsByScope] = useState<Record<string, number>>({});
@@ -468,6 +470,25 @@ export function McpSettingsPanel() {
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab("docs")}
+            style={{
+              padding: "7px 12px",
+              borderRadius: 8,
+              background: activeTab === "docs" ? "hsl(265 85% 62% / 0.2)" : "rgba(255,255,255,0.04)",
+              border: `1px solid ${activeTab === "docs" ? "hsl(265 85% 62% / 0.5)" : "hsl(240 4% 20%)"}`,
+              color: activeTab === "docs" ? "#e9d5ff" : "#a1a1aa",
+              fontSize: 12,
+              fontWeight: 600,
+              cursor: "pointer",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+            }}
+          >
+            <BookOpen size={13} /> Biblioteca API & Payloads
+          </button>
+          <button
+            type="button"
             onClick={() => (activeTab === "keys" ? void loadKeys() : void loadAudit())}
             style={{
               padding: "7px 10px",
@@ -528,7 +549,9 @@ export function McpSettingsPanel() {
         </button>
       </div>
 
-      {activeTab === "keys" ? (
+      {activeTab === "docs" ? (
+        <McpApiLibraryPanel />
+      ) : activeTab === "keys" ? (
         <>
           {/* Newly Generated Token Reveal */}
           {newlyCreatedToken && (

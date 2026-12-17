@@ -36,6 +36,7 @@ import {
 import { normalizeWhatsAppPhone } from "../services/whatsapp-session";
 import { syncAllSubscriptions } from "../services/sales-billing";
 import { listMcpAuditLogs } from "../mcp/audit";
+import { buildFullMcpDocsPayload } from "../mcp/docs";
 import { ALL_MCP_SCOPES, MCP_SCOPE_PRESETS } from "../mcp/types";
 import { ALL_MCP_TOOLS } from "../mcp/server";
 import {
@@ -2929,6 +2930,24 @@ router.get("/mcp-audit", requireAuth, async (req: Request, res: Response) => {
     });
 
     res.json(data);
+  } catch (err) {
+    sendDomainError(res, err);
+  }
+});
+
+// Biblioteca interativa de API & MCP (gerada dinamicamente a partir do catálogo real)
+router.get("/mcp-docs", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const proto = (req.headers["x-forwarded-proto"] as string)?.split(",")[0]?.trim() || req.protocol || "https";
+    const host = req.get("host") || "leadger.teltech.com.br";
+    const origin = `${proto}://${host}`;
+    const payload = buildFullMcpDocsPayload(origin);
+    if (req.query.format === "markdown" || req.query.format === "md") {
+      res.setHeader("Content-Type", "text/markdown; charset=utf-8");
+      res.send(payload.markdownExport);
+      return;
+    }
+    res.json(payload);
   } catch (err) {
     sendDomainError(res, err);
   }

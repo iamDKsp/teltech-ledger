@@ -267,3 +267,26 @@ test("mídia MCP: bloqueia URLs SSRF/HTTP/credenciais e extensões perigosas; pe
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("biblioteca dinâmica de API & MCP (/mcp-docs) gera payloads, boas práticas, webhooks HMAC e markdown para todas as 96 tools", async () => {
+  const { buildFullMcpDocsPayload } = await import("../mcp/docs");
+  const docs = buildFullMcpDocsPayload("https://leadger.teltech.com.br");
+
+  assert.equal(docs.endpoint, "https://leadger.teltech.com.br/api/mcp");
+  assert.equal(docs.totals.tools, docs.tools.length);
+  assert.ok(docs.totals.tools >= 96, `Esperado >= 96 tools, obtido ${docs.totals.tools}`);
+  assert.equal(docs.totals.resources, 6);
+  assert.equal(docs.totals.prompts, 5);
+  assert.ok(docs.bestPractices.length >= 6);
+  assert.ok(docs.webhooks.events.length >= 4);
+  assert.match(docs.museSystemPrompt, /confirmado: false/);
+  assert.match(docs.markdownExport, /Biblioteca Oficial de API & MCP/);
+
+  // Verificar que ferramentas Tier 2 possuem exemplos dry_run (confirmado=false) e confirmado (confirmado=true + idempotency_key)
+  const baixa = docs.tools.find((t) => t.name === "lancamento_baixar");
+  assert.ok(baixa);
+  assert.equal(baixa.riskTier, "tier2_confirmed");
+  assert.equal(baixa.examples.dryRunArgs.confirmado, false);
+  assert.equal(baixa.examples.confirmedArgs?.confirmado, true);
+  assert.ok(typeof baixa.examples.confirmedArgs?.idempotency_key === "string");
+});

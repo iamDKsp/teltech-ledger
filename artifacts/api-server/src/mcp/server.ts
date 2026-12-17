@@ -2,6 +2,7 @@ import { Router, type IRouter, type Request, type Response } from "express";
 import { FinanceDomainError } from "../services/finance-format";
 import { dbMcpAuditStore, summarizeAuditResult } from "./audit";
 import { authenticateMcpBearer, hasToolScope } from "./auth";
+import { buildFullMcpDocsPayload } from "./docs";
 import { dbIdempotencyStore, hashToolRequest } from "./idempotency";
 import { MCP_PROMPTS } from "./prompts";
 import { MCP_RESOURCES } from "./resources";
@@ -513,6 +514,30 @@ export function createMcpRouter(options: McpDispatcherOptions = {}): IRouter {
       promptsCount: (options.prompts ?? MCP_PROMPTS).length,
       modules: byModule,
     });
+  });
+
+  // Documentação dinâmica para agentes / devs (requer Bearer MCP key)
+  router.get("/docs", async (req: Request, res: Response) => {
+    const principal = await authenticateMcpBearer(req.headers.authorization);
+    if (!principal) {
+      res.status(401).json({
+        erro: {
+          codigo: "sem_permissao",
+          mensagem: "Credencial MCP ausente, inválida ou revogada. Envie Authorization: Bearer <token>.",
+          detalhes: null,
+        },
+      });
+      return;
+    }
+    const proto = (req.headers["x-forwarded-proto"] as string)?.split(",")[0]?.trim() || req.protocol || "https";
+    const host = req.get("host") || "leadger.teltech.com.br";
+    const payload = buildFullMcpDocsPayload(`${proto}://${host}`);
+    if (req.query.format === "markdown" || req.query.format === "md") {
+      res.setHeader("Content-Type", "text/markdown; charset=utf-8");
+      res.send(payload.markdownExport);
+      return;
+    }
+    res.json(payload);
   });
 
   // Streamable HTTP GET (endpoint discovery)
