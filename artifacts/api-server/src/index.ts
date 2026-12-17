@@ -13,7 +13,7 @@ if (Number.isNaN(port) || port <= 0) {
   throw new Error(`Invalid PORT value: "${rawPort}"`);
 }
 
-app.listen(port, async (err) => {
+const server = app.listen(port, async (err) => {
   if (err) {
     logger.error({ err }, "Error listening on port");
     process.exit(1);
@@ -52,6 +52,11 @@ app.listen(port, async (err) => {
     logger.error({ err: e }, "Sales billing scheduler startup failed");
   }
 });
+
+// Prevent Node's 5s default keepAliveTimeout from racing with Nginx (65s) and Railway Edge proxy
+server.keepAliveTimeout = 75_000;
+server.headersTimeout = 80_000;
+server.requestTimeout = 120_000;
 
 for (const signal of ["SIGTERM", "SIGINT"] as const) {
   process.once(signal, () => {

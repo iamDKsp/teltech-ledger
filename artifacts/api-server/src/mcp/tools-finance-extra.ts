@@ -2,11 +2,13 @@ import {
   db,
   clientsTable,
   clientSalesTable,
+  columnsTable,
   financialApprovalRulesTable,
   financialBudgetsTable,
   financialCategoriesTable,
   financialSettingsTable,
   financialTransactionsTable,
+  projectsTable,
   saasModulesTable,
   saleItemsTable,
   saleModulesTable,
@@ -25,7 +27,7 @@ import {
 } from "../services/finance-format";
 import { recordFinanceAudit } from "../services/finance-domain";
 import { syncAllSubscriptions } from "../services/sales-billing";
-import { assertScope, buildDryRunResponse, isUuid, requireReason } from "./helpers";
+import { assertScope, buildDryRunResponse, isUuid, normalizeSlug, requireReason, resolveActorUserId, resolveProjectId } from "./helpers";
 import type { McpToolDefinition } from "./types";
 
 const CONFIRM_PROPS = {
@@ -339,7 +341,8 @@ export const FINANCE_EXTRA_TOOLS: McpToolDefinition[] = [
   {
     name: "modulos_saas_gerenciar",
     module: "financeiro",
-    description: "Lista, cria ou edita módulos SaaS do catálogo comercial (nome, descrição, preço padrão e status ativo).",
+    description:
+      "Lista, cria ou edita módulos SaaS de precificação modular (tabela saas_modules, usados dentro de assinaturas). Para produtos/projetos vinculados a clientes, contratos, lançamentos e rentabilidade por produto (PDV, SHARK, etc.), use produtos_gerenciar.",
     requiredScope: "financeiro:ler",
     requiredScopesAny: ["financeiro:ler", "financeiro:escrever"],
     isWrite: true,
@@ -420,16 +423,21 @@ export const FINANCE_EXTRA_TOOLS: McpToolDefinition[] = [
   {
     name: "venda_gerenciar",
     module: "financeiro",
-    description: "Gerencia uma venda/contrato existente: alterar status (ativa/pausada/cancelada/concluída), iniciar mensalidade aguardando entrega ou alterar módulos contratados.",
+    description:
+      "Gerencia uma venda/contrato existente: editar produto/projeto, vendedor, título ou observações (acao='editar'), alterar status (ativa/pausada/cancelada/concluída), iniciar mensalidade aguardando entrega ou alterar módulos contratados.",
     requiredScope: "financeiro:escrever",
     isWrite: true,
     requiresConfirmation: true,
     inputSchema: {
       type: "object",
       properties: {
-        acao: { type: "string", enum: ["alterar_status", "iniciar_item", "atualizar_modulos"], description: "Operação sobre a venda." },
-        venda_id: { type: "string", description: "UUID da venda (para alterar_status)." },
+        acao: { type: "string", enum: ["editar", "alterar_status", "iniciar_item", "atualizar_modulos"], description: "Operação sobre a venda." },
+        venda_id: { type: "string", description: "UUID da venda (para editar ou alterar_status)." },
         item_id: { type: "string", description: "UUID do sale_item de mensalidade (para iniciar_item ou atualizar_modulos)." },
+        produto: { type: "string", description: "UUID, nome ou slug do produto/projeto (para acao='editar')." },
+        responsavel_id: { type: "string", description: "UUID do vendedor (team_members.id) para acao='editar'." },
+        titulo: { type: "string", description: "Novo título do contrato (para acao='editar')." },
+        observacoes: { type: "string", description: "Novas observações do contrato (para acao='editar')." },
         status: { type: "string", enum: ["active", "paused", "cancelled", "completed"], description: "Novo status da venda." },
         data_inicio: { type: "string", description: "Data YYYY-MM-DD do início da cobrança (iniciar_item / vigência de módulos)." },
         modulos: {
@@ -452,6 +460,61 @@ export const FINANCE_EXTRA_TOOLS: McpToolDefinition[] = [
     async execute(args, ctx) {
       const wsId = ctx.principal.workspaceId;
       const acao = String(args.acao);
+
+      if (acao === "editar") {
+        if (!isUuid(args.venda_id)) throw new FinanceDomainError("validacao", "Informe 'venda_id' UUID válido.");
+        const [sale] = await db.select().from(clientSalesTable).where(and(eq(clientSalesTable.id, args.venda_id), eq(clientSalesTable.workspaceId, wsId))).limit(1);
+        if (!sale) throw new FinanceDomainError("nao_encontrado", `Venda não encontrada: ${args.venda_id}`);
+
+        const updates: Record<string, unknown> = { updatedAt: new Date() };
+        const diff: Record<string, { antes: unknown; depois: unknown }> = {};
+
+        if (args.produto !== undefined) {
+          const { projectId, projectName } = await resolveProjectId(wsId, args.produto);
+          updates.projectId = projectId;
+          diff.produto = { antes: sale.projectId, depois: { id: projectId, nome: projectName } };
+        }
+        if (args.responsavel_id !== undefined) {
+          if (args.responsavel_id && !isUuid(args.responsavel_id)) {
+            throw new FinanceDomainError("validacao", "responsavel_id deve ser UUID válido ou null.");
+          }
+          updates.sellerId = args.responsavel_id || null;
+          diff.responsavel_id = { antes: sale.sellerId, depois: updates.sellerId };
+        }
+        if (args.titulo !== undefined) {
+          const t = String(args.titulo).trim();
+          if (!t) throw new FinanceDomainError("validacao", "titulo não pode ficar vazio.");
+          updates.title = t;
+          diff.titulo = { antes: sale.title, depois: t };
+        }
+        if (args.observacoes !== undefined) {
+          updates.notes = args.observacoes ? String(args.observacoes).trim() : null;
+          diff.observacoes = { antes: sale.notes, depois: updates.notes };
+        }
+
+        if (Object.keys(diff).length === 0) {
+          throw new FinanceDomainError("validacao", "Informe ao menos um campo para editar (produto, responsavel_id, titulo, observacoes).");
+        }
+
+        if (!ctx.confirmed) {
+          return buildDryRunResponse("venda_gerenciar", `Editar contrato "${sale.title}" (${Object.keys(diff).length} campo(s))`, {
+            venda_id: sale.id,
+            alteracoes: diff,
+          });
+        }
+
+        const [updated] = await db.update(clientSalesTable).set(updates).where(eq(clientSalesTable.id, sale.id)).returning();
+        await recordFinanceAudit(db, {
+          workspaceId: wsId,
+          actor: ctx.actor,
+          entityType: "sale",
+          entityId: sale.id,
+          action: "updated",
+          beforeJson: sale as unknown as Record<string, unknown>,
+          afterJson: updated as unknown as Record<string, unknown>,
+        });
+        return { ok: true, dry_run: false, confirmado: true, venda: updated, alteracoes: diff };
+      }
 
       if (acao === "alterar_status") {
         if (!isUuid(args.venda_id)) throw new FinanceDomainError("validacao", "Informe 'venda_id' UUID válido.");
@@ -759,6 +822,144 @@ export const FINANCE_EXTRA_TOOLS: McpToolDefinition[] = [
         confirmado: true,
         colaborador: { id: updated.id, nome: updated.name, nivel_carreira: updated.careerLevel, cargo: updated.roleTitle, salario_base: moneyFields(updated.baseSalary) },
       };
+    },
+  },
+
+  // 9. produtos_gerenciar (Projects/Products em projectsTable — acessível com escopos financeiros)
+  {
+    name: "produtos_gerenciar",
+    module: "financeiro",
+    description:
+      "Lista, cria ou edita produtos/projetos da empresa (tabela projects — ex.: PDV, SHARK, LEADGER) usados para vincular clientes, contratos, lançamentos e calcular rentabilidade por produto.",
+    requiredScope: "financeiro:ler",
+    requiredScopesAny: ["financeiro:ler", "financeiro:escrever", "clientes:escrever", "projetos:ler", "projetos:escrever"],
+    isWrite: true,
+    requiresConfirmation: false,
+    inputSchema: {
+      type: "object",
+      properties: {
+        acao: { type: "string", enum: ["listar", "criar", "editar"], description: "Operação desejada." },
+        id: { type: "string", description: "UUID, nome ou slug do produto/projeto (para editar)." },
+        nome: { type: "string", description: "Nome do produto/projeto (ex.: PDV, SHARK, Site Institucional)." },
+        cor: { type: "string", description: "Cor hex (padrão #7C5AC2)." },
+        status: { type: "string", description: "Status do projeto (padrão 'Em andamento')." },
+        ...CONFIRM_PROPS,
+      },
+      required: ["acao"],
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      const acao = String(args.acao);
+
+      if (acao === "listar") {
+        const rows = await db
+          .select()
+          .from(projectsTable)
+          .where(eq(projectsTable.workspaceId, wsId))
+          .orderBy(asc(projectsTable.name));
+        return {
+          total: rows.length,
+          produtos: rows.map((p) => ({
+            id: p.id,
+            nome: p.name,
+            slug: normalizeSlug(p.name),
+            cor: p.color,
+            status: p.status,
+            criado_em: formatTimestampSaoPaulo(p.createdAt),
+          })),
+        };
+      }
+
+      const canWrite =
+        ctx.principal.scopes.has("financeiro:escrever") ||
+        ctx.principal.scopes.has("clientes:escrever") ||
+        ctx.principal.scopes.has("projetos:escrever");
+      if (!canWrite) {
+        throw new FinanceDomainError(
+          "sem_permissao",
+          "Escopo insuficiente para criar/editar produtos. Necessário: financeiro:escrever, clientes:escrever ou projetos:escrever.",
+        );
+      }
+
+      if (acao === "criar") {
+        const nome = String(args.nome ?? "").trim();
+        if (nome.length < 2) throw new FinanceDomainError("validacao", "Informe 'nome' do produto/projeto com ao menos 2 caracteres.");
+
+        // Evitar duplicata por slug
+        const existing = await db.select().from(projectsTable).where(eq(projectsTable.workspaceId, wsId));
+        const slug = normalizeSlug(nome);
+        const dup = existing.find((p) => normalizeSlug(p.name) === slug);
+        if (dup) {
+          return {
+            ok: true,
+            ja_existia: true,
+            produto: { id: dup.id, nome: dup.name, slug: normalizeSlug(dup.name), cor: dup.color, status: dup.status },
+          };
+        }
+
+        const actor = await resolveActorUserId(wsId, ctx.principal);
+        const color = typeof args.cor === "string" && args.cor.trim() ? args.cor.trim() : "#7C5AC2";
+        const status = typeof args.status === "string" && args.status.trim() ? args.status.trim() : "Em andamento";
+
+        const created = await db.transaction(async (tx) => {
+          const [proj] = await tx
+            .insert(projectsTable)
+            .values({
+              workspaceId: wsId,
+              name: nome,
+              color,
+              status,
+              isFavorite: false,
+              createdBy: actor.userId,
+            })
+            .returning();
+
+          await tx
+            .insert(columnsTable)
+            .values(["A Fazer", "Em Progresso", "Em Revisão", "Concluído"].map((title, idx) => ({ projectId: proj.id, title, position: idx })));
+
+          await recordFinanceAudit(tx, {
+            workspaceId: wsId,
+            actor: ctx.actor,
+            entityType: "project",
+            entityId: proj.id,
+            action: "created",
+            afterJson: { id: proj.id, name: proj.name, color: proj.color, status: proj.status },
+          });
+          return proj;
+        });
+
+        return {
+          ok: true,
+          ja_existia: false,
+          produto: { id: created.id, nome: created.name, slug: normalizeSlug(created.name), cor: created.color, status: created.status },
+        };
+      }
+
+      if (acao === "editar") {
+        const target = args.id ?? args.nome;
+        const resolved = await resolveProjectId(wsId, target);
+        if (!resolved.projectId) {
+          throw new FinanceDomainError("validacao", "Informe 'id' UUID, nome ou slug válido de um produto existente.");
+        }
+        const updates: Record<string, unknown> = { updatedAt: new Date() };
+        if (args.nome !== undefined && String(args.nome).trim().length >= 2) updates.name = String(args.nome).trim();
+        if (typeof args.cor === "string" && args.cor.trim()) updates.color = args.cor.trim();
+        if (typeof args.status === "string" && args.status.trim()) updates.status = args.status.trim();
+
+        const [updated] = await db
+          .update(projectsTable)
+          .set(updates)
+          .where(and(eq(projectsTable.id, resolved.projectId), eq(projectsTable.workspaceId, wsId)))
+          .returning();
+
+        return {
+          ok: true,
+          produto: { id: updated.id, nome: updated.name, slug: normalizeSlug(updated.name), cor: updated.color, status: updated.status },
+        };
+      }
+
+      throw new FinanceDomainError("validacao", `Ação inválida: ${acao}`);
     },
   },
 ];

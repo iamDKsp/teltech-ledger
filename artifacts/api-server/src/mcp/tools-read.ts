@@ -1602,4 +1602,92 @@ export const READ_TOOLS: McpToolDefinition[] = [
       return runFinancialDiagnostics(ctx.principal.workspaceId);
     },
   },
+
+  // 20. socios_listar
+  {
+    name: "socios_listar",
+    description:
+      "Lista os sócios e usuários do workspace com UUID (pronto para usar em socio_id de lançamentos, retiradas e reembolsos), nome, e-mail, papel e resumo de retiradas do mês.",
+    requiredScope: "financeiro:ler",
+    isWrite: false,
+    inputSchema: {
+      type: "object",
+      properties: {
+        apenas_socios: {
+          type: "boolean",
+          default: false,
+          description: "true filtra apenas papéis societários/gestão (owner, ceo, cto, cmo, admin); false (padrão) retorna todos os usuários do workspace.",
+        },
+        mes: { type: "string", description: "Mês YYYY-MM para somar retiradas (padrão: mês atual)." },
+      },
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      const period = parseMonthParam(typeof args.mes === "string" ? args.mes : undefined);
+      const partnerRoles = new Set(["owner", "ceo", "cto", "cmo", "admin"]);
+
+      const [members, withdrawals] = await Promise.all([
+        db
+          .select({
+            id: usersTable.id,
+            name: usersTable.name,
+            email: usersTable.email,
+            phone: usersTable.phone,
+            role: workspaceMembersTable.role,
+          })
+          .from(workspaceMembersTable)
+          .innerJoin(usersTable, eq(workspaceMembersTable.userId, usersTable.id))
+          .where(eq(workspaceMembersTable.workspaceId, wsId)),
+        db
+          .select({
+            partnerId: financialTransactionsTable.partnerId,
+            amount: financialTransactionsTable.amount,
+            status: financialTransactionsTable.status,
+            dueDate: financialTransactionsTable.dueDate,
+            paidAt: financialTransactionsTable.paidAt,
+          })
+          .from(financialTransactionsTable)
+          .where(
+            and(
+              eq(financialTransactionsTable.workspaceId, wsId),
+              eq(financialTransactionsTable.type, "outflow"),
+              isNull(financialTransactionsTable.deletedAt),
+            ),
+          ),
+      ]);
+
+      const onlyPartners = args.apenas_socios === true;
+      const filtered = onlyPartners ? members.filter((m) => partnerRoles.has(m.role.toLowerCase())) : members;
+
+      const socios = filtered.map((m) => {
+        const myTxs = withdrawals.filter((w) => {
+          if (w.partnerId !== m.id || w.status === "cancelled") return false;
+          const refDate = formatDateISO(w.paidAt ?? w.dueDate);
+          return Boolean(refDate && refDate >= period.startDateISO && refDate <= period.endDateISO);
+        });
+        const pagoCents = myTxs.filter((w) => w.status === "paid").reduce((s, w) => s + w.amount, 0);
+        const pendenteCents = myTxs.filter((w) => w.status === "pending").reduce((s, w) => s + w.amount, 0);
+        return {
+          id: m.id,
+          nome: m.name,
+          email: m.email,
+          telefone: m.phone ?? null,
+          papel: m.role,
+          eh_socio: partnerRoles.has(m.role.toLowerCase()),
+          movimentacoes_mes: {
+            mes: period.key,
+            quantidade: myTxs.length,
+            liquidado: moneyFields(pagoCents),
+            pendente: moneyFields(pendenteCents),
+          },
+        };
+      });
+
+      return {
+        mes: period.key,
+        total: socios.length,
+        socios,
+      };
+    },
+  },
 ];

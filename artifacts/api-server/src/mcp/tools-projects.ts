@@ -59,6 +59,7 @@ export const PROJECT_TOOLS: McpToolDefinition[] = [
     module: "projetos",
     description: "Lista todos os projetos/produtos do workspace com status, cor, favorito e contagem de colunas e tarefas.",
     requiredScope: "projetos:ler",
+    requiredScopesAny: ["projetos:ler", "financeiro:ler", "clientes:escrever"],
     isWrite: false,
     inputSchema: {
       type: "object",
@@ -209,8 +210,9 @@ export const PROJECT_TOOLS: McpToolDefinition[] = [
   {
     name: "projeto_criar",
     module: "projetos",
-    description: "Cria um novo projeto no workspace (com colunas Kanban padrão opcionais). Execução direta (Tier 1).",
+    description: "Cria um novo projeto/produto no workspace (com colunas Kanban padrão opcionais). Execução direta (Tier 1).",
     requiredScope: "projetos:escrever",
+    requiredScopesAny: ["projetos:escrever", "financeiro:escrever", "clientes:escrever"],
     isWrite: true,
     requiresConfirmation: false,
     inputSchema: {

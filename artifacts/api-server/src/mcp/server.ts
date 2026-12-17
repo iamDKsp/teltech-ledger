@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Router, type IRouter, type Request, type Response } from "express";
 import { FinanceDomainError } from "../services/finance-format";
 import { dbMcpAuditStore, summarizeAuditResult } from "./audit";
@@ -29,6 +30,7 @@ import {
 } from "./types";
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
+export const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 export const MCP_SERVER_INFO = {
   name: "teltech-leadger-mcp",
   version: "2.0.0",
@@ -139,11 +141,16 @@ export async function dispatchMcpRequest(
   }
 
   if (rpc.method === "initialize") {
+    const requestedVersion =
+      rpc.params && typeof rpc.params.protocolVersion === "string" ? rpc.params.protocolVersion.trim() : "";
+    const negotiatedVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requestedVersion)
+      ? requestedVersion
+      : MCP_PROTOCOL_VERSION;
     return {
       jsonrpc: "2.0",
       id,
       result: {
-        protocolVersion: MCP_PROTOCOL_VERSION,
+        protocolVersion: negotiatedVersion,
         capabilities: {
           tools: { listChanged: false },
           resources: { subscribe: false, listChanged: false },
@@ -492,11 +499,77 @@ export async function dispatchMcpRequest(
   };
 }
 
+function sendMcpJson(
+  res: Response,
+  status: number,
+  payload: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
+  const buf = Buffer.from(JSON.stringify(payload), "utf8");
+  res.status(status);
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Content-Length", String(buf.length));
+  res.setHeader("Cache-Control", "no-store");
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      res.setHeader(k, v);
+    }
+  }
+  res.end(buf);
+}
+
+function sendMcpResponse(
+  req: Request,
+  res: Response,
+  payload: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
+  const accept = String(req.headers.accept ?? "").toLowerCase();
+  const wantsSseOnly =
+    accept.includes("text/event-stream") &&
+    !accept.includes("application/json") &&
+    !accept.includes("*/*");
+
+  if (wantsSseOnly) {
+    const frame = `event: message\ndata: ${JSON.stringify(payload)}\n\n`;
+    const buf = Buffer.from(frame, "utf8");
+    res.status(200);
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Content-Length", String(buf.length));
+    res.setHeader("Cache-Control", "no-store");
+    if (extraHeaders) {
+      for (const [k, v] of Object.entries(extraHeaders)) {
+        res.setHeader(k, v);
+      }
+    }
+    res.end(buf);
+    return;
+  }
+
+  sendMcpJson(res, 200, payload, extraHeaders);
+}
+
 /**
- * Creates Express router implementing MCP Streamable HTTP (POST / & GET / & GET /health).
+ * Creates Express router implementing MCP Streamable HTTP (POST /, GET /, DELETE /, GET /health).
  */
 export function createMcpRouter(options: McpDispatcherOptions = {}): IRouter {
   const router: IRouter = Router();
+
+  // MCP Streamable HTTP headers + CORS exposure for standard MCP clients
+  router.use((req: Request, res: Response, next) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID",
+    );
+    res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+    if (req.method === "OPTIONS") {
+      res.status(204).setHeader("Content-Length", "0").end();
+      return;
+    }
+    next();
+  });
 
   router.get("/health", (_req: Request, res: Response) => {
     const tools = options.tools ?? ALL_MCP_TOOLS;
@@ -505,7 +578,7 @@ export function createMcpRouter(options: McpDispatcherOptions = {}): IRouter {
       const m = t.module ?? "financeiro";
       byModule[m] = (byModule[m] ?? 0) + 1;
     }
-    res.json({
+    sendMcpJson(res, 200, {
       ok: true,
       server: MCP_SERVER_INFO,
       protocolVersion: MCP_PROTOCOL_VERSION,
@@ -518,96 +591,171 @@ export function createMcpRouter(options: McpDispatcherOptions = {}): IRouter {
 
   // Documentação dinâmica para agentes / devs (requer Bearer MCP key)
   router.get("/docs", async (req: Request, res: Response) => {
-    const principal = await authenticateMcpBearer(req.headers.authorization);
-    if (!principal) {
-      res.status(401).json({
-        erro: {
-          codigo: "sem_permissao",
-          mensagem: "Credencial MCP ausente, inválida ou revogada. Envie Authorization: Bearer <token>.",
-          detalhes: null,
-        },
-      });
-      return;
+    try {
+      const principal = await authenticateMcpBearer(req.headers.authorization);
+      if (!principal) {
+        sendMcpJson(res, 401, {
+          erro: {
+            codigo: "sem_permissao",
+            mensagem: "Credencial MCP ausente, inválida ou revogada. Envie Authorization: Bearer <token>.",
+            detalhes: null,
+          },
+        });
+        return;
+      }
+      const proto = (req.headers["x-forwarded-proto"] as string)?.split(",")[0]?.trim() || req.protocol || "https";
+      const host = req.get("host") || "leadger.teltech.com.br";
+      const payload = buildFullMcpDocsPayload(`${proto}://${host}`);
+      if (req.query.format === "markdown" || req.query.format === "md") {
+        const buf = Buffer.from(payload.markdownExport, "utf8");
+        res.status(200);
+        res.setHeader("Content-Type", "text/markdown; charset=utf-8");
+        res.setHeader("Content-Length", String(buf.length));
+        res.end(buf);
+        return;
+      }
+      sendMcpJson(res, 200, payload);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Erro interno ao gerar documentação MCP";
+      sendMcpJson(res, 500, { erro: { codigo: "erro_interno", mensagem: message, detalhes: null } });
     }
-    const proto = (req.headers["x-forwarded-proto"] as string)?.split(",")[0]?.trim() || req.protocol || "https";
-    const host = req.get("host") || "leadger.teltech.com.br";
-    const payload = buildFullMcpDocsPayload(`${proto}://${host}`);
-    if (req.query.format === "markdown" || req.query.format === "md") {
-      res.setHeader("Content-Type", "text/markdown; charset=utf-8");
-      res.send(payload.markdownExport);
-      return;
-    }
-    res.json(payload);
   });
 
-  // Streamable HTTP GET (endpoint discovery)
+  // Streamable HTTP GET:
+  // - Standard MCP clients opening a server-to-client SSE stream (Accept: text/event-stream) receive 405 per MCP 2025-03-26 spec
+  //   so handshake finishes immediately instead of hanging waiting for server events.
+  // - Regular JSON discovery requests return server/scope metadata.
   router.get("/", async (req: Request, res: Response) => {
-    const principal = await authenticateMcpBearer(req.headers.authorization);
-    if (!principal) {
-      res.status(401).json({
-        erro: {
-          codigo: "sem_permissao",
-          mensagem: "Credencial MCP ausente, inválida ou revogada. Envie Authorization: Bearer <token>.",
-          detalhes: null,
-        },
+    try {
+      const accept = String(req.headers.accept ?? "").toLowerCase();
+      if (accept.includes("text/event-stream") && !accept.includes("application/json")) {
+        sendMcpJson(
+          res,
+          405,
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32000,
+              message: "Method Not Allowed: server operates in stateless Streamable HTTP mode (use POST for JSON-RPC requests).",
+            },
+          },
+          { Allow: "POST, DELETE, OPTIONS" },
+        );
+        return;
+      }
+
+      const principal = await authenticateMcpBearer(req.headers.authorization);
+      if (!principal) {
+        sendMcpJson(res, 401, {
+          erro: {
+            codigo: "sem_permissao",
+            mensagem: "Credencial MCP ausente, inválida ou revogada. Envie Authorization: Bearer <token>.",
+            detalhes: null,
+          },
+        });
+        return;
+      }
+
+      const moduleFilter = parseModuleFilter(req.query.modulos);
+      const tools = (options.tools ?? ALL_MCP_TOOLS)
+        .filter((t) => hasToolScope(principal, t))
+        .filter((t) => !moduleFilter || moduleFilter.has(t.module ?? "financeiro"));
+
+      sendMcpJson(res, 200, {
+        server: MCP_SERVER_INFO,
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        actor: principal.actorLabel,
+        scopes: Array.from(principal.scopes),
+        toolsAvailable: tools.length,
+        resourcesAvailable: (options.resources ?? MCP_RESOURCES).filter((r) => principal.scopes.has(r.requiredScope)).length,
+        promptsAvailable: (options.prompts ?? MCP_PROMPTS).filter((p) => !p.requiredScope || principal.scopes.has(p.requiredScope)).length,
+        endpoint: "POST com JSON-RPC 2.0 (initialize, tools/list, tools/call, resources/list, resources/read, prompts/list, prompts/get, ping)",
       });
-      return;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Erro interno no endpoint GET /api/mcp";
+      sendMcpJson(res, 500, { erro: { codigo: "erro_interno", mensagem: message, detalhes: null } });
     }
+  });
 
-    const moduleFilter = parseModuleFilter(req.query.modulos);
-    const tools = (options.tools ?? ALL_MCP_TOOLS)
-      .filter((t) => hasToolScope(principal, t))
-      .filter((t) => !moduleFilter || moduleFilter.has(t.module ?? "financeiro"));
-
-    res.json({
-      server: MCP_SERVER_INFO,
-      protocolVersion: MCP_PROTOCOL_VERSION,
-      actor: principal.actorLabel,
-      scopes: Array.from(principal.scopes),
-      toolsAvailable: tools.length,
-      resourcesAvailable: (options.resources ?? MCP_RESOURCES).filter((r) => principal.scopes.has(r.requiredScope)).length,
-      promptsAvailable: (options.prompts ?? MCP_PROMPTS).filter((p) => !p.requiredScope || principal.scopes.has(p.requiredScope)).length,
-      endpoint: "POST com JSON-RPC 2.0 (initialize, tools/list, tools/call, resources/list, resources/read, prompts/list, prompts/get, ping)",
-    });
+  // Streamable HTTP DELETE (session teardown for standard MCP clients)
+  router.delete("/", (_req: Request, res: Response) => {
+    res.status(204).setHeader("Content-Length", "0").end();
   });
 
   // Streamable HTTP POST (JSON-RPC 2.0 single or batch)
   router.post("/", async (req: Request, res: Response) => {
-    const principal = await authenticateMcpBearer(req.headers.authorization);
-    if (!principal) {
-      res.status(401).json({
-        jsonrpc: "2.0",
-        id: null,
-        error: {
-          code: -32001,
-          message: "Unauthorized: missing, invalid, or revoked Bearer API key",
-        },
-      });
-      return;
-    }
-
-    const moduleFilter = parseModuleFilter(req.query.modulos);
-    const callOptions: McpDispatcherOptions = { ...options, moduleFilter };
-
-    const body = req.body;
-    if (Array.isArray(body)) {
-      const responses = (
-        await Promise.all(body.map((msg) => dispatchMcpRequest(msg as JsonRpcRequest, principal, callOptions)))
-      ).filter((r): r is JsonRpcResponse => r !== null);
-      if (responses.length === 0) {
-        res.status(202).end();
+    try {
+      const principal = await authenticateMcpBearer(req.headers.authorization);
+      if (!principal) {
+        sendMcpJson(res, 401, {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32001,
+            message: "Unauthorized: missing, invalid, or revoked Bearer API key",
+          },
+        });
         return;
       }
-      res.json(responses);
-      return;
-    }
 
-    const response = await dispatchMcpRequest(body as JsonRpcRequest, principal, callOptions);
-    if (response === null) {
-      res.status(202).end();
-      return;
+      const moduleFilter = parseModuleFilter(req.query.modulos);
+      const callOptions: McpDispatcherOptions = { ...options, moduleFilter };
+
+      const body = req.body;
+      if (!body || (typeof body !== "object" && !Array.isArray(body))) {
+        sendMcpJson(res, 400, {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error: expected JSON-RPC 2.0 object or batch array" },
+        });
+        return;
+      }
+
+      const incomingSessionId = typeof req.headers["mcp-session-id"] === "string" ? req.headers["mcp-session-id"].trim() : "";
+
+      if (Array.isArray(body)) {
+        const hasInit = body.some((m) => m && typeof m === "object" && (m as JsonRpcRequest).method === "initialize");
+        const responses = (
+          await Promise.all(body.map((msg) => dispatchMcpRequest(msg as JsonRpcRequest, principal, callOptions)))
+        ).filter((r): r is JsonRpcResponse => r !== null);
+        if (responses.length === 0) {
+          res.status(202).setHeader("Content-Length", "0").end();
+          return;
+        }
+        const headers: Record<string, string> = { "MCP-Protocol-Version": MCP_PROTOCOL_VERSION };
+        if (hasInit) headers["Mcp-Session-Id"] = incomingSessionId || `mcp-${randomUUID()}`;
+        else if (incomingSessionId) headers["Mcp-Session-Id"] = incomingSessionId;
+        sendMcpResponse(req, res, responses, headers);
+        return;
+      }
+
+      const rpcMsg = body as JsonRpcRequest;
+      const response = await dispatchMcpRequest(rpcMsg, principal, callOptions);
+      if (response === null) {
+        res.status(202).setHeader("Content-Length", "0").end();
+        return;
+      }
+
+      const negotiatedVersion =
+        rpcMsg.method === "initialize" && response.result && typeof (response.result as any).protocolVersion === "string"
+          ? String((response.result as any).protocolVersion)
+          : MCP_PROTOCOL_VERSION;
+      const headers: Record<string, string> = { "MCP-Protocol-Version": negotiatedVersion };
+      if (rpcMsg.method === "initialize") {
+        headers["Mcp-Session-Id"] = incomingSessionId || `mcp-${randomUUID()}`;
+      } else if (incomingSessionId) {
+        headers["Mcp-Session-Id"] = incomingSessionId;
+      }
+      sendMcpResponse(req, res, response, headers);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Internal MCP server error";
+      sendMcpJson(res, 500, {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32603, message },
+      });
     }
-    res.json(response);
   });
 
   return router;

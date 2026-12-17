@@ -63,9 +63,13 @@ export async function resolveProjectId(
     return { projectId: null, projectName: "Serviços Avulsos" };
   }
 
-  throw new FinanceDomainError("nao_encontrado", `Projeto/produto não encontrado: "${raw}".`, {
-    disponiveis: projects.map((p) => ({ id: p.id, nome: p.name, slug: normalizeSlug(p.name) })),
-  });
+  throw new FinanceDomainError(
+    "nao_encontrado",
+    `Projeto/produto não encontrado: "${raw}". Use 'produtos_gerenciar' (acao='criar') ou 'projeto_criar' para cadastrar produtos/projetos vinculados à rentabilidade (nota: 'modulos_saas_gerenciar' cadastra apenas módulos de precificação, não projetos/produtos).`,
+    {
+      disponiveis: projects.map((p) => ({ id: p.id, nome: p.name, slug: normalizeSlug(p.name) })),
+    },
+  );
 }
 
 export async function verifyClientExists(workspaceId: string, clientId: string) {
@@ -101,6 +105,59 @@ export async function verifyPartnerExists(partnerId: string) {
     .limit(1);
   if (!user) throw new FinanceDomainError("nao_encontrado", `Sócio/usuário não encontrado: ${partnerId}`);
   return user;
+}
+
+export async function resolvePartnerId(
+  workspaceId: string,
+  partnerInput: unknown,
+): Promise<{ id: string; name: string; email: string; role: string } | null> {
+  if (partnerInput === undefined || partnerInput === null || String(partnerInput).trim() === "") {
+    return null;
+  }
+  const raw = String(partnerInput).trim();
+  const members = await db
+    .select({
+      id: usersTable.id,
+      name: usersTable.name,
+      email: usersTable.email,
+      role: workspaceMembersTable.role,
+    })
+    .from(workspaceMembersTable)
+    .innerJoin(usersTable, eq(workspaceMembersTable.userId, usersTable.id))
+    .where(eq(workspaceMembersTable.workspaceId, workspaceId));
+
+  if (UUID_RE.test(raw)) {
+    const inWs = members.find((m) => m.id === raw);
+    if (inWs) return inWs;
+    const [fallbackUser] = await db
+      .select({ id: usersTable.id, name: usersTable.name, email: usersTable.email })
+      .from(usersTable)
+      .where(eq(usersTable.id, raw))
+      .limit(1);
+    if (fallbackUser) return { ...fallbackUser, role: "member" };
+    throw new FinanceDomainError("nao_encontrado", `Sócio/usuário não encontrado: ${raw}. Use 'socios_listar' para consultar os IDs válidos.`, {
+      disponiveis: members.map((m) => ({ id: m.id, nome: m.name, email: m.email, papel: m.role })),
+    });
+  }
+
+  const lower = raw.toLowerCase();
+  const byEmail = members.find((m) => m.email.toLowerCase() === lower);
+  if (byEmail) return byEmail;
+
+  const slug = normalizeSlug(raw);
+  const exact = members.find((m) => normalizeSlug(m.name) === slug);
+  if (exact) return exact;
+
+  const partial = members.find((m) => normalizeSlug(m.name).includes(slug) || slug.includes(normalizeSlug(m.name)));
+  if (partial) return partial;
+
+  throw new FinanceDomainError(
+    "nao_encontrado",
+    `Sócio/usuário não encontrado: "${raw}". Use 'socios_listar' para ver os sócios cadastrados.`,
+    {
+      disponiveis: members.map((m) => ({ id: m.id, nome: m.name, email: m.email, papel: m.role })),
+    },
+  );
 }
 
 export function formatTransactionMcp(row: {

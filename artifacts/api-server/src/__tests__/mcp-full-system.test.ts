@@ -339,3 +339,117 @@ test("migração histórica MCP: venda_criar (gerar_cobrancas=false), lancamento
   assert.equal(impDoc.examples.dryRunArgs.confirmado, false);
   assert.equal(impDoc.examples.confirmedArgs?.confirmado, true);
 });
+
+test("correções Muse: produtos_gerenciar, socios_listar, escopos cruzados, saldo_atual em conta, atualizar_saldo_conta por item e handshake MCP Streamable HTTP", async () => {
+  const { ALL_MCP_TOOLS, dispatchMcpRequest, createMcpRouter } = await loadMcpV2();
+  const express = (await import("express")).default;
+  const http = await import("node:http");
+
+  assert.ok(ALL_MCP_TOOLS.length >= 99, `Esperado >= 99 tools (com produtos_gerenciar e socios_listar), obtido ${ALL_MCP_TOOLS.length}`);
+
+  // Chave somente Financeiro + Clientes DEVE enxergar produtos_gerenciar, socios_listar, projetos_listar e projeto_criar
+  const finPrincipal = makePrincipal(["financeiro:ler", "financeiro:escrever", "clientes:escrever"]);
+  const listRes = await dispatchMcpRequest({ jsonrpc: "2.0", id: 100, method: "tools/list" }, finPrincipal);
+  const visibleNames = new Set(((listRes?.result as any)?.tools ?? []).map((t: any) => t.name));
+  for (const name of [
+    "produtos_gerenciar",
+    "socios_listar",
+    "projetos_listar",
+    "projeto_criar",
+    "importacao_lote",
+    "venda_gerenciar",
+    "conta_bancaria_editar",
+    "lancamento_editar",
+  ]) {
+    assert.ok(visibleNames.has(name), `Chave financeira deve enxergar a ferramenta "${name}"`);
+  }
+
+  // Verificar novos schemas de importacao_lote, conta_bancaria_editar e venda_gerenciar
+  const impTool = ALL_MCP_TOOLS.find((t) => t.name === "importacao_lote")!;
+  const itemProps = (impTool.inputSchema.properties?.lancamentos as any)?.items?.properties;
+  assert.ok(itemProps?.atualizar_saldo_conta, "importacao_lote deve aceitar atualizar_saldo_conta por item");
+  assert.deepEqual(itemProps?.conta_id?.type, ["string", "null"], "importacao_lote deve aceitar conta_id null/conta_geral");
+
+  const contaEdit = ALL_MCP_TOOLS.find((t) => t.name === "conta_bancaria_editar")!;
+  assert.ok(contaEdit.inputSchema.properties?.saldo_atual, "conta_bancaria_editar deve aceitar saldo_atual");
+
+  const vendaGer = ALL_MCP_TOOLS.find((t) => t.name === "venda_gerenciar")!;
+  assert.ok((vendaGer.inputSchema.properties?.acao?.enum ?? []).includes("editar"), "venda_gerenciar deve aceitar acao='editar'");
+
+  // Testar handshake HTTP real (initialize + notifications/initialized + GET SSE 405 + DELETE 204 + Content-Length explícito)
+  const testToken = "ttm_unit_handshake_token_1234567890";
+  const prevEnv = process.env.MCP_API_KEYS;
+  process.env.MCP_API_KEYS = JSON.stringify([
+    {
+      token: testToken,
+      name: "Unit Handshake",
+      actorLabel: "muse",
+      workspaceId: "00000000-0000-0000-0000-000000000001",
+      scopes: ["financeiro:ler"],
+    },
+  ]);
+
+  const app = express();
+  app.use(express.json());
+  app.use("/api/mcp", createMcpRouter());
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}/api/mcp`;
+
+  try {
+    // 1. POST initialize com negociação de protocolVersion
+    const initResp = await fetch(baseUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${testToken}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "muse-test", version: "1.0" } },
+      }),
+    });
+    assert.equal(initResp.status, 200);
+    assert.ok(initResp.headers.get("mcp-session-id")?.startsWith("mcp-"), "initialize deve retornar Mcp-Session-Id");
+    assert.equal(initResp.headers.get("mcp-protocol-version"), "2025-03-26");
+    assert.ok(Number(initResp.headers.get("content-length")) > 20, "Resposta MCP deve incluir Content-Length explícito");
+    const initJson = (await initResp.json()) as any;
+    assert.equal(initJson.result.protocolVersion, "2025-03-26");
+    assert.equal(initJson.result.serverInfo.name, "teltech-leadger-mcp");
+
+    // 2. POST notifications/initialized deve responder 202 imediatamente
+    const notifResp = await fetch(baseUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${testToken}`,
+        "Content-Type": "application/json",
+        "Mcp-Session-Id": initResp.headers.get("mcp-session-id")!,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    assert.equal(notifResp.status, 202);
+
+    // 3. GET com Accept: text/event-stream deve responder 405 imediatamente (evita trava de 30s em clientes MCP padrão)
+    const sseResp = await fetch(baseUrl, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${testToken}`,
+        Accept: "text/event-stream",
+      },
+    });
+    assert.equal(sseResp.status, 405);
+    assert.match(sseResp.headers.get("allow") ?? "", /POST/);
+
+    // 4. DELETE encerra sessão com 204
+    const delResp = await fetch(baseUrl, { method: "DELETE" });
+    assert.equal(delResp.status, 204);
+  } finally {
+    if (prevEnv === undefined) delete process.env.MCP_API_KEYS;
+    else process.env.MCP_API_KEYS = prevEnv;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

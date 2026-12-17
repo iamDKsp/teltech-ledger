@@ -241,8 +241,9 @@ export const MCP_BEST_PRACTICES = [
     summary:
       "Ao importar clientes, contratos e lançamentos legados, evite gerar mensalidades duplicadas e preserve datas de pagamento antigas.",
     rules: [
+      "Cadastre produtos/projetos (PDV, SHARK etc.) via produtos_gerenciar (acao='criar') e consulte UUIDs dos sócios via socios_listar antes de importar.",
       "Crie contratos históricos via venda_criar com gerar_cobrancas=false (e opcionalmente gerado_ate='YYYY-MM') para gravar apenas o contrato/itens sem criar cobranças duplicadas.",
-      "Use importacao_lote (até 200 lançamentos por lote, transação ACID única com prévia dry_run) ou lancamento_criar informando status='liquidado', data_pagamento antiga (YYYY-MM-DD) e external_id único.",
+      "Use importacao_lote (até 200 lançamentos por lote, transação ACID única com prévia dry_run) com status='liquidado', data_pagamento antiga, external_id único, conta_id='conta_geral'/null ou atualizar_saldo_conta=false por item para histórico legado que não deve inflar o saldo bancário atual.",
       "O servidor dedupe automaticamente por (workspace_id, external_id), silencia alertas/recibos de WhatsApp e projeta o impacto exato no saldo de cada conta antes da confirmação.",
     ],
   },

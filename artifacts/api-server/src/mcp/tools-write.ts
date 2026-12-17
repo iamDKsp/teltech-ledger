@@ -57,10 +57,10 @@ import {
   formatAccountMcp,
   formatTransactionMcp,
   isUuid,
+  resolvePartnerId,
   resolveProjectId,
   verifyAccountExists,
   verifyClientExists,
-  verifyPartnerExists,
 } from "./helpers";
 import type { JsonSchemaProperty, McpToolDefinition } from "./types";
 
@@ -109,7 +109,10 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         valor: { type: ["number", "string"], description: "Valor em reais (ex.: 150.50)" },
         valor_centavos: { type: "integer", description: "Alternativa exata em centavos" },
         vencimento: { type: "string", description: "Data YYYY-MM-DD" },
-        conta_id: { type: "string", description: "UUID da conta (padrão: conta principal)" },
+        conta_id: {
+          type: ["string", "null"],
+          description: "UUID da conta, 'conta_geral'/'sem_conta' (ou null) para deixar sem conta bancária, ou omita para usar a conta principal.",
+        },
         status_inicial: { type: "string", enum: ["pendente", "liquidado"], default: "pendente" },
         data_pagamento: {
           type: "string",
@@ -194,14 +197,21 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       let partnerId: string | null = null;
       let partnerName: string | null = null;
       if (dbType === "outflow" && args.socio_id) {
-        const p = await verifyPartnerExists(String(args.socio_id));
-        partnerId = p.id;
-        partnerName = p.name;
+        const p = await resolvePartnerId(wsId, args.socio_id);
+        if (p) {
+          partnerId = p.id;
+          partnerName = p.name;
+        }
       }
 
-      const accountId = args.conta_id
-        ? (await verifyAccountExists(wsId, String(args.conta_id))).id
-        : await resolveDefaultAccountId(db, wsId);
+      let accountId: string | null;
+      if (args.conta_id === null || args.conta_id === "conta_geral" || args.conta_id === "sem_conta") {
+        accountId = null;
+      } else if (args.conta_id !== undefined && String(args.conta_id).trim() !== "") {
+        accountId = (await verifyAccountExists(wsId, String(args.conta_id))).id;
+      } else {
+        accountId = await resolveDefaultAccountId(db, wsId);
+      }
 
       const parcelasObj = (args.parcelas as { quantidade?: number; modo?: string } | undefined) ?? null;
       const qty = parcelasObj?.quantidade ? Math.trunc(Number(parcelasObj.quantidade)) : 1;
@@ -421,7 +431,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
   {
     name: "lancamento_editar",
     description:
-      "Edita campos de um lançamento pendente. Retorna conflito_estado se o lançamento já estiver liquidado (reverta a baixa antes).",
+      "Edita campos de um lançamento pendente. Em lançamentos já liquidados, permite editar campos de classificação/metadados (projeto, socio_id, categoria_id, contrato_id, item_contrato_id, competencia, fornecedor, tipo_custo_dre, forma_pagamento, descricao, observacao), mantendo valor, conta e vencimento travados (reverta a baixa antes para alterar valores/conta).",
     requiredScope: "financeiro:escrever",
     isWrite: true,
     inputSchema: {
@@ -433,14 +443,18 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         valor: { type: ["number", "string"] },
         valor_centavos: { type: "integer" },
         vencimento: { type: "string" },
-        conta_id: { type: "string" },
-        projeto: { type: "string" },
-        cliente_id: { type: "string" },
-        socio_id: { type: "string" },
-        fornecedor: { type: "string" },
+        conta_id: { type: ["string", "null"], description: "UUID da conta ou 'conta_geral'/null (somente pendentes)." },
+        projeto: { type: ["string", "null"], description: "UUID, nome ou slug do produto/projeto (ou 'geral'/null)." },
+        cliente_id: { type: ["string", "null"] },
+        socio_id: { type: ["string", "null"], description: "UUID, nome ou e-mail do sócio (use socios_listar)." },
+        categoria_id: { type: ["string", "null"] },
+        contrato_id: { type: ["string", "null"] },
+        item_contrato_id: { type: ["string", "null"] },
+        competencia: { type: ["string", "null"], description: "YYYY-MM" },
+        fornecedor: { type: ["string", "null"] },
         tipo_custo_dre: { type: "string" },
         forma_pagamento: { type: "string" },
-        observacao: { type: "string" },
+        observacao: { type: ["string", "null"] },
         pausar_regua_whatsapp: { type: "boolean" },
       },
       required: ["id"],
@@ -457,10 +471,17 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         .limit(1);
 
       if (!existing) throw new FinanceDomainError("nao_encontrado", `Lançamento não encontrado: ${id}`);
-      if (existing.status === "paid") {
+
+      const touchesFinancialFields =
+        args.valor !== undefined ||
+        args.valor_centavos !== undefined ||
+        args.vencimento !== undefined ||
+        args.conta_id !== undefined;
+
+      if (existing.status === "paid" && touchesFinancialFields) {
         throw new FinanceDomainError(
           "conflito_estado",
-          "Não é permitido editar um lançamento já liquidado. Execute lancamento_reverter_baixa antes.",
+          "Em lançamentos já liquidados, apenas campos de classificação (projeto, socio_id, categoria_id, contrato_id, fornecedor, tipo_custo_dre, observacao, etc.) podem ser editados. Para alterar valor, conta ou vencimento, execute lancamento_reverter_baixa antes.",
           { id: existing.id, status: "liquidado" },
         );
       }
@@ -485,8 +506,12 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         diff.vencimento = { antes: formatDateISO(existing.dueDate), depois: formatDateISO(dt) };
       }
       if (args.conta_id !== undefined) {
-        const acc = args.conta_id ? await verifyAccountExists(wsId, String(args.conta_id)) : null;
-        patch.accountId = acc?.id ?? null;
+        if (args.conta_id === null || args.conta_id === "" || args.conta_id === "conta_geral" || args.conta_id === "sem_conta") {
+          patch.accountId = null;
+        } else {
+          const acc = await verifyAccountExists(wsId, String(args.conta_id));
+          patch.accountId = acc.id;
+        }
         diff.conta_id = { antes: existing.accountId, depois: patch.accountId };
       }
       if (args.projeto !== undefined) {
@@ -500,9 +525,34 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         diff.cliente_id = { antes: existing.clientId, depois: patch.clientId };
       }
       if (args.socio_id !== undefined && existing.type === "outflow") {
-        if (args.socio_id) await verifyPartnerExists(String(args.socio_id));
-        patch.partnerId = args.socio_id || null;
+        const partner = args.socio_id ? await resolvePartnerId(wsId, args.socio_id) : null;
+        patch.partnerId = partner?.id ?? null;
         diff.socio_id = { antes: existing.partnerId, depois: patch.partnerId };
+      }
+      if (args.categoria_id !== undefined) {
+        if (args.categoria_id && !isUuid(args.categoria_id)) throw new FinanceDomainError("validacao", "categoria_id deve ser UUID válido ou null.");
+        patch.categoryId = args.categoria_id || null;
+        diff.categoria_id = { antes: existing.categoryId, depois: patch.categoryId };
+      }
+      if (args.contrato_id !== undefined) {
+        if (args.contrato_id && !isUuid(args.contrato_id)) throw new FinanceDomainError("validacao", "contrato_id deve ser UUID válido ou null.");
+        patch.saleId = args.contrato_id || null;
+        diff.contrato_id = { antes: existing.saleId, depois: patch.saleId };
+      }
+      if (args.item_contrato_id !== undefined) {
+        if (args.item_contrato_id && !isUuid(args.item_contrato_id)) throw new FinanceDomainError("validacao", "item_contrato_id deve ser UUID válido ou null.");
+        patch.saleItemId = args.item_contrato_id || null;
+        diff.item_contrato_id = { antes: existing.saleItemId, depois: patch.saleItemId };
+      }
+      if (args.competencia !== undefined) {
+        if (args.competencia === null || args.competencia === "") {
+          patch.referenceMonth = null;
+        } else {
+          const comp = String(args.competencia).trim();
+          if (!/^\d{4}-\d{2}$/.test(comp)) throw new FinanceDomainError("validacao", "competencia deve estar no formato YYYY-MM.");
+          patch.referenceMonth = comp;
+        }
+        diff.competencia = { antes: existing.referenceMonth, depois: patch.referenceMonth };
       }
       if (args.fornecedor !== undefined && existing.type === "outflow") {
         patch.supplierName = args.fornecedor ? String(args.fornecedor).trim() : null;
@@ -1880,7 +1930,8 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
   // 14. conta_bancaria_editar
   {
     name: "conta_bancaria_editar",
-    description: "Edita uma conta bancária existente (nome, tipo, saldo inicial, principal).",
+    description:
+      "Edita uma conta bancária existente (nome, tipo, saldo inicial, saldo atual conciliado com auditoria, principal).",
     requiredScope: "financeiro:escrever",
     isWrite: true,
     inputSchema: {
@@ -1892,6 +1943,9 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         tipo: { type: "string" },
         saldo_inicial: { type: ["number", "string"] },
         saldo_inicial_centavos: { type: "integer" },
+        saldo_atual: { type: ["number", "string"], description: "Ajuste direto/conciliação do saldo atual da conta em reais (registrado em auditoria)." },
+        saldo_atual_centavos: { type: "integer", description: "Alternativa exata em centavos para saldo_atual." },
+        motivo: { type: "string", description: "Motivo da conciliação/ajuste de saldo." },
         principal: { type: "boolean" },
         cor: { type: "string" },
       },
@@ -1915,10 +1969,22 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         patch.initialBalance = nextInit;
         patch.currentBalance = existing.currentBalance + (nextInit - existing.initialBalance);
       }
+      if (args.saldo_atual !== undefined || args.saldo_atual_centavos !== undefined) {
+        const nextCurrent = parseMoneyToCents({
+          valor: args.saldo_atual as any,
+          valor_centavos: args.saldo_atual_centavos as any,
+          fieldName: "saldo_atual",
+          allowZero: true,
+        });
+        patch.currentBalance = nextCurrent;
+      }
 
       if (!ctx.confirmed) {
         return buildDryRunResponse("conta_bancaria_editar", `Editar conta "${existing.name}".`, {
           conta_id: existing.id,
+          saldo_atual_antes: moneyFields(existing.currentBalance),
+          saldo_atual_depois: moneyFields(patch.currentBalance ?? existing.currentBalance),
+          motivo: args.motivo ?? null,
           alteracoes: patch,
         });
       }
@@ -2029,7 +2095,8 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
     },
     async execute(args, ctx) {
       const wsId = ctx.principal.workspaceId;
-      const partner = await verifyPartnerExists(String(args.socio_id ?? ""));
+      const partner = await resolvePartnerId(wsId, args.socio_id);
+      if (!partner) throw new FinanceDomainError("validacao", "socio_id é obrigatório (UUID, nome ou e-mail — consulte socios_listar).");
       const description = String(args.descricao ?? "").trim();
       if (!description) throw new FinanceDomainError("validacao", "descricao é obrigatória.");
       const amountCents = parseMoneyToCents({ valor: args.valor as any, valor_centavos: args.valor_centavos as any });
@@ -2758,18 +2825,63 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
               .where(and(eq(financialTransactionsTable.id, item.lancamento_id), eq(financialTransactionsTable.workspaceId, wsId), isNull(financialTransactionsTable.deletedAt)))
               .limit(1);
             if (!existing) throw new FinanceDomainError("nao_encontrado", `Item #${i + 1}: lançamento não encontrado.`);
-            if (existing.status === "paid") {
-              throw new FinanceDomainError("conflito_estado", `Item #${i + 1}: não é permitido editar lançamento liquidado sem reverter antes.`);
-            }
             const campos = (item.campos ?? {}) as Record<string, any>;
+            const touchesMoney =
+              campos.valor !== undefined ||
+              campos.valor_centavos !== undefined ||
+              campos.vencimento !== undefined ||
+              campos.conta_id !== undefined;
+            if (existing.status === "paid" && touchesMoney) {
+              throw new FinanceDomainError(
+                "conflito_estado",
+                `Item #${i + 1}: em lançamento liquidado só é permitido editar classificação (projeto, socio_id, categoria_id, contrato_id, fornecedor, observacao, etc.). Reverta a baixa antes para alterar valor, conta ou vencimento.`,
+              );
+            }
             const patch: Record<string, any> = { updatedAt: new Date() };
             if (campos.descricao !== undefined) patch.description = String(campos.descricao).trim();
             if (campos.valor !== undefined || campos.valor_centavos !== undefined) {
               patch.amount = parseMoneyToCents({ valor: campos.valor, valor_centavos: campos.valor_centavos });
             }
             if (campos.vencimento !== undefined) patch.dueDate = parseIsoDateToNoonUtc(campos.vencimento, "vencimento");
-            if (campos.conta_id !== undefined) patch.accountId = campos.conta_id || null;
+            if (campos.conta_id !== undefined) {
+              if (campos.conta_id === null || campos.conta_id === "" || campos.conta_id === "conta_geral" || campos.conta_id === "sem_conta") {
+                patch.accountId = null;
+              } else {
+                patch.accountId = (await verifyAccountExists(wsId, String(campos.conta_id))).id;
+              }
+            }
+            if (campos.projeto !== undefined) {
+              const { projectId } = await resolveProjectId(wsId, campos.projeto);
+              patch.projectId = projectId;
+            }
+            if (campos.socio_id !== undefined && existing.type === "outflow") {
+              const p = campos.socio_id ? await resolvePartnerId(wsId, campos.socio_id) : null;
+              patch.partnerId = p?.id ?? null;
+            }
+            if (campos.cliente_id !== undefined && existing.type === "inflow") {
+              if (campos.cliente_id) await verifyClientExists(wsId, String(campos.cliente_id));
+              patch.clientId = campos.cliente_id || null;
+            }
+            if (campos.categoria_id !== undefined) {
+              if (campos.categoria_id && !isUuid(campos.categoria_id)) throw new FinanceDomainError("validacao", `Item #${i + 1}: categoria_id inválido.`);
+              patch.categoryId = campos.categoria_id || null;
+            }
+            if (campos.contrato_id !== undefined) {
+              if (campos.contrato_id && !isUuid(campos.contrato_id)) throw new FinanceDomainError("validacao", `Item #${i + 1}: contrato_id inválido.`);
+              patch.saleId = campos.contrato_id || null;
+            }
+            if (campos.item_contrato_id !== undefined) {
+              if (campos.item_contrato_id && !isUuid(campos.item_contrato_id)) throw new FinanceDomainError("validacao", `Item #${i + 1}: item_contrato_id inválido.`);
+              patch.saleItemId = campos.item_contrato_id || null;
+            }
+            if (campos.competencia !== undefined) {
+              patch.referenceMonth = campos.competencia ? String(campos.competencia).trim() : null;
+            }
+            if (campos.observacao !== undefined) {
+              patch.notes = campos.observacao ? String(campos.observacao).trim() : null;
+            }
             if (campos.fornecedor !== undefined && existing.type === "outflow") patch.supplierName = campos.fornecedor || null;
+            if (campos.forma_pagamento !== undefined) patch.paymentMethod = normalizePaymentMethodToDb(campos.forma_pagamento);
             if (campos.tipo_custo_dre !== undefined) patch.costType = normalizeCostTypeToDb(campos.tipo_custo_dre, existing.type);
             if (existing.type === "inflow") patch.costType = null;
 
@@ -2869,9 +2981,16 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
               vencimento: { type: "string", description: "YYYY-MM-DD" },
               status: { type: "string", enum: ["pendente", "liquidado", "cancelado"], default: "pendente" },
               data_pagamento: { type: "string", description: "YYYY-MM-DD ou ISO-8601 (usado quando status='liquidado')." },
-              conta_id: { type: "string", description: "UUID da conta (padrão: conta principal)." },
+              conta_id: {
+                type: ["string", "null"],
+                description: "UUID da conta, 'conta_geral'/'sem_conta' (ou null) para histórico legado sem conta bancária, ou omita para usar a conta principal.",
+              },
+              atualizar_saldo_conta: {
+                type: "boolean",
+                description: "Override por item: false importa liquidado sem alterar o saldo da conta bancária (ideal para histórico legado no mesmo lote); se omitido, herda a configuração do lote.",
+              },
               cliente_id: { type: "string" },
-              socio_id: { type: "string" },
+              socio_id: { type: "string", description: "UUID, nome ou e-mail do sócio (consulte socios_listar)." },
               fornecedor: { type: "string" },
               projeto: { type: "string" },
               categoria_id: { type: "string" },
@@ -2937,6 +3056,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
 
       const seenBatchExt = new Set<string>();
       const projectCache = new Map<string, string | null>();
+      const partnerCache = new Map<string, string | null>();
       const duplicatedItems: Array<{ indice: number; external_id: string; lancamento_existente_id: string | null; motivo: string }> = [];
 
       interface PreparedImportRow {
@@ -2949,6 +3069,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         dueDate: Date;
         paidAt: Date | null;
         accountId: string | null;
+        applyBalance: boolean;
         paymentMethod: ReturnType<typeof normalizePaymentMethodToDb>;
         costType: ReturnType<typeof normalizeCostTypeToDb>;
         categoryId: string | null;
@@ -3011,7 +3132,9 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         const paidAt = statusDb === "paid" ? (parsedPaidAt ?? dueDate) : null;
 
         let accountId: string | null = defaultAccId;
-        if (it.conta_id !== undefined && it.conta_id !== null && String(it.conta_id).trim() !== "") {
+        if (it.conta_id === null) {
+          accountId = null;
+        } else if (it.conta_id !== undefined && String(it.conta_id).trim() !== "") {
           const accIdStr = String(it.conta_id).trim();
           if (accIdStr === "conta_geral" || accIdStr === "sem_conta") {
             accountId = null;
@@ -3021,6 +3144,8 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
             accountId = accIdStr;
           }
         }
+        const itemApplyBalance =
+          typeof it.atualizar_saldo_conta === "boolean" ? it.atualizar_saldo_conta : atualizarSaldo;
 
         let projectId: string | null = null;
         if (it.projeto !== undefined && it.projeto !== null && String(it.projeto).trim() !== "") {
@@ -3041,9 +3166,15 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         }
 
         let partnerId: string | null = null;
-        if (dbType === "outflow" && it.socio_id) {
-          if (!isUuid(it.socio_id)) throw new FinanceDomainError("validacao", `${idxLabel}.socio_id deve ser UUID.`);
-          partnerId = it.socio_id;
+        if (dbType === "outflow" && it.socio_id !== undefined && it.socio_id !== null && String(it.socio_id).trim() !== "") {
+          const sKey = String(it.socio_id).trim();
+          if (partnerCache.has(sKey)) {
+            partnerId = partnerCache.get(sKey)!;
+          } else {
+            const resolvedPartner = await resolvePartnerId(wsId, sKey);
+            partnerId = resolvedPartner?.id ?? null;
+            partnerCache.set(sKey, partnerId);
+          }
         }
 
         let categoryId: string | null = null;
@@ -3089,6 +3220,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           dueDate,
           paidAt,
           accountId,
+          applyBalance: itemApplyBalance,
           paymentMethod: normalizePaymentMethodToDb(it.forma_pagamento as string | undefined),
           costType: normalizeCostTypeToDb(it.tipo_custo_dre as string | undefined, dbType),
           categoryId,
@@ -3124,7 +3256,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           if (r.status === "paid") saidasLiquidadas += r.amount;
           else if (r.status === "pending") saidasPendentes += r.amount;
         }
-        if (atualizarSaldo && r.status === "paid" && r.accountId) {
+        if (r.applyBalance && r.status === "paid" && r.accountId) {
           const delta = r.type === "inflow" ? r.amount : -r.amount;
           deltaByAccount.set(r.accountId, (deltaByAccount.get(r.accountId) ?? 0) + delta);
         }
