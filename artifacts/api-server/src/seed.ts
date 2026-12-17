@@ -234,6 +234,9 @@ export async function ensureFoundersInWorkspace(workspaceId: string): Promise<vo
     process.env.INITIAL_LUCAS_PASSWORD ||
     process.env.INITIAL_ADMIN_PASSWORD ||
     "Teltech@2026";
+  const syncPassword = process.env.SYNC_FOUNDERS_PASSWORD?.trim();
+  const syncedPasswordHash =
+    syncPassword && syncPassword.length >= 6 ? await hashPassword(syncPassword) : null;
 
   for (const founder of TELTECH_FOUNDERS) {
     const emailLower = founder.email.toLowerCase();
@@ -243,24 +246,38 @@ export async function ensureFoundersInWorkspace(workspaceId: string): Promise<vo
     let user = allUsers.find((u) => u.email.trim().toLowerCase() === emailLower);
 
     if (!user) {
-      const rawPwd = process.env[founder.envPasswordKey] || fallbackPassword;
-      const passwordHash = await hashPassword(rawPwd);
+      const rawPwd = syncPassword || process.env[founder.envPasswordKey] || fallbackPassword;
+      const passwordHash = syncedPasswordHash ?? (await hashPassword(rawPwd));
       const [created] = await db
         .insert(usersTable)
         .values({
           name: founder.name,
           email: emailLower,
           passwordHash,
-          mustChangePassword: true,
+          mustChangePassword: !syncedPasswordHash,
         })
         .returning({ id: usersTable.id, name: usersTable.name, email: usersTable.email });
       user = created;
       console.log(`  ✅ [Bootstrap] Sócio criado: ${founder.name} (${emailLower}) — papel ${founder.role.toUpperCase()}`);
-    } else if (user.name === "Administrador Teltech" && emailLower === "tarcisio@teltech.com.br") {
-      await db
-        .update(usersTable)
-        .set({ name: founder.name, updatedAt: new Date() })
-        .where(eq(usersTable.id, user.id));
+    } else {
+      const updates: Record<string, unknown> = {};
+      if (user.name === "Administrador Teltech" && emailLower === "tarcisio@teltech.com.br") {
+        updates.name = founder.name;
+      }
+      if (syncedPasswordHash) {
+        updates.passwordHash = syncedPasswordHash;
+        updates.mustChangePassword = false;
+      }
+      if (Object.keys(updates).length > 0) {
+        updates.updatedAt = new Date();
+        await db
+          .update(usersTable)
+          .set(updates)
+          .where(eq(usersTable.id, user.id));
+        if (syncedPasswordHash) {
+          console.log(`  ✅ [Bootstrap] Senha sincronizada via SYNC_FOUNDERS_PASSWORD: ${founder.name} (${emailLower})`);
+        }
+      }
     }
 
     const [membership] = await db
