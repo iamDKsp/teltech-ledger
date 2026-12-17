@@ -447,6 +447,114 @@ export function accountTypeToMcp(dbValue: string): string {
   return ACCOUNT_TYPE_TO_MCP[dbValue] ?? dbValue;
 }
 
+// ─── Client Type Classification (Beta Tester / Cortesia / Interno / Teste) ───
+
+export const CLIENT_TYPES = ["normal", "beta_tester", "cortesia", "interno", "teste"] as const;
+export type ClientType = (typeof CLIENT_TYPES)[number];
+
+export const NON_BILLABLE_CLIENT_TYPES = ["beta_tester", "cortesia", "interno", "teste"] as const;
+export type NonBillableClientType = (typeof NON_BILLABLE_CLIENT_TYPES)[number];
+
+export const CLIENT_TYPE_LABELS: Record<ClientType, string> = {
+  normal: "Normal (Pagante)",
+  beta_tester: "Beta Tester",
+  cortesia: "Cortesia",
+  interno: "Interno",
+  teste: "Teste",
+};
+
+export function isNonBillableClientType(clientType?: string | null): boolean {
+  if (!clientType) return false;
+  return clientType !== "normal";
+}
+
+export function isBetaTesterClient(client?: { clientType?: string | null } | null): boolean {
+  return client?.clientType === "beta_tester";
+}
+
+export function isNonBillableClient(client?: { clientType?: string | null } | null): boolean {
+  return isNonBillableClientType(client?.clientType);
+}
+
+export function normalizeClientType(value: unknown, fallback: ClientType = "normal"): ClientType {
+  if (value === undefined || value === null || value === "") return fallback;
+  if (typeof value !== "string") {
+    throw new FinanceDomainError("validacao", `tipo_cliente inválido.`, {
+      permitidos: [...CLIENT_TYPES],
+    });
+  }
+  const normalized = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if ((CLIENT_TYPES as readonly string[]).includes(normalized)) {
+    return normalized as ClientType;
+  }
+  throw new FinanceDomainError("validacao", `tipo_cliente inválido: "${value}".`, {
+    permitidos: [...CLIENT_TYPES],
+  });
+}
+
+export interface ClientBaseBreakdown {
+  total: number;
+  ativos_total: number;
+  ativos_pagantes: number;
+  beta_testers: number;
+  beta_testers_ativos: number;
+  cortesia: number;
+  interno: number;
+  teste: number;
+  nao_pagantes_ativos: number;
+  inativos: number;
+}
+
+export function summarizeClientsByType(
+  clients: Array<{ status: string; clientType?: string | null }>,
+): ClientBaseBreakdown {
+  let ativosTotal = 0;
+  let ativosPagantes = 0;
+  let betaTesters = 0;
+  let betaTestersAtivos = 0;
+  let cortesia = 0;
+  let interno = 0;
+  let teste = 0;
+  let naoPagantesAtivos = 0;
+  let inativos = 0;
+
+  for (const c of clients) {
+    const type = (c.clientType ?? "normal") as ClientType;
+    const isActive = c.status === "active";
+    if (isActive) ativosTotal += 1;
+    else inativos += 1;
+
+    if (type === "beta_tester") {
+      betaTesters += 1;
+      if (isActive) betaTestersAtivos += 1;
+    } else if (type === "cortesia") {
+      cortesia += 1;
+    } else if (type === "interno") {
+      interno += 1;
+    } else if (type === "teste") {
+      teste += 1;
+    }
+
+    if (isActive) {
+      if (isNonBillableClientType(type)) naoPagantesAtivos += 1;
+      else ativosPagantes += 1;
+    }
+  }
+
+  return {
+    total: clients.length,
+    ativos_total: ativosTotal,
+    ativos_pagantes: ativosPagantes,
+    beta_testers: betaTesters,
+    beta_testers_ativos: betaTestersAtivos,
+    cortesia,
+    interno,
+    teste,
+    nao_pagantes_ativos: naoPagantesAtivos,
+    inativos,
+  };
+}
+
 // ─── Pagination helper ────────────────────────────────────────────────────────
 
 export function parsePagination(
@@ -539,14 +647,17 @@ export function calculateMonthlyDre(input: {
   month: number; // 1..12
   taxRatePercent: number; // basis points (600 = 6.00%)
   regime?: "caixa" | "competencia";
+  nonBillableClientIds?: ReadonlySet<string>;
 }): DreResult {
   const regime = input.regime ?? "caixa";
   const periodKey = `${input.year}-${String(input.month).padStart(2, "0")}`;
+  const nonBillableIds = input.nonBillableClientIds;
 
   const activePaid = input.transactions.filter((t) => {
     if (t.deletedAt) return false;
     if (isAbonadoTransaction(t)) return false;
     if (t.status !== "paid") return false;
+    if (t.type === "inflow" && t.clientId && nonBillableIds?.has(t.clientId)) return false;
     const refDate = regime === "caixa" ? (t.paidAt ?? t.dueDate) : t.dueDate;
     const dateISO = regime === "caixa" && t.paidAt
       ? formatTimestampSaoPaulo(t.paidAt)?.slice(0, 7)
@@ -640,12 +751,15 @@ export interface ProductProfitabilityRow {
   margin: number;
   marginPercent: number;
   activeClientsCount: number;
+  activeBetaTestersCount: number;
+  activeNonBillableClientsCount: number;
+  averageTicketCents: number;
 }
 
 export function calculateProductProfitability(input: {
   transactions: TxForCalculation[];
   projects: Array<{ id: string; name: string; color: string }>;
-  clients: Array<{ id: string; projectId?: string | null; status: string }>;
+  clients: Array<{ id: string; projectId?: string | null; status: string; clientType?: string | null }>;
   month?: number | null; // 1..12
   year?: number | null;
   regime?: "caixa" | "competencia";
@@ -654,9 +768,13 @@ export function calculateProductProfitability(input: {
   const periodKey = isMonthly ? `${input.year}-${String(input.month).padStart(2, "0")}` : null;
   const regime = input.regime ?? "caixa";
   const clientProjectMap = new Map(input.clients.map((c) => [c.id, c.projectId ?? null]));
+  const nonBillableClientIds = new Set(
+    input.clients.filter((c) => isNonBillableClientType(c.clientType)).map((c) => c.id),
+  );
 
   const filtered = input.transactions.filter((t) => {
     if (t.deletedAt || isAbonadoTransaction(t) || t.status !== "paid") return false;
+    if (t.type === "inflow" && t.clientId && nonBillableClientIds.has(t.clientId)) return false;
     if (!isMonthly) return true;
     const refDate = regime === "caixa" ? (t.paidAt ?? t.dueDate) : t.dueDate;
     const dateKey = regime === "caixa" && t.paidAt
@@ -674,7 +792,11 @@ export function calculateProductProfitability(input: {
     const cogs = projTxs.filter((t) => t.type === "outflow").reduce((s, t) => s + t.amount, 0);
     const margin = revenue - cogs;
     const marginPercent = revenue > 0 ? Math.round((margin / revenue) * 100) : 0;
-    const activeClientsCount = input.clients.filter((c) => c.projectId === p.id && c.status === "active").length;
+    const activeProjClients = input.clients.filter((c) => c.projectId === p.id && c.status === "active");
+    const activeClientsCount = activeProjClients.filter((c) => !isNonBillableClientType(c.clientType)).length;
+    const activeBetaTestersCount = activeProjClients.filter((c) => c.clientType === "beta_tester").length;
+    const activeNonBillableClientsCount = activeProjClients.filter((c) => isNonBillableClientType(c.clientType)).length;
+    const averageTicketCents = activeClientsCount > 0 ? Math.round(revenue / activeClientsCount) : 0;
 
     return {
       id: p.id,
@@ -685,6 +807,9 @@ export function calculateProductProfitability(input: {
       margin,
       marginPercent,
       activeClientsCount,
+      activeBetaTestersCount,
+      activeNonBillableClientsCount,
+      averageTicketCents,
     };
   });
 
@@ -716,14 +841,19 @@ export interface DiagnosticIssue {
 
 export function detectFinancialInconsistencies(input: {
   transactions: TxForCalculation[];
-  clients: Array<{ id: string; name: string; document?: string | null; status: string }>;
+  clients: Array<{ id: string; name: string; document?: string | null; status: string; clientType?: string | null }>;
   accounts: Array<{ id: string; name: string; isActive: boolean }>;
-  sales: Array<{ id: string; clientId: string; title: string; status: string }>;
-  saleItems: Array<{ id: string; saleId: string; kind: string; status: string; label: string }>;
+  sales: Array<{ id: string; clientId: string; title: string; status: string; isBillable?: boolean | null }>;
+  saleItems: Array<{ id: string; saleId: string; kind: string; status: string; label: string; isBillable?: boolean | null }>;
   todayISO?: string;
 }): DiagnosticIssue[] {
   const todayISO = input.todayISO ?? todaySaoPauloISO();
-  const nonDeletedNonCancelledTxs = input.transactions.filter((t) => !t.deletedAt && t.status !== "cancelled");
+  const nonBillableClientIds = new Set(
+    input.clients.filter((c) => isNonBillableClientType(c.clientType)).map((c) => c.id),
+  );
+  const nonDeletedNonCancelledTxs = input.transactions.filter(
+    (t) => !t.deletedAt && t.status !== "cancelled" && !(t.type === "inflow" && t.clientId && nonBillableClientIds.has(t.clientId)),
+  );
   const activeTxs = nonDeletedNonCancelledTxs.filter((t) => !isAbonadoTransaction(t));
   const activeAccountIds = new Set(input.accounts.filter((a) => a.isActive).map((a) => a.id));
   const clientNameById = new Map(input.clients.map((c) => [c.id, c.name]));
@@ -861,8 +991,10 @@ export function detectFinancialInconsistencies(input: {
     });
   }
 
-  // 5. Clientes ativos sem CPF/CNPJ
-  const clientsWithoutDoc = input.clients.filter((c) => c.status === "active" && (!c.document || !c.document.trim()));
+  // 5. Clientes ativos pagantes sem CPF/CNPJ
+  const clientsWithoutDoc = input.clients.filter(
+    (c) => c.status === "active" && !isNonBillableClientType(c.clientType) && (!c.document || !c.document.trim()),
+  );
   if (clientsWithoutDoc.length > 0) {
     issues.push({
       tipo: "clientes_sem_documento",
@@ -876,11 +1008,15 @@ export function detectFinancialInconsistencies(input: {
     });
   }
 
-  // 6. Contratos/vendas ativos sem cobranças geradas
-  const activeSaleIds = new Set(input.sales.filter((s) => s.status === "active").map((s) => s.id));
+  // 6. Contratos/vendas ativos cobráveis sem cobranças geradas (contratos de beta testers / não cobráveis são ignorados)
+  const activeSaleIds = new Set(
+    input.sales
+      .filter((s) => s.status === "active" && s.isBillable !== false && !nonBillableClientIds.has(s.clientId))
+      .map((s) => s.id),
+  );
   const txSaleItemIds = new Set(nonDeletedNonCancelledTxs.map((t) => t.saleItemId).filter(Boolean) as string[]);
   const itemsWithoutCharges = input.saleItems.filter(
-    (item) => activeSaleIds.has(item.saleId) && item.status === "active" && !txSaleItemIds.has(item.id),
+    (item) => activeSaleIds.has(item.saleId) && item.status === "active" && item.isBillable !== false && !txSaleItemIds.has(item.id),
   );
   if (itemsWithoutCharges.length > 0) {
     issues.push({
@@ -963,16 +1099,22 @@ export interface ActiveMrrResult {
   monthMrrCents: number;
   abonadoMonthCents: number;
   abonadoMonthCount: number;
+  activePayingClientsCount: number;
+  activeBetaTestersCount: number;
+  activeNonBillableClientsCount: number;
+  averageTicketCents: number;
 }
 
 /**
  * Computes active MRR for a target month (`YYYY-MM`), ensuring:
- * - inactive clients and cancelled sales/items are excluded (churn immediately lowers MRR);
- * - abonado monthly fees (referral abono or free conversion month) are NEVER counted as MRR/revenue in the abonado month.
+ * - inactive clients, non-billable clients (beta_tester, cortesia, interno, teste), non-billable reference contracts,
+ *   and cancelled sales/items are excluded (churn / beta classification immediately lowers MRR);
+ * - abonado monthly fees (referral abono or free conversion month) are NEVER counted as MRR/revenue in the abonado month;
+ * - ticket médio uses strictly active paying clients as denominator.
  */
 export function calculateActiveMrr(input: {
-  clients: Array<{ id: string; status: string }>;
-  sales: Array<{ id: string; clientId: string; status: string }>;
+  clients: Array<{ id: string; status: string; clientType?: string | null }>;
+  sales: Array<{ id: string; clientId: string; status: string; isBillable?: boolean | null }>;
   saleItems: Array<{
     id: string;
     saleId: string;
@@ -980,6 +1122,7 @@ export function calculateActiveMrr(input: {
     status: string;
     fixedAmount?: number | null;
     billingSource?: string | null;
+    isBillable?: boolean | null;
   }>;
   saleModules?: Array<{
     saleItemId: string;
@@ -995,11 +1138,30 @@ export function calculateActiveMrr(input: {
   const refMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 12, 0, 0);
   const saleModules = input.saleModules ?? [];
 
-  const activeClientIds = new Set(input.clients.filter((c) => c.status === "active").map((c) => c.id));
-  const activeSales = input.sales.filter((s) => s.status === "active" && activeClientIds.has(s.clientId));
+  const nonBillableClientIds = new Set(
+    input.clients.filter((c) => isNonBillableClientType(c.clientType)).map((c) => c.id),
+  );
+  const activePayingClients = input.clients.filter(
+    (c) => c.status === "active" && !isNonBillableClientType(c.clientType),
+  );
+  const activePayingClientIds = new Set(activePayingClients.map((c) => c.id));
+  const activeBetaTestersCount = input.clients.filter(
+    (c) => c.status === "active" && c.clientType === "beta_tester",
+  ).length;
+  const activeNonBillableClientsCount = input.clients.filter(
+    (c) => c.status === "active" && isNonBillableClientType(c.clientType),
+  ).length;
+
+  const activeSales = input.sales.filter(
+    (s) => s.status === "active" && s.isBillable !== false && activePayingClientIds.has(s.clientId),
+  );
   const activeSaleById = new Map(activeSales.map((s) => [s.id, s]));
   const activeSubs = input.saleItems.filter(
-    (i) => i.kind === "subscription" && activeSaleById.has(i.saleId) && (i.status === "active" || i.status === "awaiting_start"),
+    (i) =>
+      i.kind === "subscription" &&
+      i.isBillable !== false &&
+      activeSaleById.has(i.saleId) &&
+      (i.status === "active" || i.status === "awaiting_start"),
   );
 
   const txMonthKey = (t: TxForCalculation) => t.referenceMonth ?? formatDateISO(t.dueDate)?.slice(0, 7) ?? "";
@@ -1008,6 +1170,7 @@ export function calculateActiveMrr(input: {
     (t) =>
       !t.deletedAt &&
       t.type === "inflow" &&
+      (!t.clientId || !nonBillableClientIds.has(t.clientId)) &&
       isAbonadoTransaction(t) &&
       (t.isRecurring || t.revenueType === "recurring") &&
       txMonthKey(t) === input.periodKey,
@@ -1026,6 +1189,7 @@ export function calculateActiveMrr(input: {
 
   let grossContractedMrrCents = 0;
   let netContractedMrrCents = 0;
+  const payingClientsWithSub = new Set<string>();
 
   for (const item of activeSubs) {
     let itemAmount = 0;
@@ -1041,11 +1205,13 @@ export function calculateActiveMrr(input: {
       itemAmount = (activeMods.length > 0 ? activeMods : itemMods).reduce((sum, m) => sum + m.price, 0);
     }
 
+    const sale = activeSaleById.get(item.saleId);
+    if (sale && itemAmount > 0) payingClientsWithSub.add(sale.clientId);
+
     grossContractedMrrCents += itemAmount;
     if (abonadoSaleItemIds.has(item.id)) {
       continue;
     }
-    const sale = activeSaleById.get(item.saleId);
     const clientCredit = sale ? (abonadoStandaloneByClient.get(sale.clientId) ?? 0) : 0;
     if (sale && clientCredit > 0) {
       const deducted = Math.min(itemAmount, clientCredit);
@@ -1061,6 +1227,7 @@ export function calculateActiveMrr(input: {
       (t) =>
         !t.deletedAt &&
         t.type === "inflow" &&
+        (!t.clientId || !nonBillableClientIds.has(t.clientId)) &&
         (t.isRecurring || t.revenueType === "recurring") &&
         t.status !== "cancelled" &&
         !isAbonadoTransaction(t) &&
@@ -1069,6 +1236,8 @@ export function calculateActiveMrr(input: {
     .reduce((s, t) => s + t.amount, 0);
 
   const mrrCents = activeSubs.length > 0 ? netContractedMrrCents : monthMrrCents;
+  const ticketDenominator = activePayingClients.length > 0 ? activePayingClients.length : payingClientsWithSub.size;
+  const averageTicketCents = ticketDenominator > 0 ? Math.round(mrrCents / ticketDenominator) : 0;
 
   return {
     mrrCents,
@@ -1077,6 +1246,10 @@ export function calculateActiveMrr(input: {
     monthMrrCents,
     abonadoMonthCents,
     abonadoMonthCount: abonadoRecurringMonthTxs.length,
+    activePayingClientsCount: activePayingClients.length,
+    activeBetaTestersCount,
+    activeNonBillableClientsCount,
+    averageTicketCents,
   };
 }
 
@@ -1094,15 +1267,20 @@ export interface ReceivablesForecastResult {
 
 /**
  * Computes monthly receivable forecast, overdue receivables (inadimplência), and future contracted receivables.
- * Explicitly guarantees that abonado transactions are NEVER counted as pending forecast or overdue.
+ * Explicitly guarantees that abonado transactions AND non-billable clients (beta_tester, cortesia, interno, teste)
+ * are NEVER counted as pending forecast or overdue.
  */
 export function calculateReceivablesForecast(input: {
   transactions: TxForCalculation[];
   periodStartISO: string;
   periodEndISO: string;
   todayISO: string;
+  nonBillableClientIds?: ReadonlySet<string>;
 }): ReceivablesForecastResult {
-  const validInflows = input.transactions.filter((t) => !t.deletedAt && t.type === "inflow");
+  const nonBillableIds = input.nonBillableClientIds;
+  const validInflows = input.transactions.filter(
+    (t) => !t.deletedAt && t.type === "inflow" && (!t.clientId || !nonBillableIds?.has(t.clientId)),
+  );
   const pendingInflows = validInflows.filter((t) => t.status === "pending" && !isAbonadoTransaction(t));
 
   const prevMes = pendingInflows.filter((t) => {

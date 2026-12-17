@@ -10,6 +10,8 @@ import {
   revertReferralOnPaymentReversalInTx,
 } from "./referrals-domain";
 import { enqueueDueLeadCadenceMessages, markMatchingLeadsConverted, upsertDemoLeadFromWebhook } from "./lead-cadence";
+import { applyClientTypeTransitionInTx } from "./client-type-domain";
+import { isNonBillableClientType } from "./finance-format";
 import { parseDay } from "./sales-schedule";
 import { ClientPhotoFiles, validatePhotoUrl, type PhotoStorageOptions } from "./client-photo";
 import {
@@ -159,7 +161,8 @@ class WebhookSync {
         [existing] = await this.tx.select().from(clientsTable).where(eq(clientsTable.id, matchedId)).limit(1).for("update");
       }
     }
-    const { externalId, version, photo: incomingPhoto, ...fields } = data;
+    const { externalId, version, photo: incomingPhoto, clientType: incomingClientTypeRaw, tipo_cliente: incomingTipoClienteRaw, ...fields } = data;
+    const incomingClientType = incomingClientTypeRaw ?? incomingTipoClienteRaw;
     // First linking must not erase manual contact details absent in the source.
     if (existing && (!link || link.version === 0)) {
       fields.document ??= existing.document;
@@ -167,11 +170,25 @@ class WebhookSync {
       fields.phone ??= existing.phone;
       fields.notes ??= existing.notes;
     }
-    const [client] = existing
+    let [client] = existing
       ? await this.tx.update(clientsTable).set({ ...fields, updatedAt: new Date(),
           ...(existing.phone !== fields.phone ? { whatsappOptIn: false, whatsappOptInAt: null } : {}),
         }).where(eq(clientsTable.id, existing.id)).returning()
-      : await this.tx.insert(clientsTable).values({ ...fields, workspaceId: this.config.workspaceId, projectId: this.config.projectId }).returning();
+      : await this.tx.insert(clientsTable).values({
+          ...fields,
+          clientType: incomingClientType ?? "normal",
+          workspaceId: this.config.workspaceId,
+          projectId: this.config.projectId,
+        }).returning();
+    if (existing && incomingClientType && incomingClientType !== (existing.clientType ?? "normal")) {
+      const transition = await applyClientTypeTransitionInTx(this.tx, {
+        workspaceId: this.config.workspaceId,
+        client,
+        nextType: incomingClientType,
+        generateChargesOnConvertToNormal: false,
+      });
+      client = transition.client;
+    }
     await this.saveEntity("client", externalId, client.id, version, hash);
     await this.audit("webhook_client_upsert", externalId, null, { clientId: client.id, version, linkedExisting: Boolean(existing && !link) });
     if (client.status === "active" && client.phone) {
@@ -210,7 +227,10 @@ class WebhookSync {
     const outcome = compareEntityVersion(data.version, hash, link);
     let row = link ? await this.loadBase(link) : undefined;
     if (outcome !== "apply") return { id: link!.internalId, outcome };
-    if (!link && invoiceCount === 0) throw new WebhookError(422, "initial_invoice_required", "Uma base nova exige ao menos uma fatura em data.invoices.");
+    const [clientRow] = await this.tx.select({ clientType: clientsTable.clientType }).from(clientsTable)
+      .where(and(eq(clientsTable.id, clientId), eq(clientsTable.workspaceId, this.config.workspaceId))).limit(1);
+    const isBillable = !isNonBillableClientType(clientRow?.clientType);
+    if (!link && invoiceCount === 0 && isBillable) throw new WebhookError(422, "initial_invoice_required", "Uma base nova exige ao menos uma fatura em data.invoices.");
     if (!link) {
       const localSubscriptions = await this.tx.select({ item: saleItemsTable, sale: clientSalesTable }).from(saleItemsTable)
         .innerJoin(clientSalesTable, eq(saleItemsTable.saleId, clientSalesTable.id)).where(and(
@@ -239,15 +259,15 @@ class WebhookSync {
     if (!saleId) {
       const [sale] = await this.tx.insert(clientSalesTable).values({
         workspaceId: this.config.workspaceId, clientId, projectId: this.config.projectId,
-        title: data.name, status: data.status,
+        title: data.name, status: data.status, isBillable,
       }).returning();
       saleId = sale.id;
     } else {
-      await this.tx.update(clientSalesTable).set({ title: data.name, status: data.status, updatedAt: new Date() }).where(eq(clientSalesTable.id, saleId));
+      await this.tx.update(clientSalesTable).set({ title: data.name, status: data.status, isBillable, updatedAt: new Date() }).where(eq(clientSalesTable.id, saleId));
     }
     const fields = { label: data.name, fixedAmount: data.monthlyAmount, billingDay: data.billingDay,
       startDate: parseDay(data.startDate)!, endDate: data.endDate ? parseDay(data.endDate)! : null,
-      status: data.status, billingSource: "external", updatedAt: new Date() };
+      status: data.status, billingSource: "external", isBillable, updatedAt: new Date() };
     const [item] = row
       ? await this.tx.update(saleItemsTable).set(fields).where(eq(saleItemsTable.id, row.item.id)).returning()
       : await this.tx.insert(saleItemsTable).values({ ...fields, workspaceId: this.config.workspaceId, saleId, kind: "subscription", startMode: "fixed_date" }).returning();
@@ -280,6 +300,9 @@ class WebhookSync {
     const baseLink = await this.entity("base", baseExternalId);
     if (!baseLink) throw new WebhookError(409, "base_not_synced", "Envie base.upsert antes da fatura.");
     const { item, sale } = await this.loadBase(baseLink);
+    const [clientRow] = await this.tx.select({ clientType: clientsTable.clientType }).from(clientsTable)
+      .where(and(eq(clientsTable.id, sale.clientId), eq(clientsTable.workspaceId, this.config.workspaceId))).limit(1);
+    const isNonBillableClient = isNonBillableClientType(clientRow?.clientType) || sale.isBillable === false || item.isBillable === false;
     const link = await this.entity("invoice", data.externalId);
     if (link && link.parentExternalId !== baseExternalId) throw new WebhookError(409, "invoice_base_conflict", "Fatura já vinculada a outra base.");
     const hash = hashPayload(JSON.stringify({ ...data, baseExternalId }));
@@ -287,6 +310,17 @@ class WebhookSync {
     let [existing] = link ? await this.tx.select().from(financialTransactionsTable)
       .where(and(eq(financialTransactionsTable.id, link.internalId), eq(financialTransactionsTable.workspaceId, this.config.workspaceId))).limit(1).for("update") : [];
     if (link && !existing) this.missingInternal();
+    if (isNonBillableClient && data.status === "pending") {
+      if (existing && existing.status === "pending") {
+        await this.tx.update(financialTransactionsTable)
+          .set({ status: "cancelled", pauseBilling: true, updatedAt: new Date() })
+          .where(eq(financialTransactionsTable.id, existing.id));
+      }
+      await this.audit("webhook_invoice_skipped_non_billable", data.externalId, existing?.id ?? null, {
+        clientId: sale.clientId, clientType: clientRow?.clientType ?? "normal", status: data.status,
+      });
+      return { id: existing?.id ?? item.id, outcome: "unchanged" as const };
+    }
     if (!link) {
       // Claim an existing charge for the manually-linked contract by competence.
       // Never create another row for a charge already in the ledger.

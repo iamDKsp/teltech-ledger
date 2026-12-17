@@ -11,7 +11,7 @@ import {
   financialTransactionsTable,
   clientsTable
 } from "@workspace/db";
-import { eq, and, lte, inArray, desc, asc, isNull } from "drizzle-orm";
+import { eq, and, or, lte, inArray, desc, asc, isNull } from "drizzle-orm";
 import { requireAuth, type AuthenticatedRequest } from "../middlewares/auth";
 import { type Request, type Response } from "express";
 
@@ -193,6 +193,7 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
             eq(financialTransactionsTable.type, "inflow"),
             eq(financialTransactionsTable.status, "pending"),
             eq(financialTransactionsTable.abonado, false),
+            or(isNull(clientsTable.id), eq(clientsTable.clientType, "normal")),
             lte(financialTransactionsTable.dueDate, monthEnd),
             isNull(financialTransactionsTable.deletedAt)
           )
@@ -244,6 +245,7 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
               eq(financialTransactionsTable.type, "inflow"),
               eq(financialTransactionsTable.status, "pending"),
               eq(financialTransactionsTable.abonado, false),
+              or(isNull(clientsTable.id), eq(clientsTable.clientType, "normal")),
               isNull(financialTransactionsTable.deletedAt)
             )
           )

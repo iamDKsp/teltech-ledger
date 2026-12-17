@@ -153,6 +153,9 @@ interface Client {
   photoUrl?: string | null;
   whatsappOptIn: boolean;
   status: string;
+  clientType?: "normal" | "beta_tester" | "cortesia" | "interno" | "teste";
+  convertedToNormalAt?: string | null;
+  data_conversao?: string | null;
   notes?: string;
   projectId?: string;
   projectName?: string;
@@ -293,6 +296,10 @@ interface DashboardData {
   mrr: number;
   contractedMrr?: number;
   monthMrr?: number;
+  averageTicket?: number;
+  activePayingClientsCount?: number;
+  activeBetaTestersCount?: number;
+  activeNonBillableClientsCount?: number;
   oneTimeContracted?: number;
   contractedReceivable?: number;
   monthInflow: number;
@@ -4044,9 +4051,14 @@ function CockpitView({
             {
               label: "MRR — Carteira Recorrente",
               value: dashboard.contractedMrr || dashboard.mrr || 0,
-              hint: dashboard.monthMrr !== undefined && dashboard.monthMrr !== (dashboard.contractedMrr || dashboard.mrr)
-                ? `${formatBRL(dashboard.monthMrr)} com vencimento no mês · ${formatBRL(Math.max(0, (dashboard.contractedMrr || dashboard.mrr) - dashboard.monthMrr))} nos próximos ciclos`
-                : "Receita recorrente total (SaaS + manutenção)",
+              hint: [
+                dashboard.monthMrr !== undefined && dashboard.monthMrr !== (dashboard.contractedMrr || dashboard.mrr)
+                  ? `${formatBRL(dashboard.monthMrr)} no mês · ${formatBRL(Math.max(0, (dashboard.contractedMrr || dashboard.mrr) - dashboard.monthMrr))} próximos ciclos`
+                  : "Receita recorrente (apenas pagantes)",
+                dashboard.activePayingClientsCount !== undefined
+                  ? `${dashboard.activePayingClientsCount} pagante(s)${(dashboard.activeBetaTestersCount ?? 0) > 0 ? ` · ${dashboard.activeBetaTestersCount} beta tester(s) fora do MRR` : ""}`
+                  : null,
+              ].filter(Boolean).join(" · "),
               color: "#A78BFA",
             },
             { label: "Projetos / Entradas do mês", value: dashboard.oneTimeContracted ?? 0, hint: "Receita pontual prevista", color: "#60A5FA" },
@@ -6385,16 +6397,21 @@ function ClientsView({
     }
   };
   const [statusFilter, setStatusFilter] = useState<"active" | "all" | "inactive">("active");
+  const [typeFilter, setTypeFilter] = useState<"all" | "normal" | "beta_tester" | "cortesia" | "interno" | "teste">("all");
 
   const activeCount = clients.filter(c => c.status !== "inactive").length;
+  const activePayingCount = clients.filter(c => c.status !== "inactive" && (c.clientType ?? "normal") === "normal").length;
+  const activeBetaCount = clients.filter(c => c.status !== "inactive" && c.clientType === "beta_tester").length;
+  const betaTotalCount = clients.filter(c => c.clientType === "beta_tester").length;
   const inactiveCount = clients.filter(c => c.status === "inactive").length;
 
   const filteredClients = clients.filter(c => {
     const matchesSearch = c.name.toLowerCase().includes(searchClient.toLowerCase()) ||
       (c.document || "").includes(searchClient);
     if (!matchesSearch) return false;
-    if (statusFilter === "active") return c.status !== "inactive";
-    if (statusFilter === "inactive") return c.status === "inactive";
+    if (statusFilter === "active" && c.status === "inactive") return false;
+    if (statusFilter === "inactive" && c.status !== "inactive") return false;
+    if (typeFilter !== "all" && (c.clientType ?? "normal") !== typeFilter) return false;
     return true;
   });
 
@@ -6512,7 +6529,7 @@ function ClientsView({
           />
         </div>
 
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
           {[
             { id: "active",   label: `Ativos (${activeCount})` },
             { id: "all",      label: `Todos (${clients.length})` },
@@ -6536,6 +6553,37 @@ function ClientsView({
               {tab.label}
             </button>
           ))}
+          <span style={{ width: 1, height: 18, background: "rgba(255,255,255,0.1)", margin: "0 2px" }} />
+          {[
+            { id: "all",         label: "Todos os tipos" },
+            { id: "normal",      label: `Pagantes (${activePayingCount})` },
+            { id: "beta_tester", label: `Beta Testers (${activeBetaCount}${betaTotalCount > activeBetaCount ? `/${betaTotalCount}` : ""})` },
+            { id: "cortesia",    label: "Cortesia" },
+            { id: "interno",     label: "Interno" },
+            { id: "teste",       label: "Teste" },
+          ].map((tab) => (
+            <button
+              key={`type-${tab.id}`}
+              type="button"
+              onClick={() => setTypeFilter(tab.id as any)}
+              style={{
+                padding: "5px 10px",
+                borderRadius: 20,
+                fontSize: 11,
+                fontWeight: typeFilter === tab.id ? 700 : 500,
+                background: typeFilter === tab.id
+                  ? (tab.id === "beta_tester" ? "rgba(6,182,212,0.2)" : "rgba(16,185,129,0.18)")
+                  : "rgba(255,255,255,0.03)",
+                border: typeFilter === tab.id
+                  ? (tab.id === "beta_tester" ? "1px solid #06B6D4" : "1px solid #10B981")
+                  : "1px solid rgba(255,255,255,0.08)",
+                color: typeFilter === tab.id ? "#fff" : "#a1a1aa",
+                cursor: "pointer",
+              }}
+            >
+              {tab.label}
+            </button>
+          ))}
         </div>
       </div>
 
@@ -6543,16 +6591,28 @@ function ClientsView({
         <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "repeat(auto-fill, minmax(320px, 1fr))", gap: 14 }}>
           {filteredClients.map((client) => {
             const isInactive = client.status === "inactive";
+            const clientType = client.clientType ?? "normal";
+            const isNonBillable = clientType !== "normal";
+            const clientTypeLabel =
+              clientType === "beta_tester"
+                ? "Beta Tester"
+                : clientType === "cortesia"
+                  ? "Cortesia"
+                  : clientType === "interno"
+                    ? "Interno"
+                    : clientType === "teste"
+                      ? "Teste"
+                      : "Pagante";
             const clientTxs = transactions.filter(t => t.clientId === client.id && t.type === "inflow");
-            const totalBilled = clientTxs.filter(t => t.status === "paid" && !t.abonado).reduce((s, t) => s + t.amount, 0);
-            const pendingTxs = clientTxs.filter(t => t.status === "pending" && !t.abonado).sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime());
+            const totalBilled = isNonBillable ? 0 : clientTxs.filter(t => t.status === "paid" && !t.abonado).reduce((s, t) => s + t.amount, 0);
+            const pendingTxs = isNonBillable ? [] : clientTxs.filter(t => t.status === "pending" && !t.abonado).sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime());
             const todayIso = new Date().toISOString().slice(0, 10);
             const overdueTxs = pendingTxs.filter(t => t.computedStatus === "overdue" || t.dueDate.slice(0, 10) < todayIso);
             const futureTxs = pendingTxs.filter(t => t.computedStatus !== "overdue" && t.dueDate.slice(0, 10) >= todayIso);
             const overdueAmount = overdueTxs.reduce((s, t) => s + t.amount, 0);
             const futureAmount = futureTxs.reduce((s, t) => s + t.amount, 0);
-            const hasOverdue = overdueTxs.length > 0;
-            const canSendBilling = Boolean(client.whatsappOptIn && client.phone?.replace(/\D/g, "") && !isInactive && pendingTxs.length > 0);
+            const hasOverdue = !isNonBillable && overdueTxs.length > 0;
+            const canSendBilling = Boolean(!isNonBillable && client.whatsappOptIn && client.phone?.replace(/\D/g, "") && !isInactive && pendingTxs.length > 0);
 
             return (
               <div
@@ -6617,23 +6677,32 @@ function ClientsView({
                       </div>
                     )}
                   </div>
-                  <span
-                    style={{
-                      fontSize: 10,
-                      fontWeight: 700,
-                      padding: "2px 8px",
-                      borderRadius: 12,
-                      background: isInactive
-                        ? "rgba(239,68,68,0.12)"
-                        : hasOverdue
-                          ? "rgba(239,68,68,0.15)"
-                          : "rgba(16,185,129,0.15)",
-                      color: isInactive ? "#EF4444" : hasOverdue ? "#EF4444" : "#10B981",
-                      border: `1px solid ${isInactive ? "rgba(239,68,68,0.25)" : hasOverdue ? "rgba(239,68,68,0.3)" : "rgba(16,185,129,0.3)"}`,
-                    }}
-                  >
-                    {isInactive ? "Contrato Cancelado" : hasOverdue ? "Inadimplente / Atrasado" : "Em Dia"}
-                  </span>
+                  <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
+                    <span
+                      style={{
+                        fontSize: 10,
+                        fontWeight: 700,
+                        padding: "2px 8px",
+                        borderRadius: 12,
+                        background: isInactive
+                          ? "rgba(239,68,68,0.12)"
+                          : isNonBillable
+                            ? "rgba(6,182,212,0.16)"
+                            : hasOverdue
+                              ? "rgba(239,68,68,0.15)"
+                              : "rgba(16,185,129,0.15)",
+                        color: isInactive ? "#EF4444" : isNonBillable ? "#22D3EE" : hasOverdue ? "#EF4444" : "#10B981",
+                        border: `1px solid ${isInactive ? "rgba(239,68,68,0.25)" : isNonBillable ? "rgba(6,182,212,0.35)" : hasOverdue ? "rgba(239,68,68,0.3)" : "rgba(16,185,129,0.3)"}`,
+                      }}
+                    >
+                      {isInactive ? "Contrato Cancelado" : isNonBillable ? `${clientTypeLabel} (Não cobrável)` : hasOverdue ? "Inadimplente / Atrasado" : "Em Dia"}
+                    </span>
+                    {!isNonBillable && (client.data_conversao || client.convertedToNormalAt) && (
+                      <span style={{ fontSize: 10, color: "#94a3b8" }}>
+                        Convertido em {(client.data_conversao || client.convertedToNormalAt || "").slice(0, 10).split("-").reverse().join("/")}
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -8577,6 +8646,8 @@ function ClientModal({
   const [phone, setPhone] = useState(client?.phone ?? "");
   const [notes, setNotes] = useState(client?.notes ?? "");
   const [whatsappOptIn, setWhatsappOptIn] = useState(client?.whatsappOptIn === true);
+  const [clientType, setClientType] = useState<"normal" | "beta_tester" | "cortesia" | "interno" | "teste">(client?.clientType ?? "normal");
+  const [conversionDate, setConversionDate] = useState(new Date().toISOString().slice(0, 10));
   const [projectId, setProjectId] = useState(client?.projectId || initialProjectId || "");
   const [indicadoPorClienteId, setIndicadoPorClienteId] = useState(client?.indicadoPorClienteId ?? "");
   const eligibleReferrers = useMemo(
@@ -8673,6 +8744,8 @@ function ClientModal({
     if (!name.trim()) return;
     try {
       setSaving(true);
+      const previousType = client?.clientType ?? "normal";
+      const isConvertingToNormal = Boolean(client?.id && previousType !== "normal" && clientType === "normal");
       const payload = {
         name: name.trim(),
         document: document.trim() || null,
@@ -8680,6 +8753,8 @@ function ClientModal({
         phone: phone.trim() || null,
         notes: notes.trim() || null,
         whatsappOptIn,
+        clientType,
+        ...(isConvertingToNormal && conversionDate ? { conversionDate } : {}),
         projectId: projectId || null,
         indicadoPorClienteId: indicadoPorClienteId || null,
       };
@@ -8849,6 +8924,49 @@ function ClientModal({
             <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: "#888", marginBottom: 4 }}>E-mail Financeiro</label>
             <input type="email" placeholder="financeiro@empresa.com" value={email} onChange={(e) => setEmail(e.target.value)} style={inputStyle} />
           </div>
+
+          {/* Classificação do Cliente (Pagante / Beta Tester / Cortesia / Interno / Teste) */}
+          <div style={{ display: "grid", gridTemplateColumns: client?.id && (client.clientType ?? "normal") !== "normal" && clientType === "normal" ? "1fr 1fr" : "1fr", gap: 12 }}>
+            <div>
+              <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: "#888", marginBottom: 4 }}>
+                Tipo de Cliente
+              </label>
+              <Select
+                value={clientType}
+                onChange={(e) => setClientType(e.target.value as any)}
+                style={{ ...inputStyle, appearance: "none", cursor: "pointer" }}
+              >
+                <option value="normal">Normal (Pagante)</option>
+                <option value="beta_tester">Beta Tester (Não cobrável)</option>
+                <option value="cortesia">Cortesia (Não cobrável)</option>
+                <option value="interno">Interno (Não cobrável)</option>
+                <option value="teste">Teste (Não cobrável)</option>
+              </Select>
+            </div>
+            {client?.id && (client.clientType ?? "normal") !== "normal" && clientType === "normal" && (
+              <div>
+                <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: "#22D3EE", marginBottom: 4 }}>
+                  Data de Conversão p/ Pagante
+                </label>
+                <input
+                  type="date"
+                  value={conversionDate}
+                  onChange={(e) => setConversionDate(e.target.value)}
+                  style={inputStyle}
+                />
+              </div>
+            )}
+          </div>
+          {clientType !== "normal" && (
+            <div style={{ fontSize: 11, lineHeight: 1.45, color: "#67E8F9", background: "rgba(6,182,212,0.08)", border: "1px solid rgba(6,182,212,0.22)", borderRadius: 8, padding: "8px 10px" }}>
+              Cliente <strong>{clientType}</strong> continua ativo no produto, mas não gera mensalidades/cobranças, não entra na régua WhatsApp e não contabiliza em MRR, DRE, ticket médio, previsão nem inadimplência. Ao converter um pagante para {clientType}, cobranças futuras são canceladas e o histórico pago é preservado.
+            </div>
+          )}
+          {client?.id && (client.clientType ?? "normal") !== "normal" && clientType === "normal" && (
+            <div style={{ fontSize: 11, lineHeight: 1.45, color: "#6EE7B7", background: "rgba(16,185,129,0.08)", border: "1px solid rgba(16,185,129,0.25)", borderRadius: 8, padding: "8px 10px" }}>
+              A conversão será registrada em <strong>{conversionDate}</strong>. Mensalidades passam a ser geradas apenas dessa data em diante, sem cobrança retroativa do período anterior.
+            </div>
+          )}
 
           {/* Indicação */}
           <div>

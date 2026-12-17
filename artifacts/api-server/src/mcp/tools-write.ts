@@ -16,14 +16,17 @@ import {
 } from "@workspace/db";
 import { and, asc, eq, gte, inArray, isNull, lte, ne } from "drizzle-orm";
 import {
+  CLIENT_TYPES,
   FinanceDomainError,
   buildRecurringSaleSchedule,
   formatBRL,
   formatDateISO,
   formatTimestampSaoPaulo,
   isAbonadoTransaction,
+  isNonBillableClientType,
   moneyFields,
   normalizeAccountTypeToDb,
+  normalizeClientType,
   normalizeCostTypeToDb,
   normalizePaymentMethodToDb,
   normalizeTxStatusToDb,
@@ -33,6 +36,10 @@ import {
   parseMonthParam,
   todaySaoPauloISO,
 } from "../services/finance-format";
+import {
+  applyClientTypeTransitionInTx,
+  planClientTypeTransition,
+} from "../services/client-type-domain";
 import {
   getStrategicPlan,
   reconcileOrphanTransactions,
@@ -192,6 +199,98 @@ export function createCobrancaEnviarWhatsAppTool(options?: {
       }
 
       if (!transactionId) {
+        // Even with zero pending charges (expected for beta_tester/non-billable clients),
+        // an explicit billing attempt by cliente_id must be blocked and logged as nao_enviada (cliente_beta_tester).
+        if (args.cliente_id && isUuid(args.cliente_id)) {
+          const [targetClient] = await db
+            .select()
+            .from(clientsTable)
+            .where(and(eq(clientsTable.workspaceId, wsId), eq(clientsTable.id, String(args.cliente_id))))
+            .limit(1);
+
+          if (targetClient && isNonBillableClientType(targetClient.clientType)) {
+            const now = deps.now();
+            const dayISO = todaySaoPauloISO(now);
+            const resolvedModel = normalizeTemplateModelKey(
+              typeof args.modelo === "string" && args.modelo.trim() ? args.modelo.trim() : "manual_billing",
+              "manual_billing",
+            );
+            const dedupeKey = buildBillingDedupeKey({
+              clientId: targetClient.id,
+              transactionId: null,
+              templateModel: resolvedModel,
+              dayISO,
+            });
+            const phoneNorm = normalizeWhatsAppPhone(targetClient.phone);
+            const phoneCanon = phoneNorm ? canonicalBrazilianPhone(phoneNorm) || phoneNorm : targetClient.phone ?? "";
+            const detail = `Cliente classificado como ${targetClient.clientType} (não cobrável) — cobranças via WhatsApp bloqueadas`;
+
+            if (!ctx.confirmed) {
+              return buildDryRunResponse(
+                "cobranca_enviar_whatsapp",
+                `Tentativa de cobrança para ${targetClient.name} (${targetClient.clientType}) será barrada como nao_enviada (cliente_beta_tester).`,
+                {
+                  lancamento_id: null,
+                  cliente: {
+                    id: targetClient.id,
+                    nome: targetClient.name,
+                    status: targetClient.status,
+                    tipo_cliente: targetClient.clientType,
+                    whatsapp: phoneCanon || null,
+                    autoriza_whatsapp: Boolean(targetClient.whatsappOptIn),
+                  },
+                  modelo: resolvedModel,
+                  chave_deduplicacao: dedupeKey,
+                  elegivel: false,
+                  motivo_bloqueio: "cliente_beta_tester",
+                },
+                [`Ao confirmar, esta cobrança será barrada e registrada como nao_enviada (cliente_beta_tester): ${detail}.`],
+              );
+            }
+
+            const { inserted } = await deps.insertMessage({
+              workspaceId: wsId,
+              transactionId: null,
+              clientId: targetClient.id,
+              dedupeKey: `${wsId}:mcp_blocked:${targetClient.id}:cliente_beta_tester:${randomUUID()}`,
+              billingDedupeKey: dedupeKey,
+              kind: "manual_billing",
+              templateModel: resolvedModel,
+              channel: "whatsapp",
+              origin: "mcp",
+              recipient: phoneCanon || "sem_telefone",
+              senderName: ctx.principal.actorLabel,
+              direction: "outbound",
+              body: typeof args.mensagem === "string" && args.mensagem.trim()
+                ? args.mensagem.trim()
+                : `[Bloqueada] Cobrança para cliente ${targetClient.clientType}`,
+              status: "not_sent",
+              blockReason: "cliente_beta_tester",
+              attempts: 0,
+              maxAttempts: 0,
+              lastError: detail,
+              cancelledAt: now,
+            });
+
+            return {
+              enviado: false,
+              enfileirado: false,
+              bloqueado: true,
+              status: "nao_enviada",
+              motivo: "cliente_beta_tester",
+              detalhe: detail,
+              mensagem_id: inserted?.id ?? null,
+              cliente: {
+                id: targetClient.id,
+                nome: targetClient.name,
+                tipo_cliente: targetClient.clientType,
+              },
+              lancamento_id: null,
+              origem: "mcp",
+              modelo: resolvedModel,
+            };
+          }
+        }
         throw new FinanceDomainError("nao_encontrado", "Nenhuma parcela encontrada para cobrança.");
       }
 
@@ -258,6 +357,7 @@ export function createCobrancaEnviarWhatsAppTool(options?: {
                   id: client.id,
                   nome: client.name,
                   status: client.status,
+                  tipo_cliente: client.clientType ?? "normal",
                   whatsapp: phoneCanon,
                   autoriza_whatsapp: Boolean(client.whatsappOptIn),
                 }
@@ -427,6 +527,16 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       let clientId: string | null = null;
       if (dbType === "inflow" && args.cliente_id) {
         const c = await verifyClientExists(wsId, String(args.cliente_id));
+        if (
+          isNonBillableClientType(c.clientType) &&
+          (statusDb === "pending" || args.natureza_receita === "recorrente")
+        ) {
+          throw new FinanceDomainError(
+            "conflito_estado",
+            `Cliente "${c.name}" é classificado como ${c.clientType} (não cobrável) e não gera mensalidade nem lançamento de cobrança. Converta para normal via cliente_editar antes de gerar cobranças.`,
+            { cliente_id: c.id, tipo_cliente: c.clientType },
+          );
+        }
         clientId = c.id;
         clientName = c.name;
       }
@@ -1240,7 +1350,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
   {
     name: "cliente_criar",
     description:
-      "Cadastra um novo cliente na carteira financeira. Aceita indicado_por_cliente_id opcional para registrar indicação com abono de mensalidade.",
+      "Cadastra um novo cliente na carteira financeira. Aceita tipo_cliente (normal, beta_tester, cortesia, interno, teste; padrão normal) e indicado_por_cliente_id opcional.",
     requiredScope: "clientes:escrever",
     isWrite: true,
     inputSchema: {
@@ -1248,6 +1358,12 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       properties: {
         ...WRITE_BASE_PROPS,
         nome: { type: "string" },
+        tipo_cliente: {
+          type: "string",
+          enum: [...CLIENT_TYPES],
+          default: "normal",
+          description: "Classificação comercial: normal (pagante), beta_tester, cortesia, interno ou teste.",
+        },
         cpf_cnpj: { type: "string" },
         email: { type: "string" },
         whatsapp: { type: "string" },
@@ -1266,6 +1382,8 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       const wsId = ctx.principal.workspaceId;
       const nome = String(args.nome ?? "").trim();
       if (!nome) throw new FinanceDomainError("validacao", "nome é obrigatório.");
+      const clientType = normalizeClientType(args.tipo_cliente, "normal");
+      const isNonBillable = isNonBillableClientType(clientType);
       const { projectId, projectName } = await resolveProjectId(wsId, args.produto);
 
       let referrer: Awaited<ReturnType<typeof verifyClientExists>> | null = null;
@@ -1283,9 +1401,11 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       if (!ctx.confirmed) {
         return buildDryRunResponse(
           "cliente_criar",
-          `Cadastrar cliente "${nome}"${referrer ? ` (indicado por ${referrer.name})` : ""}.`,
+          `Cadastrar cliente "${nome}" (${clientType})${referrer ? ` (indicado por ${referrer.name})` : ""}.`,
           {
             nome,
+            tipo_cliente: clientType,
+            cobravel: !isNonBillable,
             cpf_cnpj: args.cpf_cnpj ?? null,
             email: args.email ?? null,
             whatsapp: args.whatsapp ?? null,
@@ -1293,6 +1413,11 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
             autoriza_whatsapp: args.autoriza_whatsapp === true,
             indicado_por: referrer ? { id: referrer.id, nome: referrer.name } : null,
           },
+          isNonBillable
+            ? [
+                `Cliente ${clientType} ficará ativo no produto, mas não gera mensalidades/cobranças, não entra na régua WhatsApp e não contabiliza em MRR, DRE, ticket médio, previsão ou inadimplência.`,
+              ]
+            : [],
         );
       }
 
@@ -1302,6 +1427,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           .values({
             workspaceId: wsId,
             name: nome,
+            clientType,
             document: args.cpf_cnpj ? String(args.cpf_cnpj).trim() : null,
             email: args.email ? String(args.email).trim() : null,
             phone: args.whatsapp ? String(args.whatsapp).trim() : null,
@@ -1341,6 +1467,9 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       return {
         dry_run: false,
         confirmado: true,
+        tipo_cliente: createdResult.client.clientType,
+        cobravel: !isNonBillableClientType(createdResult.client.clientType),
+        data_conversao: formatDateISO(createdResult.client.convertedToNormalAt),
         cliente: createdResult.client,
         indicacao: createdResult.indicacao
           ? {
@@ -1358,7 +1487,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
   {
     name: "cliente_editar",
     description:
-      "Atualiza ficha cadastral de um cliente (nome, CPF/CNPJ, e-mail, WhatsApp, produto, status, autorização WhatsApp, indicado_por_cliente_id). Ao inativar/cancelar, cancela também contratos ativos, cobranças futuras pendentes, créditos de abono não usados e indicações aguardando pagamento.",
+      "Atualiza ficha cadastral de um cliente (nome, tipo_cliente, CPF/CNPJ, e-mail, WhatsApp, produto, status, autorização WhatsApp, indicado_por_cliente_id). Suporta conversão entre normal e beta_tester/cortesia/interno/teste (cancelando cobranças futuras sem tocar histórico pago, ou gerando mensalidades apenas a partir da data_conversao sem retroativo).",
     requiredScope: "clientes:escrever",
     isWrite: true,
     inputSchema: {
@@ -1367,6 +1496,20 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         ...WRITE_BASE_PROPS,
         id: { type: "string" },
         nome: { type: "string" },
+        tipo_cliente: {
+          type: "string",
+          enum: [...CLIENT_TYPES],
+          description: "Classificação comercial: normal, beta_tester, cortesia, interno ou teste.",
+        },
+        data_conversao: {
+          type: "string",
+          description: "YYYY-MM-DD opcional ao converter beta_tester/cortesia para normal (padrão: hoje). Mensalidades passam a ser geradas apenas dessa data em diante, sem retroativo.",
+        },
+        gerar_cobrancas: {
+          type: "boolean",
+          default: true,
+          description: "Usado ao converter para normal: true (padrão) gera mensalidades futuras a partir da data_conversao para contratos de referência ativos.",
+        },
         cpf_cnpj: { type: "string" },
         email: { type: "string" },
         whatsapp: { type: "string" },
@@ -1439,21 +1582,54 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         diff.observacoes = { antes: existing.notes, depois: patch.notes };
       }
 
+      const previousClientType = normalizeClientType(existing.clientType, "normal");
+      const targetClientType =
+        args.tipo_cliente !== undefined ? normalizeClientType(args.tipo_cliente) : previousClientType;
+      const conversionDateISO =
+        args.data_conversao !== undefined && args.data_conversao !== null && String(args.data_conversao).trim() !== ""
+          ? formatDateISO(parseIsoDateToNoonUtc(args.data_conversao, "data_conversao"))
+          : null;
+      const transitionPlan = planClientTypeTransition({
+        previousType: previousClientType,
+        nextType: targetClientType,
+        conversionDateISO,
+      });
+      if (transitionPlan.changed) {
+        diff.tipo_cliente = { antes: previousClientType, depois: targetClientType };
+        if (transitionPlan.effectiveConversionDateISO) {
+          diff.data_conversao = { antes: formatDateISO(existing.convertedToNormalAt), depois: transitionPlan.effectiveConversionDateISO };
+        }
+      }
+
       const willCancelClient = patch.status === "inactive" && existing.status !== "inactive";
 
       if (!ctx.confirmed) {
+        const avisos: string[] = [];
+        if (willCancelClient) {
+          avisos.push(
+            "Ao cancelar/inativar o cliente, serão cancelados automaticamente seus contratos ativos (reduzindo o MRR), lançamentos futuros pendentes, créditos de abono não usados como indicador e indicações aguardando primeiro pagamento em que ele é o indicado.",
+          );
+        }
+        if (transitionPlan.direction === "to_non_billable" || transitionPlan.direction === "between_non_billable") {
+          avisos.push(
+            `Ao alterar para ${targetClientType}, o cliente permanece ativo no produto, seus contratos ficam marcados como não cobráveis (apenas referência histórica), cobranças futuras pendentes são canceladas, o histórico pago é preservado, a régua WhatsApp é bloqueada e o cliente sai imediatamente do MRR, DRE, ticket médio, previsão e inadimplência.`,
+          );
+        } else if (transitionPlan.direction === "to_normal") {
+          avisos.push(
+            `Conversão de ${previousClientType} para normal com data_conversao=${transitionPlan.effectiveConversionDateISO}: contratos de referência ativos voltarão a ser cobráveis e mensalidades serão geradas somente de ${transitionPlan.effectiveConversionDateISO} em diante, sem nenhuma cobrança retroativa do período anterior.`,
+          );
+        }
         return buildDryRunResponse(
           "cliente_editar",
-          `${willCancelClient ? "Cancelar/inativar e atualizar" : "Atualizar"} cliente "${existing.name}".`,
+          `${willCancelClient ? "Cancelar/inativar e atualizar" : transitionPlan.changed ? `Alterar tipo (${previousClientType} -> ${targetClientType}) e atualizar` : "Atualizar"} cliente "${existing.name}".`,
           {
             cliente_id: existing.id,
+            tipo_cliente_atual: previousClientType,
+            tipo_cliente_novo: targetClientType,
+            data_conversao: transitionPlan.effectiveConversionDateISO ?? formatDateISO(existing.convertedToNormalAt),
             alteracoes: diff,
           },
-          willCancelClient
-            ? [
-                "Ao cancelar/inativar o cliente, serão cancelados automaticamente seus contratos ativos (reduzindo o MRR), lançamentos futuros pendentes, créditos de abono não usados como indicador e indicações aguardando primeiro pagamento em que ele é o indicado.",
-              ]
-            : [],
+          avisos,
         );
       }
 
@@ -1467,8 +1643,21 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         let c = existing;
         if (Object.keys(nonStatusPatch).length > 1) {
           [c] = await tx.update(clientsTable).set(nonStatusPatch).where(eq(clientsTable.id, existing.id)).returning();
-        } else if (!willCancelClient) {
+        } else if (!willCancelClient && !transitionPlan.changed) {
           [c] = await tx.update(clientsTable).set(patch).where(eq(clientsTable.id, existing.id)).returning();
+        }
+
+        let conversaoTipo = null;
+        if (transitionPlan.changed) {
+          conversaoTipo = await applyClientTypeTransitionInTx(tx, {
+            workspaceId: wsId,
+            client: c,
+            nextType: targetClientType,
+            conversionDateISO,
+            generateChargesOnConvertToNormal: args.gerar_cobrancas !== false,
+            reason: typeof args.motivo === "string" ? args.motivo.trim() : null,
+          });
+          c = conversaoTipo.client;
         }
 
         let cancelamento = null;
@@ -1498,21 +1687,39 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         await recordFinanceAudit(tx, {
           workspaceId: wsId,
           actor: ctx.actor,
-          action: "updated",
+          action: transitionPlan.changed ? "client_type_changed" : "updated",
           entityType: "client",
           entityId: c.id,
           paramsJson: args,
           beforeJson: existing as unknown as Record<string, unknown>,
           afterJson: c as unknown as Record<string, unknown>,
         });
-        return { client: c, cancelamento, indicacao };
+        return { client: c, cancelamento, indicacao, conversaoTipo };
       });
 
       return {
         dry_run: false,
         confirmado: true,
         alteracoes: diff,
+        tipo_cliente: updatedResult.client.clientType,
+        cobravel: !isNonBillableClientType(updatedResult.client.clientType),
+        data_conversao: formatDateISO(updatedResult.client.convertedToNormalAt),
         cliente: updatedResult.client,
+        conversao_tipo_cliente: updatedResult.conversaoTipo
+          ? {
+              tipo_anterior: updatedResult.conversaoTipo.previousType,
+              tipo_novo: updatedResult.conversaoTipo.newType,
+              direcao: updatedResult.conversaoTipo.direction,
+              data_conversao: updatedResult.conversaoTipo.convertedToNormalAt,
+              contratos_marcados_nao_cobraveis: updatedResult.conversaoTipo.nonBillableContractsCount,
+              contratos_reativados_para_cobranca: updatedResult.conversaoTipo.reEnabledContractsCount,
+              lancamentos_futuros_cancelados: updatedResult.conversaoTipo.cancelledFutureTransactionsCount,
+              lancamentos_pagos_preservados: updatedResult.conversaoTipo.preservedPaidTransactionsCount,
+              mensagens_whatsapp_bloqueadas: updatedResult.conversaoTipo.pausedWhatsAppMessagesCount,
+              mensalidades_geradas_pos_conversao: updatedResult.conversaoTipo.generatedChargesCount,
+              primeiro_vencimento_gerado: updatedResult.conversaoTipo.firstGeneratedDueDate,
+            }
+          : null,
         cancelamento: updatedResult.cancelamento
           ? {
               vendas_canceladas: updatedResult.cancelamento.cancelledSalesCount,
@@ -1556,6 +1763,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
             whatsapp: { type: "string" },
             email: { type: "string" },
             cpf_cnpj: { type: "string" },
+            tipo_cliente: { type: "string", enum: [...CLIENT_TYPES], default: "normal" },
             autoriza_whatsapp: { type: "boolean" },
             indicado_por_cliente_id: {
               type: "string",
@@ -1621,6 +1829,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
             whatsapp?: string;
             email?: string;
             cpf_cnpj?: string;
+            tipo_cliente?: string;
             autoriza_whatsapp?: boolean;
             indicado_por_cliente_id?: string;
           }
@@ -1628,6 +1837,10 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       if (!existingClient && !novoCliente?.nome?.trim()) {
         throw new FinanceDomainError("validacao", "Informe cliente_id ou novo_cliente.nome.");
       }
+      const targetClientType = existingClient
+        ? normalizeClientType(existingClient.clientType, "normal")
+        : normalizeClientType(novoCliente?.tipo_cliente, "normal");
+      const isBillableClient = !isNonBillableClientType(targetClientType);
 
       const topRefRaw =
         args.indicado_por_cliente_id !== undefined && args.indicado_por_cliente_id !== null && String(args.indicado_por_cliente_id).trim() !== ""
@@ -1733,7 +1946,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         0,
       );
       const totalContratoCents = totalSetupCents + totalMensalidadesCents;
-      const gerarCobrancas = args.gerar_cobrancas !== false;
+      const gerarCobrancas = isBillableClient && args.gerar_cobrancas !== false;
       const explicitGeradoAte =
         typeof args.gerado_ate === "string" && /^\d{4}-\d{2}$/.test(args.gerado_ate.trim())
           ? args.gerado_ate.trim()
@@ -1743,7 +1956,11 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         (monthlySchedule.length > 0 ? monthlySchedule[monthlySchedule.length - 1].competencia : todaySaoPauloISO().slice(0, 7));
 
       const dryRunAvisos: string[] = [];
-      if (!gerarCobrancas) {
+      if (!isBillableClient) {
+        dryRunAvisos.push(
+          `Cliente classificado como ${targetClientType} (não cobrável): o contrato será salvo apenas como referência histórica (cobravel=false), sem gerar nenhuma cobrança e sem contabilizar em MRR, DRE ou previsão.`,
+        );
+      } else if (!gerarCobrancas) {
         dryRunAvisos.push(
           "gerar_cobrancas=false: nenhum lançamento financeiro será criado agora. Use lancamento_criar ou importacao_lote com contrato_id/item_contrato_id para importar o histórico sem duplicação.",
         );
@@ -1805,6 +2022,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
             .values({
               workspaceId: wsId,
               name: clientName,
+              clientType: targetClientType,
               phone: novoCliente?.whatsapp?.trim() || null,
               email: novoCliente?.email?.trim() || null,
               document: novoCliente?.cpf_cnpj?.trim() || null,
@@ -1828,6 +2046,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
             projectId,
             sellerId: isUuid(args.responsavel_id) ? args.responsavel_id : null,
             title,
+            isBillable: isBillableClient,
             notes: args.observacoes ? String(args.observacoes).trim() : null,
           })
           .returning();
@@ -1884,6 +2103,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
               installmentsCount: entryParcels.length,
               firstDueDate: entryParcels[0].dueDate,
               paymentMode: formaSetup === "marcos" ? "milestones" : "installments",
+              isBillable: isBillableClient,
             })
             .returning();
           createdItems.push({ id: entryItem.id, tipo: "setup", rotulo: entryItem.label, gerado_ate: null });
@@ -1934,7 +2154,8 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
               startDate: firstDue,
               endDate: lastDue,
               fixedAmount: valorMensalidadeCents,
-              generatedThrough: effectiveGeneratedThrough,
+              generatedThrough: isBillableClient ? effectiveGeneratedThrough : null,
+              isBillable: isBillableClient,
               status: "active",
             })
             .returning();
@@ -2020,6 +2241,8 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         confirmado: true,
         venda_id: result.sale.id,
         cliente_id: result.clientId,
+        tipo_cliente: targetClientType,
+        cobravel: isBillableClient,
         gerar_cobrancas: gerarCobrancas,
         primeiro_mes_gratis: primeiroMesGratis,
         indicacao: result.indicacaoRecord

@@ -13,6 +13,8 @@ const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine((v) => parseDay(v) !=
 const instant = z.string().datetime({ offset: true });
 const nullableText = (max: number) => z.string().trim().max(max).nullable().default(null);
 
+export const webhookClientTypeEnum = z.enum(["normal", "beta_tester", "cortesia", "interno", "teste"]);
+
 export const webhookClientSchema = z.object({
   externalId: id,
   version,
@@ -21,6 +23,8 @@ export const webhookClientSchema = z.object({
   email: z.string().email().max(254).nullable().default(null),
   phone: nullableText(40),
   status: z.enum(["active", "inactive"]).default("active"),
+  clientType: webhookClientTypeEnum.optional(),
+  tipo_cliente: webhookClientTypeEnum.optional(),
   notes: nullableText(2000),
   photo: z.object({
     sourceUrl: z.string().url().max(4096),

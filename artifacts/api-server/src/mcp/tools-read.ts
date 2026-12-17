@@ -20,6 +20,7 @@ import {
 } from "@workspace/db";
 import { and, desc, eq, gte, inArray, isNull, lte, or } from "drizzle-orm";
 import {
+  CLIENT_TYPES,
   FinanceDomainError,
   calculateActiveMrr,
   calculateReceivablesForecast,
@@ -27,11 +28,14 @@ import {
   formatDateISO,
   formatTimestampSaoPaulo,
   isAbonadoTransaction,
+  isNonBillableClientType,
   moneyFields,
+  normalizeClientType,
   normalizeTxStatusToDb,
   normalizeTxTypeToDb,
   paginateList,
   parseMonthParam,
+  summarizeClientsByType,
   todaySaoPauloISO,
 } from "../services/finance-format";
 import { INDICACAO_STATUSES } from "../services/referrals-logic";
@@ -235,11 +239,17 @@ export const READ_TOOLS: McpToolDefinition[] = [
         return Boolean(d && d >= period.startDateISO && d <= period.endDateISO);
       });
 
+      const nonBillableClientIds = new Set(
+        clients.filter((c) => isNonBillableClientType(c.clientType)).map((c) => c.id),
+      );
+      const clientBase = summarizeClientsByType(clients);
+
       const forecast = calculateReceivablesForecast({
         transactions,
         periodStartISO: period.startDateISO,
         periodEndISO: period.endDateISO,
         todayISO,
+        nonBillableClientIds,
       });
 
       // Overdue payables (separate)
@@ -253,8 +263,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
       const contasPagarMesTxs = monthTxs.filter((t) => t.type === "outflow" && t.status === "pending");
       const contasPagarMesCents = contasPagarMesTxs.reduce((s, t) => s + t.amount, 0);
 
-      // Active MRR (excludes cancelled/inactive clients AND abonado monthly fees in the selected month)
-      const activeClients = clients.filter((c) => c.status === "active");
+      // Active MRR (excludes cancelled/inactive clients, non-billable/beta_tester clients AND abonado monthly fees)
       const now = new Date();
       const mrrCalc = calculateActiveMrr({
         clients,
@@ -266,7 +275,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
         now,
       });
       const mrrCents = mrrCalc.mrrCents;
-      const ticketMedioCents = activeClients.length > 0 ? Math.round(mrrCents / activeClients.length) : 0;
+      const ticketMedioCents = mrrCalc.averageTicketCents;
 
       return {
         mes: period.key,
@@ -312,7 +321,12 @@ export const READ_TOOLS: McpToolDefinition[] = [
           ...moneyFields(forecast.abonadoMesCents),
           quantidade_faturas: forecast.abonadoMesCount,
         },
-        clientes_ativos: activeClients.length,
+        clientes_ativos: clientBase.ativos_pagantes,
+        clientes_ativos_pagantes: clientBase.ativos_pagantes,
+        clientes_beta_testers: clientBase.beta_testers_ativos,
+        clientes_nao_pagantes_ativos: clientBase.nao_pagantes_ativos,
+        clientes_ativos_total: clientBase.ativos_total,
+        base_clientes: clientBase,
         ticket_medio: moneyFields(ticketMedioCents),
         contratado_futuro: moneyFields(forecast.contratadoFuturoCents),
         das_estimado: {
@@ -483,11 +497,12 @@ export const READ_TOOLS: McpToolDefinition[] = [
 
       for (const tx of rows) {
         if (filterClientId && tx.clientId !== filterClientId) continue;
+        const client = tx.clientId ? clientMap.get(tx.clientId) : null;
+        if (client && isNonBillableClientType(client.clientType)) continue;
         const overdue = computeOverdueInfo(tx, todayISO);
         if (!overdue.atrasado || overdue.dias_atraso < minDays) continue;
 
         const key = tx.clientId ?? "sem_cliente";
-        const client = tx.clientId ? clientMap.get(tx.clientId) : null;
         const entry = grouped.get(key) ?? {
           cliente: client
             ? {
@@ -614,7 +629,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
   {
     name: "clientes_listar",
     description:
-      "Lista clientes com busca, filtro de status, paginação e resumo financeiro separando em aberto vencido vs. futuro.",
+      "Lista clientes com busca, filtro de status e tipo_cliente (normal, beta_tester, cortesia, interno, teste), paginação e resumo separando clientes ativos pagantes x beta testers.",
     requiredScope: "financeiro:ler",
     isWrite: false,
     inputSchema: {
@@ -622,6 +637,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
       properties: {
         busca: { type: "string" },
         status: { type: "string", enum: ["active", "inactive", "ativo", "inativo"] },
+        tipo_cliente: { type: "string", enum: [...CLIENT_TYPES, "todos"] },
         pagina: { type: "integer", minimum: 1, default: 1 },
         por_pagina: { type: "integer", minimum: 1, maximum: 100, default: 20 },
       },
@@ -651,6 +667,10 @@ export const READ_TOOLS: McpToolDefinition[] = [
         const mapped = s === "ativo" ? "active" : s === "inativo" ? "inactive" : s;
         filtered = filtered.filter((c) => c.status === mapped);
       }
+      if (args.tipo_cliente && String(args.tipo_cliente).toLowerCase() !== "todos") {
+        const targetType = normalizeClientType(args.tipo_cliente);
+        filtered = filtered.filter((c) => (c.clientType ?? "normal") === targetType);
+      }
       if (args.busca) {
         const q = String(args.busca).trim().toLowerCase();
         filtered = filtered.filter(
@@ -663,9 +683,13 @@ export const READ_TOOLS: McpToolDefinition[] = [
       }
 
       const items = filtered.map((c) => {
+        const clientType = c.clientType ?? "normal";
+        const isNonBillable = isNonBillableClientType(clientType);
         const cTxs = txs.filter((t) => t.clientId === c.id);
-        const faturadoCents = cTxs.filter((t) => t.status === "paid" && !isAbonadoTransaction(t)).reduce((s, t) => s + t.amount, 0);
-        const pending = cTxs.filter((t) => t.status === "pending" && !isAbonadoTransaction(t));
+        const faturadoCents = isNonBillable
+          ? 0
+          : cTxs.filter((t) => t.status === "paid" && !isAbonadoTransaction(t)).reduce((s, t) => s + t.amount, 0);
+        const pending = isNonBillable ? [] : cTxs.filter((t) => t.status === "pending" && !isAbonadoTransaction(t));
         const vencidoCents = pending
           .filter((t) => (formatDateISO(t.dueDate) ?? "") < todayISO)
           .reduce((s, t) => s + t.amount, 0);
@@ -679,12 +703,18 @@ export const READ_TOOLS: McpToolDefinition[] = [
         const cSales = c.status === "active" ? sales.filter((s) => s.clientId === c.id && s.status === "active") : [];
         const cSaleIds = new Set(cSales.map((s) => s.id));
         const cSubs = saleItems.filter((i) => cSaleIds.has(i.saleId) && i.kind === "subscription" && i.status === "active");
-        let mrrCents = 0;
+        let contractedRefCents = 0;
+        let billableMrrCents = 0;
         for (const sub of cSubs) {
           const mods = saleModules
             .filter((m) => m.saleItemId === sub.id)
             .map((m) => ({ price: m.price, startDate: new Date(m.startDate), endDate: m.endDate ? new Date(m.endDate) : null }));
-          mrrCents += subscriptionAmountAt(todayNoonUTC(), mods, sub.fixedAmount);
+          const subAmt = subscriptionAmountAt(todayNoonUTC(), mods, sub.fixedAmount);
+          contractedRefCents += subAmt;
+          const saleRow = cSales.find((s) => s.id === sub.saleId);
+          if (!isNonBillable && saleRow?.isBillable !== false && sub.isBillable !== false) {
+            billableMrrCents += subAmt;
+          }
         }
 
         const proj = c.projectId ? projMap.get(c.projectId) : null;
@@ -696,11 +726,15 @@ export const READ_TOOLS: McpToolDefinition[] = [
           email: c.email ?? null,
           whatsapp: c.phone ?? null,
           status: c.status,
+          tipo_cliente: clientType,
+          cobravel: !isNonBillable,
+          data_conversao: formatDateISO(c.convertedToNormalAt),
           autoriza_whatsapp: Boolean(c.whatsappOptIn),
           indicado_por_cliente_id: c.indicadoPorClienteId ?? null,
           indicado_por: referrer ? { id: referrer.id, nome: referrer.name } : null,
           produto: proj ? { id: proj.id, nome: proj.name, slug: normalizeSlug(proj.name) } : null,
-          mrr: moneyFields(mrrCents),
+          mrr: moneyFields(billableMrrCents),
+          ...(isNonBillable && contractedRefCents > 0 ? { valor_referencia_contrato: moneyFields(contractedRefCents) } : {}),
           total_faturado: moneyFields(faturadoCents),
           em_aberto_vencido: moneyFields(vencidoCents),
           em_aberto_futuro: moneyFields(futuroCents),
@@ -708,7 +742,12 @@ export const READ_TOOLS: McpToolDefinition[] = [
         };
       });
 
-      return paginateList(items, args.pagina as number | undefined, args.por_pagina as number | undefined);
+      const paginated = paginateList(items, args.pagina as number | undefined, args.por_pagina as number | undefined);
+      return {
+        ...paginated,
+        resumo: summarizeClientsByType(clients),
+        resumo_filtro: summarizeClientsByType(filtered),
+      };
     },
   },
 
@@ -805,15 +844,19 @@ export const READ_TOOLS: McpToolDefinition[] = [
       const clientMap = new Map(allClients.map((c) => [c.id, c]));
       const txMap = new Map(txs.map((t) => [t.id, t]));
 
+      const clientType = client.clientType ?? "normal";
+      const isNonBillable = isNonBillableClientType(clientType);
       const paidTxs = txs.filter((t) => t.status === "paid" && !isAbonadoTransaction(t));
-      const pendingTxs = txs.filter((t) => t.status === "pending" && !isAbonadoTransaction(t));
+      const pendingTxs = isNonBillable ? [] : txs.filter((t) => t.status === "pending" && !isAbonadoTransaction(t));
       const abonadoTxs = txs.filter((t) => isAbonadoTransaction(t));
       const overdueTxs = pendingTxs.filter((t) => (formatDateISO(t.dueDate) ?? "") < todayISO);
       const futureTxs = pendingTxs.filter((t) => (formatDateISO(t.dueDate) ?? "") >= todayISO);
       const nextDue = [...futureTxs].sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime())[0];
 
       let mrrCents = 0;
+      let referenceMrrCents = 0;
       const contratos = sales.map((sale) => {
+        const saleBillable = !isNonBillable && sale.isBillable !== false;
         const items = saleItems.filter((i) => i.saleId === sale.id).map((item) => {
           const mods = saleModules.filter((m) => m.row.saleItemId === item.id);
           const windows = mods.map((m) => ({
@@ -822,12 +865,17 @@ export const READ_TOOLS: McpToolDefinition[] = [
             endDate: m.row.endDate ? new Date(m.row.endDate) : null,
           }));
           const monthly = item.kind === "subscription" ? subscriptionAmountAt(todayNoonUTC(), windows, item.fixedAmount) : 0;
-          if (client.status === "active" && sale.status === "active" && item.status === "active") mrrCents += monthly;
+          const itemBillable = saleBillable && item.isBillable !== false;
+          if (client.status === "active" && sale.status === "active" && item.status === "active") {
+            referenceMrrCents += monthly;
+            if (itemBillable) mrrCents += monthly;
+          }
           return {
             id: item.id,
             tipo: item.kind,
             rotulo: item.label,
             status: item.status,
+            cobravel: itemBillable,
             valor_mensal: moneyFields(monthly),
             valor_setup: moneyFields(item.totalAmount),
             dia_vencimento: item.billingDay,
@@ -841,23 +889,29 @@ export const READ_TOOLS: McpToolDefinition[] = [
           origem: "venda",
           titulo: sale.title,
           status: sale.status,
+          cobravel: saleBillable,
           itens: items,
         };
       });
 
       for (const lc of legacyContracts) {
-        if (client.status === "active" && lc.status === "active" && mrrCents === 0) mrrCents += lc.monthlyAmount;
+        if (client.status === "active" && lc.status === "active") {
+          referenceMrrCents += lc.monthlyAmount;
+          if (!isNonBillable && mrrCents === 0) mrrCents += lc.monthlyAmount;
+        }
         contratos.push({
           id: lc.id,
           origem: "contrato_legado",
           titulo: `Contrato ${projects.find((p) => p.id === lc.projectId)?.name ?? ""}`.trim(),
           status: lc.status,
+          cobravel: !isNonBillable,
           itens: [
             {
               id: lc.id,
               tipo: "subscription",
               rotulo: "Mensalidade",
               status: lc.status,
+              cobravel: !isNonBillable,
               valor_mensal: moneyFields(lc.monthlyAmount),
               valor_setup: moneyFields(0),
               dia_vencimento: lc.billingDay,
@@ -923,6 +977,10 @@ export const READ_TOOLS: McpToolDefinition[] = [
           responsavel: resp ? { id: resp.id, nome: resp.name } : null,
           produto: proj ? { id: proj.id, nome: proj.name, slug: normalizeSlug(proj.name) } : null,
           status: client.status,
+          tipo_cliente: clientType,
+          cobravel: !isNonBillable,
+          data_conversao: formatDateISO(client.convertedToNormalAt),
+          convertido_para_normal_em: formatTimestampSaoPaulo(client.convertedToNormalAt),
           autoriza_whatsapp: Boolean(client.whatsappOptIn),
           indicado_por_cliente_id: referrerId,
           indicado_por: referrerObj ? { id: referrerObj.id, nome: referrerObj.name, status: referrerObj.status } : null,
@@ -954,6 +1012,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
         },
         contratos,
         mrr: moneyFields(mrrCents),
+        ...(isNonBillable && referenceMrrCents > 0 ? { valor_referencia_contrato: moneyFields(referenceMrrCents) } : {}),
         total_faturado: moneyFields(paidTxs.reduce((s, t) => s + t.amount, 0)),
         em_aberto_vencido: {
           ...moneyFields(overdueTxs.reduce((s, t) => s + t.amount, 0)),
@@ -1289,28 +1348,81 @@ export const READ_TOOLS: McpToolDefinition[] = [
       },
     },
     async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
       const period = args.mes ? parseMonthParam(String(args.mes)) : null;
+      const activePeriod = period ?? parseMonthParam(undefined);
+      const todayISO = todaySaoPauloISO();
       const regime = args.regime === "competencia" ? "competencia" : "caixa";
-      const res = await getProductProfitability(ctx.principal.workspaceId, {
-        month: period?.month ?? null,
-        year: period?.year ?? null,
-        regime,
-      });
+
+      const [res, clients, sales, saleItems, saleModules, allTxs] = await Promise.all([
+        getProductProfitability(wsId, {
+          month: period?.month ?? null,
+          year: period?.year ?? null,
+          regime,
+        }),
+        db.select().from(clientsTable).where(eq(clientsTable.workspaceId, wsId)),
+        db.select().from(clientSalesTable).where(eq(clientSalesTable.workspaceId, wsId)),
+        db.select().from(saleItemsTable).where(and(eq(saleItemsTable.workspaceId, wsId), eq(saleItemsTable.kind, "subscription"))),
+        db.select().from(saleModulesTable).where(eq(saleModulesTable.workspaceId, wsId)),
+        db.select().from(financialTransactionsTable).where(and(eq(financialTransactionsTable.workspaceId, wsId), isNull(financialTransactionsTable.deletedAt))),
+      ]);
+
+      const nonBillableClientIds = new Set(
+        clients.filter((c) => isNonBillableClientType(c.clientType)).map((c) => c.id),
+      );
+      const clientProjectMap = new Map(clients.map((c) => [c.id, c.projectId ?? null]));
+      const now = new Date();
 
       return {
         escopo: res.scope === "monthly" ? "mensal" : "acumulado",
         mes: res.periodKey,
         regime,
-        produtos: res.profitability.map((p) => ({
-          id: p.id,
-          nome: p.name,
-          slug: normalizeSlug(p.name),
-          clientes_ativos: p.activeClientsCount,
-          receita: moneyFields(p.revenue),
-          custo: moneyFields(p.cogs),
-          margem: moneyFields(p.margin),
-          margem_percentual: p.marginPercent,
-        })),
+        resumo_base: summarizeClientsByType(clients),
+        produtos: res.profitability.map((p) => {
+          const prodClients = clients.filter((c) => c.projectId === p.id);
+          const prodClientIds = new Set(prodClients.map((c) => c.id));
+          const prodSales = sales.filter((s) => s.projectId === p.id || prodClientIds.has(s.clientId));
+          const prodSaleIds = new Set(prodSales.map((s) => s.id));
+          const prodSubItems = saleItems.filter((si) => prodSaleIds.has(si.saleId));
+          const prodTxs = allTxs.filter((t) => {
+            const resolvedProj = t.projectId ?? (t.clientId ? clientProjectMap.get(t.clientId) : null);
+            return resolvedProj === p.id;
+          });
+
+          const prodMrr = calculateActiveMrr({
+            clients: prodClients,
+            sales: prodSales,
+            saleItems: prodSubItems,
+            saleModules,
+            transactions: prodTxs,
+            periodKey: activePeriod.key,
+            now,
+          });
+          const prodForecast = calculateReceivablesForecast({
+            transactions: prodTxs,
+            periodStartISO: activePeriod.startDateISO,
+            periodEndISO: activePeriod.endDateISO,
+            todayISO,
+            nonBillableClientIds,
+          });
+
+          return {
+            id: p.id,
+            nome: p.name,
+            slug: normalizeSlug(p.name),
+            clientes_ativos: p.activeClientsCount,
+            clientes_ativos_pagantes: p.activeClientsCount,
+            beta_testers: p.activeBetaTestersCount,
+            nao_pagantes_ativos: p.activeNonBillableClientsCount,
+            mrr: moneyFields(prodMrr.mrrCents),
+            ticket_medio: moneyFields(prodMrr.averageTicketCents),
+            previsao_recebimentos_mes: moneyFields(prodForecast.previsaoMesCents),
+            receita: moneyFields(p.revenue),
+            custo: moneyFields(p.cogs),
+            margem: moneyFields(p.margin),
+            margem_percentual: p.marginPercent,
+          };
+        }),
       };
     },
   },

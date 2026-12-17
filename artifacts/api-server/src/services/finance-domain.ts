@@ -19,6 +19,7 @@ import {
   detectFinancialInconsistencies,
   formatDateISO,
   isAbonadoTransaction,
+  isNonBillableClientType,
   normalizePaymentMethodToDb,
   parseIsoDateToNoonUtc,
   todaySaoPauloISO,
@@ -703,15 +704,19 @@ export async function getMonthlyDre(
   month: number,
   regime: "caixa" | "competencia" = "caixa",
 ) {
-  const [transactions, settingsList, projects] = await Promise.all([
+  const [transactions, settingsList, projects, clients] = await Promise.all([
     db
       .select()
       .from(financialTransactionsTable)
       .where(and(eq(financialTransactionsTable.workspaceId, workspaceId), isNull(financialTransactionsTable.deletedAt))),
     db.select().from(financialSettingsTable).where(eq(financialSettingsTable.workspaceId, workspaceId)).limit(1),
     db.select().from(projectsTable).where(eq(projectsTable.workspaceId, workspaceId)),
+    db.select({ id: clientsTable.id, clientType: clientsTable.clientType }).from(clientsTable).where(eq(clientsTable.workspaceId, workspaceId)),
   ]);
 
+  const nonBillableClientIds = new Set(
+    clients.filter((c) => isNonBillableClientType(c.clientType)).map((c) => c.id),
+  );
   const settings = settingsList[0] ?? { taxRatePercent: 600 };
   return calculateMonthlyDre({
     transactions,
@@ -720,6 +725,7 @@ export async function getMonthlyDre(
     month,
     taxRatePercent: settings.taxRatePercent,
     regime,
+    nonBillableClientIds,
   });
 }
 

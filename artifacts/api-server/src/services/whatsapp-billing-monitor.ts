@@ -16,6 +16,7 @@ import {
   FinanceDomainError,
   formatTimestampSaoPaulo,
   isAbonadoTransaction,
+  isNonBillableClientType,
   paginateList,
   todaySaoPauloISO,
 } from "./finance-format";
@@ -60,6 +61,7 @@ export const BILLING_BLOCK_REASONS = [
   "regua_pausada",
   "cliente_sem_autorizacao",
   "cliente_inativo",
+  "cliente_beta_tester",
   "lancamento_liquidado",
   "lancamento_abonado",
   "duplicada_barrada",
@@ -231,6 +233,9 @@ export function inferBlockReason(
   if (err.includes("consentimento") || err.includes("autoriza") || err.includes("parar mensagens")) {
     return "cliente_sem_autorizacao";
   }
+  if (err.includes("beta_tester") || err.includes("beta tester") || err.includes("não cobrável")) {
+    return "cliente_beta_tester";
+  }
   if (err.includes("inativ") || err.includes("contrato cancelado")) return "cliente_inativo";
   if (err.includes("abonad") || err.includes("cancelad")) return "lancamento_abonado";
   if (err.includes("paga") || err.includes("liquidad")) return "lancamento_liquidado";
@@ -295,7 +300,7 @@ export function evaluateBillingEligibility(input: {
     FinancialTransaction,
     "type" | "status" | "abonado" | "amount" | "pauseBilling" | "deletedAt"
   >;
-  client: Pick<Client, "status" | "whatsappOptIn" | "workspaceId"> | null | undefined;
+  client: (Pick<Client, "status" | "whatsappOptIn" | "workspaceId"> & { clientType?: string | null }) | null | undefined;
   workspaceId: string;
   settings?: Pick<WhatsappSettings, "autoBillingEnabled"> | null;
   origin: BillingOrigin;
@@ -329,6 +334,15 @@ export function evaluateBillingEligibility(input: {
       allowed: false,
       reason: "cliente_inativo",
       detail: "Cliente inativo ou não vinculado ao workspace",
+    };
+  }
+
+  if (isNonBillableClientType(client.clientType)) {
+    const typeLabel = client.clientType === "beta_tester" ? "beta_tester" : String(client.clientType);
+    return {
+      allowed: false,
+      reason: "cliente_beta_tester",
+      detail: `Cliente classificado como ${typeLabel} (não cobrável) — cobranças via WhatsApp bloqueadas`,
     };
   }
 

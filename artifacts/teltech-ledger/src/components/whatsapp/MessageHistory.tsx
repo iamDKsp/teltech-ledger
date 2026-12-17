@@ -57,6 +57,7 @@ const blockReasonLabel: Record<string, string> = {
   regua_pausada: "Régua pausada",
   cliente_sem_autorizacao: "Sem autorização WhatsApp",
   cliente_inativo: "Cliente inativo",
+  cliente_beta_tester: "Cliente beta tester (não cobrável)",
   lancamento_liquidado: "Lançamento liquidado",
   lancamento_abonado: "Lançamento abonado",
   duplicada_barrada: "Duplicada barrada",

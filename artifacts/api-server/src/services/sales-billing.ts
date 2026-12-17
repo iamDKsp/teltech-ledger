@@ -8,9 +8,10 @@ import {
   financialTransactionsTable,
   type SaleItem,
 } from "@workspace/db";
-import { and, eq, gte, isNotNull, isNull } from "drizzle-orm";
+import { and, eq, gte, isNotNull, isNull, ne } from "drizzle-orm";
 import { logger } from "../lib/logger";
 import { resolveDefaultAccountId } from "./finance-domain";
+import { isNonBillableClientType } from "./finance-format";
 import { applyPendingReferralCreditsForClientInTx } from "./referrals-domain";
 import {
   horizonEndFor,
@@ -30,6 +31,8 @@ interface SaleContext {
   clientId: string;
   clientName: string;
   projectId: string | null;
+  clientType?: string | null;
+  isBillable?: boolean;
 }
 
 function formatMonth(referenceMonth: string): string {
@@ -45,6 +48,15 @@ export async function insertEntryTransactions(
   parcels: EntryParcel[],
 ) {
   if (parcels.length === 0) return [];
+  if (ctx.isBillable === false || isNonBillableClientType(ctx.clientType)) return [];
+  if (ctx.clientType === undefined) {
+    const [cli] = await ex
+      .select({ clientType: clientsTable.clientType })
+      .from(clientsTable)
+      .where(eq(clientsTable.id, ctx.clientId))
+      .limit(1);
+    if (isNonBillableClientType(cli?.clientType)) return [];
+  }
   const defaultAccountId = await resolveDefaultAccountId(ex, ctx.workspaceId);
   const rows = parcels.map((p, i) => ({
     workspaceId: ctx.workspaceId,
@@ -106,7 +118,26 @@ export async function generateSubscriptionCharges(
   now: Date = new Date(),
   options: { firstMonthFree?: boolean } = {},
 ): Promise<number> {
-  if (item.kind !== "subscription" || item.status !== "active" || !item.startDate || item.billingSource === "external") return 0;
+  if (
+    item.kind !== "subscription" ||
+    item.status !== "active" ||
+    !item.startDate ||
+    item.billingSource === "external" ||
+    item.isBillable === false ||
+    ctx.isBillable === false ||
+    isNonBillableClientType(ctx.clientType)
+  ) {
+    return 0;
+  }
+
+  if (ctx.clientType === undefined) {
+    const [cli] = await ex
+      .select({ clientType: clientsTable.clientType })
+      .from(clientsTable)
+      .where(eq(clientsTable.id, ctx.clientId))
+      .limit(1);
+    if (isNonBillableClientType(cli?.clientType)) return 0;
+  }
 
   const dueList = listSubscriptionDueDates({
     startDate: new Date(item.startDate),
@@ -116,11 +147,26 @@ export async function generateSubscriptionCharges(
   });
   if (dueList.length === 0) return 0;
 
+  // Guard against duplicating reference months already present for this subscription item
+  const existingMonthRows = await ex
+    .select({ referenceMonth: financialTransactionsTable.referenceMonth })
+    .from(financialTransactionsTable)
+    .where(
+      and(
+        eq(financialTransactionsTable.workspaceId, ctx.workspaceId),
+        eq(financialTransactionsTable.saleItemId, item.id),
+        ne(financialTransactionsTable.status, "cancelled"),
+        isNull(financialTransactionsTable.deletedAt),
+      ),
+    );
+  const existingMonths = new Set(existingMonthRows.map((r) => r.referenceMonth).filter(Boolean) as string[]);
+  const filteredDueList = dueList.filter((d) => !existingMonths.has(d.referenceMonth));
+
   const windows = await loadModuleWindows(ex, item.id);
   const defaultAccountId = await resolveDefaultAccountId(ex, ctx.workspaceId);
   const isInitialGeneration = !item.generatedThrough;
 
-  const rows = dueList
+  const rows = filteredDueList
     .map(({ dueDate, referenceMonth }) => {
       const amount = subscriptionAmountAt(dueDate, windows, item.fixedAmount);
       const names = activeModuleNames(dueDate, windows);
@@ -211,9 +257,12 @@ export async function syncAllSubscriptions(workspaceId?: string): Promise<number
     eq(saleItemsTable.kind, "subscription"),
     eq(saleItemsTable.billingSource, "ledger"),
     eq(saleItemsTable.status, "active"),
+    eq(saleItemsTable.isBillable, true),
     isNotNull(saleItemsTable.startDate),
     eq(clientSalesTable.status, "active"),
+    eq(clientSalesTable.isBillable, true),
     eq(clientsTable.status, "active"),
+    eq(clientsTable.clientType, "normal"),
   ];
   if (workspaceId) conditions.push(eq(saleItemsTable.workspaceId, workspaceId));
 

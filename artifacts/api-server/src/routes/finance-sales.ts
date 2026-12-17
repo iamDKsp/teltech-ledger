@@ -20,7 +20,7 @@ import {
   recalcPendingCharges,
   syncAllSubscriptions,
 } from "../services/sales-billing";
-import { FinanceDomainError } from "../services/finance-format";
+import { FinanceDomainError, isNonBillableClientType } from "../services/finance-format";
 import { cancelReferralsOnSaleCancelledInTx, registerReferralInTx } from "../services/referrals-domain";
 import {
   START_MODES,
@@ -421,12 +421,13 @@ router.post("/sales", requireAuth, async (req: Request, res: Response) => {
     const plan = planSale(n);
 
     const [client] = await db
-      .select({ id: clientsTable.id, name: clientsTable.name, status: clientsTable.status })
+      .select({ id: clientsTable.id, name: clientsTable.name, status: clientsTable.status, clientType: clientsTable.clientType })
       .from(clientsTable)
       .where(and(eq(clientsTable.id, n.clientId), eq(clientsTable.workspaceId, workspaceId)))
       .limit(1);
     if (!client) throw new HttpError(404, "Cliente não encontrado");
     if (client.status === "inactive") throw new HttpError(400, "Cliente inativo. Reative-o antes de criar uma venda.");
+    const isBillable = !isNonBillableClientType(client.clientType);
 
     if (n.projectId) {
       const [project] = await db
@@ -456,6 +457,7 @@ router.post("/sales", requireAuth, async (req: Request, res: Response) => {
           sellerId: n.sellerId,
           hunterId: n.hunterId,
           title: defaultTitle(n, client.name),
+          isBillable,
           notes: n.notes,
         })
         .returning();
@@ -466,6 +468,8 @@ router.post("/sales", requireAuth, async (req: Request, res: Response) => {
         clientId: client.id,
         clientName: client.name,
         projectId: n.projectId,
+        clientType: client.clientType,
+        isBillable,
       };
 
       let createdTx = 0;
@@ -482,6 +486,7 @@ router.post("/sales", requireAuth, async (req: Request, res: Response) => {
             installmentsCount: plan.entryParcels.length,
             firstDueDate: plan.entryParcels[0]?.dueDate ?? null,
             paymentMode: n.entry.mode,
+            isBillable,
           })
           .returning();
         const rows = await insertEntryTransactions(tx, ctx, entryItem.id, plan.entryParcels);
@@ -501,6 +506,7 @@ router.post("/sales", requireAuth, async (req: Request, res: Response) => {
             startDate: plan.subscriptionStart,
             endDate: n.subscription.endDate,
             fixedAmount: n.subscription.fixedAmount,
+            isBillable,
             status: plan.subscriptionStart ? "active" : "awaiting_start",
           })
           .returning();

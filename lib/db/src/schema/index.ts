@@ -414,6 +414,8 @@ export const clientsTable = pgTable("clients", {
   whatsappOptIn: boolean("whatsapp_opt_in").notNull().default(false),
   whatsappOptInAt: timestamp("whatsapp_opt_in_at"),
   status: text("status").notNull().default("active"), // 'active' | 'inactive'
+  clientType: text("client_type").notNull().default("normal"), // 'normal' | 'beta_tester' | 'cortesia' | 'interno' | 'teste'
+  convertedToNormalAt: timestamp("converted_to_normal_at"),
   notes: text("notes"),
   // Vínculo com Projeto (produto/sistema contratado pelo cliente)
   projectId: uuid("project_id").references(() => projectsTable.id, { onDelete: "set null" }),
@@ -501,6 +503,8 @@ export const teamMembersTable = pgTable("team_members", {
   consecutiveTargetMonths: integer("consecutive_target_months").notNull().default(0),
   pixKey: text("pix_key"),
   status: text("status").notNull().default("active"), // 'active' | 'inactive'
+  clientType: text("client_type").notNull().default("normal"), // 'normal' | 'beta_tester' | 'cortesia' | 'interno' | 'teste'
+  convertedToNormalAt: timestamp("converted_to_normal_at"),
   notes: text("notes"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
@@ -524,6 +528,7 @@ export const clientSalesTable = pgTable("client_sales", {
   hunterId: uuid("hunter_id").references(() => teamMembersTable.id, { onDelete: "set null" }),
   title: text("title").notNull(),
   status: text("status").notNull().default("active"), // 'active' | 'paused' | 'cancelled' | 'completed'
+  isBillable: boolean("is_billable").notNull().default(true),
   notes: text("notes"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
@@ -554,6 +559,7 @@ export const saleItemsTable = pgTable("sale_items", {
   fixedAmount: integer("fixed_amount"), // usado quando a mensalidade não tem módulos
   billingSource: text("billing_source").notNull().default("ledger"), // ledger | external (faturas enviadas pelo sistema de origem)
   generatedThrough: text("generated_through"), // 'YYYY-MM' do último mês gerado
+  isBillable: boolean("is_billable").notNull().default(true),
 
   status: text("status").notNull().default("active"), // 'active' | 'awaiting_start' | 'paused' | 'cancelled' | 'completed'
   createdAt: timestamp("created_at").notNull().defaultNow(),

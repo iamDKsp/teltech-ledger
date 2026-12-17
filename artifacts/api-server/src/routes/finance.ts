@@ -46,11 +46,15 @@ import {
   computeOverdueInfo,
   formatDateISO,
   isAbonadoTransaction,
+  isNonBillableClientType,
+  normalizeClientType,
   normalizeCostTypeToDb,
   normalizePaymentMethodToDb,
   parseIsoDateToNoonUtc,
+  summarizeClientsByType,
   todaySaoPauloISO,
 } from "../services/finance-format";
+import { applyClientTypeTransitionInTx } from "../services/client-type-domain";
 import {
   applyPendingReferralCreditsForClientInTx,
   cancelClientInTx,
@@ -240,20 +244,26 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
     ]);
 
     const settings = settingsList[0] ?? { taxRatePercent: 600, emergencyReserveTarget: 0 };
+    const nonBillableClientIds = new Set(
+      clients.filter(c => isNonBillableClientType(c.clientType)).map(c => c.id),
+    );
+    const clientBase = summarizeClientsByType(clients);
+    const isBillableInflow = (t: { type: string; clientId: string | null }) =>
+      !(t.type === "inflow" && t.clientId && nonBillableClientIds.has(t.clientId));
 
-    // ── Current/selected month stats
+    // ── Current/selected month stats (exclui clientes beta_tester / não cobráveis)
     const monthTxs = transactions.filter(tx => {
       const d = new Date(tx.dueDate);
       return d >= startOfMonth && d <= endOfMonth;
     });
 
-    const monthInflow = monthTxs.filter(t => t.type === "inflow" && t.status === "paid").reduce((s, t) => s + t.amount, 0);
-    const monthInflowPending = monthTxs.filter(t => t.type === "inflow" && t.status === "pending").reduce((s, t) => s + t.amount, 0);
+    const monthInflow = monthTxs.filter(t => t.type === "inflow" && t.status === "paid" && !isAbonadoTransaction(t) && isBillableInflow(t)).reduce((s, t) => s + t.amount, 0);
+    const monthInflowPending = monthTxs.filter(t => t.type === "inflow" && t.status === "pending" && !isAbonadoTransaction(t) && isBillableInflow(t)).reduce((s, t) => s + t.amount, 0);
     const monthOutflow = monthTxs.filter(t => t.type === "outflow" && t.status === "paid").reduce((s, t) => s + t.amount, 0);
     const monthOutflowPending = monthTxs.filter(t => t.type === "outflow" && t.status === "pending").reduce((s, t) => s + t.amount, 0);
     const monthGrossBalance = monthInflow - monthOutflow;
 
-    // ── Contracted MRR & MRR Previsto no Mês (exclui clientes/vendas cancelados e mensalidades abonadas)
+    // ── Contracted MRR & MRR Previsto no Mês (exclui clientes/vendas cancelados, beta_tester/não cobráveis e abonadas)
     const selectedPeriodKey = `${reqYear}-${String(reqMonth + 1).padStart(2, "0")}`;
     const mrrCalc = calculateActiveMrr({
       clients,
@@ -270,15 +280,15 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
 
     // ── Receita pontual (projetos/entradas) prevista no mês e receita contratada para meses futuros
     const oneTimeContracted = monthTxs
-      .filter(t => t.type === "inflow" && t.revenueType === "one_time" && t.status !== "cancelled" && !isAbonadoTransaction(t))
+      .filter(t => t.type === "inflow" && t.revenueType === "one_time" && t.status !== "cancelled" && !isAbonadoTransaction(t) && isBillableInflow(t))
       .reduce((s, t) => s + t.amount, 0);
     const contractedReceivable = transactions
-      .filter(t => t.type === "inflow" && t.saleId && t.status === "pending" && !isAbonadoTransaction(t) && new Date(t.dueDate) > endOfMonth)
+      .filter(t => t.type === "inflow" && t.saleId && t.status === "pending" && !isAbonadoTransaction(t) && isBillableInflow(t) && new Date(t.dueDate) > endOfMonth)
       .reduce((s, t) => s + t.amount, 0);
 
     // ── Fluxo de Caixa Realizado no Mês (agrupado por paidAt com fallback para dueDate)
     const cashRealizedInflow = transactions.filter(t => {
-      if (t.type !== "inflow" || t.status !== "paid") return false;
+      if (t.type !== "inflow" || t.status !== "paid" || isAbonadoTransaction(t) || !isBillableInflow(t)) return false;
       const d = new Date(t.paidAt ?? t.dueDate);
       return d >= startOfMonth && d <= endOfMonth;
     }).reduce((s, t) => s + t.amount, 0);
@@ -294,9 +304,9 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
     // ── Time markers (America/Sao_Paulo calendar day for zero Cockpit vs Central 360 drift)
     const todayISO = todaySaoPauloISO(now);
 
-    // ── Overdue RECEIVABLES ONLY (type === "inflow", strictly dueDate < todayISO)
+    // ── Overdue RECEIVABLES ONLY (type === "inflow", strictly dueDate < todayISO, excludes beta_tester/non-billable)
     const overdueInflowTxs = transactions.filter(t => {
-      if (t.type !== "inflow" || t.status !== "pending") return false;
+      if (t.type !== "inflow" || t.status !== "pending" || isAbonadoTransaction(t) || !isBillableInflow(t)) return false;
       const due = formatDateISO(t.dueDate);
       return Boolean(due && due < todayISO);
     });
@@ -378,9 +388,9 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
       })
       .slice(0, 50);
 
-    // ── Today Due Inflows
+    // ── Today Due Inflows (excludes beta_tester/non-billable)
     const todayDueInflowsList = transactions
-      .filter(t => t.type === "inflow" && t.status === "pending" && formatDateISO(t.dueDate) === todayISO)
+      .filter(t => t.type === "inflow" && t.status === "pending" && !isAbonadoTransaction(t) && isBillableInflow(t) && formatDateISO(t.dueDate) === todayISO)
       .sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime())
       .map(t => {
         const client = clients.find(c => c.id === t.clientId);
@@ -402,10 +412,10 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
         };
       });
 
-    // ── Upcoming Inflows (today and future pending receivables)
+    // ── Upcoming Inflows (today and future pending receivables, excludes beta_tester/non-billable)
     const upcomingInflowsList = transactions
       .filter(t => {
-        if (t.type !== "inflow" || t.status !== "pending") return false;
+        if (t.type !== "inflow" || t.status !== "pending" || isAbonadoTransaction(t) || !isBillableInflow(t)) return false;
         const due = formatDateISO(t.dueDate);
         return Boolean(due && due >= todayISO);
       })
@@ -615,6 +625,8 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
       productIcon: string | null;
       status: string;
       activeClientsCount: number;
+      activeBetaTestersCount: number;
+      activeNonBillableClientsCount: number;
       months: Record<string, MacroAmountItem>;
       totalPeriod: MacroAmountItem;
       averageMonthly: number;
@@ -622,7 +634,10 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
     }>();
 
     for (const p of projects) {
-      const activeClients = clients.filter(c => c.projectId === p.id && c.status === "active").length;
+      const activeProjClients = clients.filter(c => c.projectId === p.id && c.status === "active");
+      const activeClients = activeProjClients.filter(c => !isNonBillableClientType(c.clientType)).length;
+      const activeBetas = activeProjClients.filter(c => c.clientType === "beta_tester").length;
+      const activeNonBillable = activeProjClients.filter(c => isNonBillableClientType(c.clientType)).length;
       const monthsRecord: Record<string, MacroAmountItem> = {};
       for (const m of macroMonths) {
         monthsRecord[m.key] = createEmptyAmount();
@@ -634,6 +649,8 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
         productIcon: p.icon ?? null,
         status: p.status || "active",
         activeClientsCount: activeClients,
+        activeBetaTestersCount: activeBetas,
+        activeNonBillableClientsCount: activeNonBillable,
         months: monthsRecord,
         totalPeriod: createEmptyAmount(),
         averageMonthly: 0,
@@ -642,7 +659,8 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
     }
 
     // Unallocated / Serviços Avulsos / Geral
-    const unallocatedActiveClients = clients.filter(c => !c.projectId && c.status === "active").length;
+    const unallocatedActiveList = clients.filter(c => !c.projectId && c.status === "active");
+    const unallocatedActiveClients = unallocatedActiveList.filter(c => !isNonBillableClientType(c.clientType)).length;
     const unallocatedMonthsRecord: Record<string, MacroAmountItem> = {};
     for (const m of macroMonths) {
       unallocatedMonthsRecord[m.key] = createEmptyAmount();
@@ -654,6 +672,8 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
       productIcon: "Layers",
       status: "active",
       activeClientsCount: unallocatedActiveClients,
+      activeBetaTestersCount: unallocatedActiveList.filter(c => c.clientType === "beta_tester").length,
+      activeNonBillableClientsCount: unallocatedActiveList.filter(c => isNonBillableClientType(c.clientType)).length,
       months: unallocatedMonthsRecord,
       totalPeriod: createEmptyAmount(),
       averageMonthly: 0,
@@ -667,7 +687,7 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
     const macroGrandTotal = createEmptyAmount();
 
     for (const tx of transactions) {
-      if (tx.type !== "inflow" || tx.status === "cancelled" || isAbonadoTransaction(tx)) continue;
+      if (tx.type !== "inflow" || tx.status === "cancelled" || isAbonadoTransaction(tx) || !isBillableInflow(tx)) continue;
 
       const txDate = new Date(tx.dueDate);
       const txMonthKey = `${txDate.getFullYear()}-${String(txDate.getMonth() + 1).padStart(2, "0")}`;
@@ -754,6 +774,11 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
         mrr,
         contractedMrr,
         monthMrr,
+        averageTicket: mrrCalc.averageTicketCents,
+        activePayingClientsCount: clientBase.ativos_pagantes,
+        activeBetaTestersCount: clientBase.beta_testers_ativos,
+        activeNonBillableClientsCount: clientBase.nao_pagantes_ativos,
+        clientBase,
         abonadoMonthAmount: mrrCalc.abonadoMonthCents,
         abonadoMonthCount: mrrCalc.abonadoMonthCount,
         oneTimeContracted,
@@ -1099,10 +1124,18 @@ router.get("/clients", requireAuth, async (req: Request, res: Response) => {
 
     const nameById = new Map(rows.map((r) => [r.client.id, r.client.name]));
 
-    const clients = rows.map(r => {
+    const filterTypeRaw = (req.query.clientType ?? req.query.tipo_cliente) as string | undefined;
+    const filterType = filterTypeRaw && filterTypeRaw !== "all" && filterTypeRaw !== "todos"
+      ? normalizeClientType(filterTypeRaw)
+      : null;
+
+    const allClientsList = rows.map(r => {
       const feitas = indicacoes.filter((i) => i.clienteIndicadorId === r.client.id);
       return {
         ...r.client,
+        clientType: r.client.clientType ?? "normal",
+        tipo_cliente: r.client.clientType ?? "normal",
+        data_conversao: formatDateISO(r.client.convertedToNormalAt),
         projectName: r.projectName ?? undefined,
         projectColor: r.projectColor ?? undefined,
         indicadoPorNome: r.client.indicadoPorClienteId ? (nameById.get(r.client.indicadoPorClienteId) ?? null) : null,
@@ -1112,7 +1145,14 @@ router.get("/clients", requireAuth, async (req: Request, res: Response) => {
       };
     });
 
-    res.json({ clients });
+    const clients = filterType
+      ? allClientsList.filter((c) => c.clientType === filterType)
+      : allClientsList;
+
+    res.json({
+      clients,
+      summary: summarizeClientsByType(rows.map((r) => r.client)),
+    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Internal server error" });
@@ -1127,13 +1167,14 @@ router.post("/clients", requireAuth, async (req: Request, res: Response) => {
 
     const {
       name, document, email, phone, notes, whatsappOptIn, projectId, responsibleUserId,
-      indicadoPorClienteId, indicado_por_cliente_id,
+      indicadoPorClienteId, indicado_por_cliente_id, clientType, tipo_cliente,
     } = req.body;
     if (!name) { res.status(400).json({ error: "name is required" }); return; }
     if (whatsappOptIn !== undefined && typeof whatsappOptIn !== "boolean") {
       res.status(400).json({ error: "whatsappOptIn must be a boolean" }); return;
     }
 
+    const normalizedClientType = normalizeClientType(clientType ?? tipo_cliente, "normal");
     const referrerId = (indicadoPorClienteId ?? indicado_por_cliente_id ?? null) as string | null;
     const actor = buildUiActor(req, userInfo, "POST /finance/clients");
 
@@ -1142,6 +1183,7 @@ router.post("/clients", requireAuth, async (req: Request, res: Response) => {
         .insert(clientsTable)
         .values({
           workspaceId, name, document, email, phone, notes,
+          clientType: normalizedClientType,
           whatsappOptIn: whatsappOptIn === true,
           whatsappOptInAt: whatsappOptIn === true ? new Date() : null,
           projectId: projectId || null,
@@ -1180,6 +1222,7 @@ router.put("/clients/:id", requireAuth, async (req: Request, res: Response) => {
     const {
       name, document, email, phone, notes, status, whatsappOptIn, projectId, responsibleUserId,
       indicadoPorClienteId, indicado_por_cliente_id, reason, motivo,
+      clientType, tipo_cliente, conversionDate, data_conversao, generateCharges, gerar_cobrancas,
     } = req.body;
     if (whatsappOptIn !== undefined && typeof whatsappOptIn !== "boolean") {
       res.status(400).json({ error: "whatsappOptIn must be a boolean" }); return;
@@ -1193,6 +1236,16 @@ router.put("/clients/:id", requireAuth, async (req: Request, res: Response) => {
       .limit(1);
     if (!existing) { res.status(404).json({ error: "Client not found" }); return; }
 
+    const incomingTypeRaw = clientType !== undefined ? clientType : tipo_cliente;
+    const nextClientType = incomingTypeRaw !== undefined
+      ? normalizeClientType(incomingTypeRaw)
+      : normalizeClientType(existing.clientType, "normal");
+    const conversionDateRaw = conversionDate ?? data_conversao ?? null;
+    const conversionDateISO =
+      conversionDateRaw !== null && conversionDateRaw !== undefined && String(conversionDateRaw).trim() !== ""
+        ? formatDateISO(parseIsoDateToNoonUtc(conversionDateRaw, "data_conversao"))
+        : null;
+
     const phoneChanged = phone !== undefined
       && normalizeWhatsAppPhone(phone) !== normalizeWhatsAppPhone(existing.phone);
     const optInUpdate = phoneChanged
@@ -1204,8 +1257,8 @@ router.put("/clients/:id", requireAuth, async (req: Request, res: Response) => {
     const referrerInput = indicadoPorClienteId !== undefined ? indicadoPorClienteId : indicado_por_cliente_id;
     const actor = buildUiActor(req, userInfo, "PUT /finance/clients/:id");
 
-    const updated = await db.transaction(async (tx) => {
-      const [client] = await tx
+    const updatedResult = await db.transaction(async (tx) => {
+      let [client] = await tx
         .update(clientsTable)
         .set({
           name, document, email, phone, notes, status,
@@ -1217,6 +1270,28 @@ router.put("/clients/:id", requireAuth, async (req: Request, res: Response) => {
         .where(and(eq(clientsTable.id, id), eq(clientsTable.workspaceId, workspaceId)))
         .returning();
 
+      let transition = null;
+      if (nextClientType !== (existing.clientType ?? "normal")) {
+        transition = await applyClientTypeTransitionInTx(tx, {
+          workspaceId,
+          client,
+          nextType: nextClientType,
+          conversionDateISO,
+          generateChargesOnConvertToNormal: (generateCharges ?? gerar_cobrancas) !== false,
+          reason: typeof reason === "string" ? reason : typeof motivo === "string" ? motivo : null,
+        });
+        client = transition.client;
+        await recordFinanceAudit(tx, {
+          workspaceId,
+          actor,
+          action: "client_type_changed",
+          entityType: "client",
+          entityId: client.id,
+          beforeJson: { clientType: existing.clientType, convertedToNormalAt: existing.convertedToNormalAt },
+          afterJson: { clientType: client.clientType, convertedToNormalAt: client.convertedToNormalAt },
+        });
+      }
+
       if (status === "inactive" && existing.status !== "inactive") {
         const cancelled = await cancelClientInTx(tx, {
           workspaceId,
@@ -1224,7 +1299,7 @@ router.put("/clients/:id", requireAuth, async (req: Request, res: Response) => {
           reason: typeof reason === "string" ? reason : typeof motivo === "string" ? motivo : null,
           actor,
         });
-        return cancelled.client;
+        return { client: cancelled.client, transition };
       }
 
       if (referrerInput && referrerInput !== existing.indicadoPorClienteId) {
@@ -1236,14 +1311,14 @@ router.put("/clients/:id", requireAuth, async (req: Request, res: Response) => {
           triggerIfAlreadyPaid: true,
         });
         const [refreshed] = await tx.select().from(clientsTable).where(eq(clientsTable.id, id)).limit(1);
-        return refreshed ?? client;
+        return { client: refreshed ?? client, transition };
       }
 
-      return client;
+      return { client, transition };
     });
 
-    if (!updated) { res.status(404).json({ error: "Client not found" }); return; }
-    res.json({ client: updated });
+    if (!updatedResult?.client) { res.status(404).json({ error: "Client not found" }); return; }
+    res.json({ client: updatedResult.client, transition: updatedResult.transition });
   } catch (err) {
     sendDomainError(res, err);
   }
@@ -1758,10 +1833,17 @@ router.post("/clients/:id/contract/generate-installments", requireAuth, async (r
     if (!contract) { res.status(404).json({ error: "No active contract found for this client" }); return; }
 
     const [clientData] = await db
-      .select({ name: clientsTable.name })
+      .select({ name: clientsTable.name, clientType: clientsTable.clientType })
       .from(clientsTable)
       .where(eq(clientsTable.id, clientId))
       .limit(1);
+
+    if (isNonBillableClientType(clientData?.clientType)) {
+      res.status(409).json({
+        error: `Cliente classificado como ${clientData?.clientType} (não cobrável) não gera cobranças. Converta-o para normal primeiro.`,
+      });
+      return;
+    }
 
     const defaultAccountId = await resolveDefaultAccountId(db, workspaceId);
     const created: any[] = [];
@@ -1948,6 +2030,20 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
     if (!type || !description || !amount || !dueDate) {
       res.status(400).json({ error: "type, description, amount, dueDate are required" });
       return;
+    }
+
+    if (type === "inflow" && clientId) {
+      const [targetClient] = await db
+        .select({ id: clientsTable.id, name: clientsTable.name, clientType: clientsTable.clientType })
+        .from(clientsTable)
+        .where(and(eq(clientsTable.id, clientId), eq(clientsTable.workspaceId, workspaceId)))
+        .limit(1);
+      if (targetClient && isNonBillableClientType(targetClient.clientType) && (status !== "paid" || isRecurring)) {
+        res.status(409).json({
+          error: `Cliente "${targetClient.name}" está classificado como ${targetClient.clientType} (não cobrável) e não gera cobranças/mensalidades. Converta para normal primeiro.`,
+        });
+        return;
+      }
     }
 
     const normalizedCostType = normalizeCostTypeToDb(costType, type);

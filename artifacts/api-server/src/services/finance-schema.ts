@@ -277,6 +277,14 @@ export function ensureFinanceAndMcpSchema(): Promise<void> {
       ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS disconnect_reason TEXT;
       ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS disconnect_code TEXT;
       ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMP;
+
+      -- Client classification (normal, beta_tester, cortesia, interno, teste) & non-billable reference contracts
+      ALTER TABLE clients ADD COLUMN IF NOT EXISTS client_type TEXT NOT NULL DEFAULT 'normal';
+      ALTER TABLE clients ADD COLUMN IF NOT EXISTS converted_to_normal_at TIMESTAMP;
+      CREATE INDEX IF NOT EXISTS idx_clients_ws_client_type ON clients (workspace_id, client_type);
+
+      ALTER TABLE client_sales ADD COLUMN IF NOT EXISTS is_billable BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS is_billable BOOLEAN NOT NULL DEFAULT TRUE;
     `);
     logger.info("Finance hardening, referrals & MCP schema verified");
   })().catch((err) => {

@@ -14,6 +14,7 @@ import {
 } from "@workspace/db";
 import { and, eq, gte, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import { logger } from "../lib/logger";
+import { isNonBillableClientType } from "./finance-format";
 import {
   canonicalBrazilianPhone,
   classifyWhatsAppProviderError,
@@ -643,6 +644,9 @@ async function revalidate(message: typeof whatsappMessagesTable.$inferSelect): P
   if (!client || client.id !== message.clientId || client.workspaceId !== message.workspaceId ||
     client.status !== "active" || !client.whatsappOptIn) {
     return { skip: "Cliente sem consentimento ativo" };
+  }
+  if (isNonBillableClientType(client.clientType)) {
+    return { skip: `Cliente classificado como ${client.clientType} (não cobrável)` };
   }
   const recipient = normalizeWhatsAppPhone(client.phone);
   if (!recipient) return { skip: "Telefone do cliente inválido" };
