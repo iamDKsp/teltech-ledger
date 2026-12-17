@@ -1,4 +1,4 @@
-import { pgTable, text, serial, timestamp, integer, boolean, pgEnum, uuid, uniqueIndex, jsonb, type AnyPgColumn } from "drizzle-orm/pg-core";
+import { pgTable, text, varchar, serial, timestamp, integer, boolean, pgEnum, uuid, uniqueIndex, jsonb, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 import { relations } from "drizzle-orm";
@@ -1113,6 +1113,26 @@ export const whatsappMessagesTable = pgTable("whatsapp_messages", {
 export const insertWhatsappMessageSchema = createInsertSchema(whatsappMessagesTable).omit({ id: true, createdAt: true, updatedAt: true });
 export type InsertWhatsappMessage = z.infer<typeof insertWhatsappMessageSchema>;
 export type WhatsappMessage = typeof whatsappMessagesTable.$inferSelect;
+
+// ─── System Migrations & Runtime Webhook Configs ─────────────────────────────
+// Declared in Drizzle schema so `drizzle-kit push --force` never drops them on deploy.
+
+export const systemMigrationsTable = pgTable("system_migrations", {
+  id: text("id").primaryKey(),
+  executedAt: timestamp("executed_at").notNull().defaultNow(),
+});
+
+export const inboundWebhookConfigsTable = pgTable("inbound_webhook_configs", {
+  source: varchar("source", { length: 60 }).primaryKey(),
+  name: varchar("name", { length: 100 }).notNull(),
+  secretEncrypted: text("secret_encrypted").notNull(),
+  workspaceId: uuid("workspace_id").notNull().references(() => workspacesTable.id, { onDelete: "cascade" }),
+  projectId: uuid("project_id").notNull().references(() => projectsTable.id, { onDelete: "cascade" }),
+  accountId: uuid("account_id").references(() => financialAccountsTable.id, { onDelete: "set null" }),
+  photoAllowedHosts: jsonb("photo_allowed_hosts"),
+  enabled: boolean("enabled").notNull().default(true),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
 
 // ─── Financial Relations ──────────────────────────────────────────────────────
 

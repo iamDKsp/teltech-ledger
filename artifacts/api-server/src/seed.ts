@@ -2,81 +2,13 @@ import { db, pool, usersTable, workspacesTable, workspaceMembersTable, financial
 import { eq, and } from "drizzle-orm";
 import { hashPassword } from "./lib/auth";
 
+/**
+ * Legacy one-time financial reset (`2026-10-05_reset_financial_module_v4`) permanently disabled.
+ * Previously, `drizzle-kit push --force` dropped `system_migrations` (absent from Drizzle schema),
+ * causing this migration to re-trigger on subsequent deploys. Kept only as a safe no-op export.
+ */
 export async function runOneTimeFinancialReset() {
-  const migrationId = "2026-10-05_reset_financial_module_v4";
-  try {
-    // 1. Garantir que a tabela de migrações do sistema existe
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS system_migrations (
-        id TEXT PRIMARY KEY,
-        executed_at TIMESTAMP NOT NULL DEFAULT NOW()
-      );
-    `);
-
-    // 2. Verificar se este reset específico já foi executado
-    const { rows } = await pool.query(
-      "SELECT id FROM system_migrations WHERE id = $1 LIMIT 1;",
-      [migrationId]
-    );
-
-    if (rows.length > 0) {
-      console.log(`  ℹ️ [Migrations] ${migrationId} já executado anteriormente. Ignorando.`);
-      return;
-    }
-
-    console.log(`  🚀 [Migrations] Executando reset completo do módulo financeiro (${migrationId})...`);
-
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN;");
-
-      // 1. Desvincular clientes das tarefas do Kanban
-      await client.query("UPDATE tasks SET client_id = NULL WHERE client_id IS NOT NULL;");
-
-      // 2. Limpar mensagens de cobrança e clientes no WhatsApp
-      await client.query("DELETE FROM whatsapp_messages WHERE transaction_id IS NOT NULL OR client_id IS NOT NULL;");
-
-      // 3. Limpar logs de auditoria financeira
-      await client.query("DELETE FROM financial_audit_logs;");
-
-      // 4. Limpar todas as transações (cobranças, receitas, despesas, retiradas, reembolsos)
-      await client.query("DELETE FROM financial_transactions;");
-
-      // 5. Limpar módulos contratados, itens de vendas e vendas comerciais
-      await client.query("DELETE FROM team_commissions;");
-      await client.query("DELETE FROM sale_modules;");
-      await client.query("DELETE FROM sale_items;");
-      await client.query("DELETE FROM client_sales;");
-
-      // 6. Limpar contratos antigos
-      await client.query("DELETE FROM client_contracts;");
-
-      // 7. Limpar todos os clientes
-      await client.query("DELETE FROM clients;");
-
-      // 8. Limpar orçamentos departamentais
-      await client.query("DELETE FROM financial_budgets;");
-
-      // 9. Zerar saldos das contas bancárias
-      await client.query("UPDATE financial_accounts SET current_balance = 0;");
-
-      // 10. Registrar que esta migração one-off foi executada com sucesso
-      await client.query(
-        "INSERT INTO system_migrations (id, executed_at) VALUES ($1, NOW());",
-        [migrationId]
-      );
-
-      await client.query("COMMIT;");
-      console.log(`  🎉 [Migrations] ${migrationId} executado com sucesso! Módulo financeiro zerado para novo ciclo.`);
-    } catch (err) {
-      await client.query("ROLLBACK;");
-      console.error(`  ❌ [Migrations] Erro ao executar ${migrationId}:`, err);
-    } finally {
-      client.release();
-    }
-  } catch (err) {
-    console.error("  ❌ [Migrations] Falha ao verificar/executar tabela system_migrations:", err);
-  }
+  return;
 }
 
 export async function ensureSchemaUpgrades() {
@@ -435,8 +367,7 @@ export async function bootstrapWorkspace() {
     }
   }
 
-  // One-time financial reset migration (executa apenas uma vez no deploy)
-  await runOneTimeFinancialReset();
+  // Legacy one-time reset permanently retired — never wipe production financial data on deploy.
 
   // Only run demo data seed if explicitly enabled in non-production
   if (process.env.NODE_ENV !== "production" && process.env.SEED_DEMO_DATA === "true" && workspaceId) {

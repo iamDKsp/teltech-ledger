@@ -122,6 +122,15 @@ console.log('=== [Teltech API] Iniciando servidor Teltech Ledger ===');
 await import('./artifacts/api-server/dist/index.mjs');
 
 if (baseExists) {
-  // Existing database: run Drizzle sync asynchronously so /api/healthz responds immediately
-  void runSchemaSync({ blocking: false });
+  // Existing database: run Drizzle sync asynchronously so /api/healthz responds immediately,
+  // then re-apply idempotent partial unique indexes & SQL schema upgrades.
+  void runSchemaSync({ blocking: false }).then(async () => {
+    if (typeof globalThis.__teltechPostSchemaSync === 'function') {
+      try {
+        await globalThis.__teltechPostSchemaSync();
+      } catch (err) {
+        console.warn('=== [Teltech API] Pós-sync de índices/upgrades falhou:', err?.message);
+      }
+    }
+  });
 }

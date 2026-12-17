@@ -1,10 +1,16 @@
 import app from "./app";
 import { logger } from "./lib/logger";
-import { seedUsers } from "./seed";
+import { seedUsers, ensureSchemaUpgrades } from "./seed";
 import { startWhatsAppAutomation, stopWhatsAppAutomation } from "./services/whatsapp-automation";
 import { startSalesBillingScheduler, stopSalesBillingScheduler } from "./services/sales-billing";
 import { ensurePushNotificationSchema } from "./services/push-notification";
 import { ensureFinanceAndMcpSchema } from "./services/finance-schema";
+
+// Re-verify partial unique indexes and SQL upgrades after async `drizzle-kit push` finishes in start.mjs
+(globalThis as Record<string, unknown>).__teltechPostSchemaSync = async () => {
+  await ensureFinanceAndMcpSchema();
+  await ensureSchemaUpgrades();
+};
 
 const rawPort = process.env["PORT"] || "5000";
 const port = Number(rawPort);
