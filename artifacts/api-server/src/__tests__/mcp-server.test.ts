@@ -7,11 +7,12 @@ import type { McpPrincipal, McpScope, McpToolDefinition } from "../mcp/types";
 process.env.DATABASE_URL ??= "postgresql://unit:test@127.0.0.1:5432/unit_test";
 
 async function loadMcp() {
-  const [{ ALL_MCP_TOOLS, dispatchMcpRequest }, { createMemoryIdempotencyStore }] = await Promise.all([
+  const [{ ALL_MCP_TOOLS, dispatchMcpRequest }, { createMemoryIdempotencyStore }, { createMemoryMcpAuditStore }] = await Promise.all([
     import("../mcp/server"),
     import("../mcp/idempotency"),
+    import("../mcp/audit"),
   ]);
-  return { ALL_MCP_TOOLS, dispatchMcpRequest, createMemoryIdempotencyStore };
+  return { ALL_MCP_TOOLS, dispatchMcpRequest, createMemoryIdempotencyStore, createMemoryMcpAuditStore };
 }
 
 function makePrincipal(scopes: McpScope[]): McpPrincipal {
@@ -86,21 +87,23 @@ test("catálogo MCP: nenhuma ferramenta apaga fisicamente nem reseta a base, e t
     assert.ok(names.includes(expected), `Ferramenta faltando no catálogo MCP: ${expected}`);
   }
 
-  // Toda ferramenta de escrita deve declarar confirmado e idempotency_key no schema
-  for (const tool of ALL_MCP_TOOLS.filter((t) => t.isWrite)) {
+  // Toda ferramenta de escrita Tier 2 (requiresConfirmation !== false) deve declarar confirmado e idempotency_key no schema
+  for (const tool of ALL_MCP_TOOLS.filter((t) => t.isWrite && t.requiresConfirmation !== false)) {
     assert.ok("confirmado" in tool.inputSchema.properties, `${tool.name} deve aceitar 'confirmado'`);
     assert.ok("idempotency_key" in tool.inputSchema.properties, `${tool.name} deve aceitar 'idempotency_key'`);
   }
 });
 
 test("protocolo MCP: initialize e tools/list respeitam estritamente os escopos da chave Bearer", async () => {
-  const { dispatchMcpRequest } = await loadMcp();
+  const { dispatchMcpRequest, createMemoryMcpAuditStore } = await loadMcp();
+  const audit = createMemoryMcpAuditStore();
   const readOnly = makePrincipal(["financeiro:ler"]);
-  const initRes = await dispatchMcpRequest({ jsonrpc: "2.0", id: 1, method: "initialize" }, readOnly);
+  const initRes = await dispatchMcpRequest({ jsonrpc: "2.0", id: 1, method: "initialize" }, readOnly, { auditStore: audit.store });
   assert.ok(initRes && !initRes.error);
-  assert.equal((initRes.result as any).serverInfo.name, "teltech-leadger-financeiro-mcp");
+  assert.equal((initRes.result as any).serverInfo.name, "teltech-leadger-mcp");
+  assert.equal((initRes.result as any).serverInfo.version, "2.0.0");
 
-  const listRes = await dispatchMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" }, readOnly);
+  const listRes = await dispatchMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" }, readOnly, { auditStore: audit.store });
   const listedNames: string[] = (listRes?.result as any).tools.map((t: any) => t.name);
   assert.ok(listedNames.includes("financeiro_resumo_mes"));
   assert.ok(listedNames.includes("diagnostico_inconsistencias"));
@@ -115,14 +118,18 @@ test("protocolo MCP: initialize e tools/list respeitam estritamente os escopos d
       params: { name: "lancamento_baixar", arguments: { id: "00000000-0000-0000-0000-000000000099", confirmado: false } },
     },
     readOnly,
+    { auditStore: audit.store },
   );
   const structured = (denied?.result as any).structuredContent;
   assert.equal((denied?.result as any).isError, true);
   assert.equal(structured.erro.codigo, "sem_permissao");
+  assert.equal(audit.entries.length, 1);
+  assert.equal(audit.entries[0].status, "denied");
 });
 
 test("contrato de escrita MCP: confirmado=false nunca grava; idempotency_key evita duplicação; conflito_estado em baixa duplicada e reversão com auditoria", async () => {
-  const { dispatchMcpRequest, createMemoryIdempotencyStore } = await loadMcp();
+  const { dispatchMcpRequest, createMemoryIdempotencyStore, createMemoryMcpAuditStore } = await loadMcp();
+  const audit = createMemoryMcpAuditStore();
   // In-memory ledger simulation exercising the exact MCP dispatcher + idempotency + state guards
   const ledger = new Map<string, { id: string; status: "pending" | "paid"; amount: number; paidAt: string | null }>([
     ["tx-roni", { id: "tx-roni", status: "pending", amount: 30000, paidAt: null }],
@@ -179,7 +186,7 @@ test("contrato de escrita MCP: confirmado=false nunca grava; idempotency_key evi
   const dryRes = await dispatchMcpRequest(
     { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "lancamento_baixar", arguments: { id: "tx-roni", confirmado: false, idempotency_key: "idem-1" } } },
     principal,
-    { tools: mockTools, idempotencyStore: store },
+    { tools: mockTools, idempotencyStore: store, auditStore: audit.store },
   );
   assert.equal((dryRes?.result as any).structuredContent.dry_run, true);
   assert.equal(ledger.get("tx-roni")?.status, "pending");
@@ -189,7 +196,7 @@ test("contrato de escrita MCP: confirmado=false nunca grava; idempotency_key evi
   const settled1 = await dispatchMcpRequest(
     { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "lancamento_baixar", arguments: { id: "tx-roni", confirmado: true, idempotency_key: "idem-1" } } },
     principal,
-    { tools: mockTools, idempotencyStore: store },
+    { tools: mockTools, idempotencyStore: store, auditStore: audit.store },
   );
   assert.equal((settled1?.result as any).isError, false);
   assert.equal(ledger.get("tx-roni")?.status, "paid");
@@ -199,7 +206,7 @@ test("contrato de escrita MCP: confirmado=false nunca grava; idempotency_key evi
   const replay = await dispatchMcpRequest(
     { jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "lancamento_baixar", arguments: { id: "tx-roni", confirmado: true, idempotency_key: "idem-1" } } },
     principal,
-    { tools: mockTools, idempotencyStore: store },
+    { tools: mockTools, idempotencyStore: store, auditStore: audit.store },
   );
   assert.equal((replay?.result as any).isError, false);
   assert.equal((replay?.result as any).structuredContent.idempotent_replay, true);
@@ -209,7 +216,7 @@ test("contrato de escrita MCP: confirmado=false nunca grava; idempotency_key evi
   const conflict = await dispatchMcpRequest(
     { jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "lancamento_baixar", arguments: { id: "tx-roni", confirmado: true, idempotency_key: "idem-2" } } },
     principal,
-    { tools: mockTools, idempotencyStore: store },
+    { tools: mockTools, idempotencyStore: store, auditStore: audit.store },
   );
   assert.equal((conflict?.result as any).isError, true);
   assert.equal((conflict?.result as any).structuredContent.erro.codigo, "conflito_estado");
@@ -224,7 +231,7 @@ test("contrato de escrita MCP: confirmado=false nunca grava; idempotency_key evi
       params: { name: "lancamento_reverter_baixa", arguments: { id: "tx-roni", motivo: "Baixa acidental no mapeamento", confirmado: true, idempotency_key: "idem-rev-1" } },
     },
     principal,
-    { tools: mockTools, idempotencyStore: store },
+    { tools: mockTools, idempotencyStore: store, auditStore: audit.store },
   );
   assert.equal((reverted?.result as any).isError, false);
   assert.equal(ledger.get("tx-roni")?.status, "pending");

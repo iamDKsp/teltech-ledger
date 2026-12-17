@@ -35,6 +35,9 @@ import {
 } from "../services/whatsapp-automation";
 import { normalizeWhatsAppPhone } from "../services/whatsapp-session";
 import { syncAllSubscriptions } from "../services/sales-billing";
+import { listMcpAuditLogs } from "../mcp/audit";
+import { ALL_MCP_SCOPES, MCP_SCOPE_PRESETS } from "../mcp/types";
+import { ALL_MCP_TOOLS } from "../mcp/server";
 import {
   FinanceDomainError,
   computeOverdueInfo,
@@ -2697,12 +2700,7 @@ router.get("/audit-logs", requireAuth, async (req: Request, res: Response) => {
 
 // ─── Gestão de Chaves de API MCP (Muse / Agentes) ─────────────────────────────
 
-const ALLOWED_MCP_SCOPES = [
-  "financeiro:ler",
-  "financeiro:escrever",
-  "clientes:escrever",
-  "cobranca:enviar",
-] as const;
+const ALLOWED_MCP_SCOPES = ALL_MCP_SCOPES;
 
 router.get("/mcp-keys", requireAuth, async (req: Request, res: Response) => {
   try {
@@ -2732,7 +2730,20 @@ router.get("/mcp-keys", requireAuth, async (req: Request, res: Response) => {
       .where(eq(mcpApiKeysTable.workspaceId, workspaceId))
       .orderBy(desc(mcpApiKeysTable.createdAt));
 
-    res.json({ keys, availableScopes: ALLOWED_MCP_SCOPES });
+    const toolsByScope: Record<string, number> = {};
+    for (const scope of ALLOWED_MCP_SCOPES) {
+      toolsByScope[scope] = ALL_MCP_TOOLS.filter(
+        (t) => t.requiredScope === scope || Boolean(t.requiredScopesAny?.includes(scope)),
+      ).length;
+    }
+
+    res.json({
+      keys,
+      availableScopes: ALLOWED_MCP_SCOPES,
+      presets: MCP_SCOPE_PRESETS,
+      totalTools: ALL_MCP_TOOLS.length,
+      toolsByScope,
+    });
   } catch (err) {
     sendDomainError(res, err);
   }
@@ -2892,6 +2903,32 @@ router.delete("/mcp-keys/:id", requireAuth, async (req: Request, res: Response) 
     });
 
     res.json({ ok: true, revoked: true });
+  } catch (err) {
+    sendDomainError(res, err);
+  }
+});
+
+// Auditoria unificada de todas as execuções MCP (todos os 10 módulos)
+router.get("/mcp-audit", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
+    if (!userInfo || !["owner", "admin", "ceo", "cto"].includes(userInfo.role)) {
+      res.status(403).json({ error: "Apenas sócios/administradores podem consultar a auditoria MCP." });
+      return;
+    }
+
+    const data = await listMcpAuditLogs(workspaceId, {
+      module: typeof req.query.modulo === "string" && req.query.modulo !== "todos" ? req.query.modulo : null,
+      toolName: typeof req.query.ferramenta === "string" && req.query.ferramenta.trim() ? req.query.ferramenta.trim() : null,
+      actorLabel: typeof req.query.ator === "string" && req.query.ator.trim() ? req.query.ator.trim() : null,
+      status: typeof req.query.status === "string" && req.query.status !== "todos" ? req.query.status : null,
+      pagina: req.query.pagina ?? req.query.page,
+      por_pagina: req.query.por_pagina ?? req.query.limit ?? 25,
+    });
+
+    res.json(data);
   } catch (err) {
     sendDomainError(res, err);
   }

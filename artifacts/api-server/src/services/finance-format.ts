@@ -438,6 +438,16 @@ export function accountTypeToMcp(dbValue: string): string {
 
 // ─── Pagination helper ────────────────────────────────────────────────────────
 
+export function parsePagination(
+  pagina?: unknown,
+  porPagina?: unknown,
+  defaultPerPage = 25,
+): { page: number; perPage: number; offset: number } {
+  const page = Math.max(1, Math.floor(Number(pagina ?? 1) || 1));
+  const perPage = Math.min(100, Math.max(1, Math.floor(Number(porPagina ?? defaultPerPage) || defaultPerPage)));
+  return { page, perPage, offset: (page - 1) * perPage };
+}
+
 export function paginateList<T>(
   items: T[],
   paginaRaw?: number | string | null,

@@ -815,6 +815,29 @@ export const mcpIdempotencyKeysTable = pgTable("mcp_idempotency_keys", {
 
 export type McpIdempotencyKey = typeof mcpIdempotencyKeysTable.$inferSelect;
 
+// Auditoria unificada de TODAS as chamadas MCP (todos os 10 módulos do sistema)
+export const mcpAuditLogsTable = pgTable("mcp_audit_logs", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  workspaceId: uuid("workspace_id").notNull().references(() => workspacesTable.id, { onDelete: "cascade" }),
+  keyId: text("key_id").notNull(),
+  actorLabel: text("actor_label").notNull().default("muse"),
+  userId: uuid("user_id").references(() => usersTable.id, { onDelete: "set null" }),
+  module: text("module").notNull().default("sistema"),
+  toolName: text("tool_name").notNull(),
+  riskTier: text("risk_tier").notNull().default("read"), // 'read' | 'tier1_direct' | 'tier2_confirmed'
+  confirmed: boolean("confirmed").notNull().default(false),
+  dryRun: boolean("dry_run").notNull().default(false),
+  status: text("status").notNull().default("ok"), // 'ok' | 'error' | 'denied'
+  errorCode: text("error_code"),
+  durationMs: integer("duration_ms").notNull().default(0),
+  idempotencyKey: text("idempotency_key"),
+  paramsJson: jsonb("params_json").$type<Record<string, unknown> | null>(),
+  resultSummaryJson: jsonb("result_summary_json").$type<Record<string, unknown> | null>(),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export type McpAuditLog = typeof mcpAuditLogsTable.$inferSelect;
+
 // IDs externos são separados dos UUIDs internos. Mantemos o vínculo mesmo se
 // alguém apagar o registro interno, para rejeitar recriação acidental em retries.
 export const inboundWebhookEntitiesTable = pgTable("inbound_webhook_entities", {

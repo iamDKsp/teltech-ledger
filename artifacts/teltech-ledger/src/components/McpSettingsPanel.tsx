@@ -1,5 +1,19 @@
 import { useState, useEffect, useCallback } from "react";
-import { KeyRound, Plus, Copy, Check, Shield, Trash2, Sparkles, RefreshCw, AlertTriangle } from "lucide-react";
+import {
+  KeyRound,
+  Plus,
+  Copy,
+  Check,
+  Shield,
+  Trash2,
+  Sparkles,
+  RefreshCw,
+  AlertTriangle,
+  Activity,
+  ChevronDown,
+  ChevronRight,
+  Zap,
+} from "lucide-react";
 import { toast } from "sonner";
 import { API } from "../lib/api";
 import { confirmDialog } from "./finance-ui";
@@ -16,54 +30,212 @@ interface McpApiKeyRow {
   revokedAt?: string | null;
 }
 
-const SCOPE_META: Record<string, { label: string; desc: string; color: string }> = {
+interface McpAuditRow {
+  id: string;
+  modulo: string;
+  ferramenta: string;
+  ator: string;
+  nivel_risco: "read" | "tier1_direct" | "tier2_confirmed";
+  confirmado: boolean;
+  dry_run: boolean;
+  status: "ok" | "error" | "denied";
+  codigo_erro?: string | null;
+  duracao_ms: number;
+  idempotency_key?: string | null;
+  parametros?: Record<string, unknown> | null;
+  resumo_resultado?: Record<string, unknown> | null;
+  criado_em: string | null;
+}
+
+interface ScopeMetaItem {
+  label: string;
+  group: string;
+  desc: string;
+  color: string;
+}
+
+const SCOPE_META: Record<string, ScopeMetaItem> = {
+  "sistema:ler": {
+    label: "sistema:ler",
+    group: "Sistema & Admin",
+    desc: "Painel executivo, busca global, auditoria unificada e webhooks (leitura)",
+    color: "hsl(190 80% 55%)",
+  },
+  "sistema:admin": {
+    label: "sistema:admin",
+    group: "Sistema & Admin",
+    desc: "Exclusão de projeto/coluna, admin WhatsApp, webhooks e envio de Push (Tier 2)",
+    color: "hsl(0 75% 62%)",
+  },
   "financeiro:ler": {
     label: "financeiro:ler",
-    desc: "Consultas, DRE, fluxo de caixa, diagnóstico e auditoria (somente leitura)",
-    color: "hsl(152 65% 45%)",
+    group: "Financeiro & Comercial",
+    desc: "Resumo, lançamentos, DRE, fluxo de caixa, diagnóstico, orçamentos e comissões",
+    color: "hsl(152 65% 48%)",
   },
   "financeiro:escrever": {
     label: "financeiro:escrever",
-    desc: "Criar/editar/baixar/reverter lançamentos, contas, alçadas e regularização em lote (sempre com dry_run)",
-    color: "hsl(265 85% 62%)",
+    group: "Financeiro & Comercial",
+    desc: "Lançamentos, baixas, estornos, alçadas, contas, categorias, módulos e vendas (Tier 2)",
+    color: "hsl(265 85% 66%)",
   },
   "clientes:escrever": {
     label: "clientes:escrever",
-    desc: "Criar/editar clientes, novas vendas e contratos (sempre com dry_run)",
-    color: "hsl(220 70% 55%)",
+    group: "Financeiro & Comercial",
+    desc: "Criar, editar, desativar/reativar clientes e configurar contratos (Tier 2)",
+    color: "hsl(220 75% 60%)",
   },
   "cobranca:enviar": {
     label: "cobranca:enviar",
-    desc: "Disparar cobranças no WhatsApp para clientes autorizados (somente com confirmação explícita)",
+    group: "Financeiro & Comercial",
+    desc: "Disparar cobranças Pix no WhatsApp para clientes (Tier 2)",
     color: "#F59E0B",
+  },
+  "projetos:ler": {
+    label: "projetos:ler",
+    group: "Projetos, Tarefas, Metas & Reuniões",
+    desc: "Projetos, boards Kanban, tarefas, subtarefas, comentários, metas e reuniões",
+    color: "hsl(152 65% 48%)",
+  },
+  "projetos:escrever": {
+    label: "projetos:escrever",
+    group: "Projetos, Tarefas, Metas & Reuniões",
+    desc: "Criar/editar/mover tarefas, Kanban, comentários, timer, metas e reuniões (Tier 1 direto)",
+    color: "hsl(265 85% 66%)",
+  },
+  "whatsapp:ler": {
+    label: "whatsapp:ler",
+    group: "WhatsApp & Funil Demo",
+    desc: "Status da sessão, inbox/conversas, mensagens, contatos, templates e prévia Pix",
+    color: "hsl(142 70% 48%)",
+  },
+  "whatsapp:enviar": {
+    label: "whatsapp:enviar",
+    group: "WhatsApp & Funil Demo",
+    desc: "Enviar texto/mídia/Pix no WhatsApp, gerenciar contatos, opt-in e retry (Tier 2)",
+    color: "#F59E0B",
+  },
+  "leads:ler": {
+    label: "leads:ler",
+    group: "WhatsApp & Funil Demo",
+    desc: "Listar leads do funil demo, KPIs, histórico de mensagens e réguas de cadência",
+    color: "hsl(190 80% 55%)",
+  },
+  "leads:escrever": {
+    label: "leads:escrever",
+    group: "WhatsApp & Funil Demo",
+    desc: "Atualizar status/notas/pausar (Tier 1), simular, disparar passo agora e editar cadência (Tier 2)",
+    color: "hsl(285 80% 65%)",
+  },
+  "equipe:ler": {
+    label: "equipe:ler",
+    group: "Equipe / Workspace",
+    desc: "Listar membros, papéis, telefones e perfis do workspace",
+    color: "hsl(152 65% 48%)",
+  },
+  "equipe:admin": {
+    label: "equipe:admin",
+    group: "Equipe / Workspace",
+    desc: "Criar, editar papel ou remover membros (Tier 2; troca de senha bloqueada)",
+    color: "hsl(0 75% 62%)",
   },
 };
 
+const PRESETS: Array<{ id: string; label: string; badge: string; scopes: string[] }> = [
+  {
+    id: "leitura_total",
+    label: "Somente Leitura Total",
+    badge: "Seguro",
+    scopes: ["sistema:ler", "financeiro:ler", "projetos:ler", "whatsapp:ler", "leads:ler", "equipe:ler"],
+  },
+  {
+    id: "operacao_diaria",
+    label: "Operação Diária",
+    badge: "Sem Admin",
+    scopes: [
+      "sistema:ler",
+      "financeiro:ler",
+      "financeiro:escrever",
+      "clientes:escrever",
+      "cobranca:enviar",
+      "projetos:ler",
+      "projetos:escrever",
+      "whatsapp:ler",
+      "whatsapp:enviar",
+      "leads:ler",
+      "leads:escrever",
+      "equipe:ler",
+    ],
+  },
+  {
+    id: "super_muse",
+    label: "Super Muse (Total)",
+    badge: "14 escopos",
+    scopes: Object.keys(SCOPE_META),
+  },
+  {
+    id: "financeiro_only",
+    label: "Financeiro Only",
+    badge: "Clássico",
+    scopes: ["financeiro:ler", "financeiro:escrever", "clientes:escrever", "cobranca:enviar"],
+  },
+];
+
+const MODULE_OPTIONS = [
+  "todos",
+  "sistema",
+  "financeiro",
+  "projetos",
+  "tarefas",
+  "metas",
+  "reunioes",
+  "whatsapp",
+  "leads",
+  "equipe",
+  "integracoes",
+];
+
 export function McpSettingsPanel() {
+  const [activeTab, setActiveTab] = useState<"keys" | "audit">("keys");
   const [keys, setKeys] = useState<McpApiKeyRow[]>([]);
+  const [totalTools, setTotalTools] = useState<number>(96);
+  const [toolsByScope, setToolsByScope] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
-  // Form state (default read-only scope for safe start)
-  const [name, setName] = useState("Muse — Tarcísio");
+  // Audit state
+  const [auditRows, setAuditRows] = useState<McpAuditRow[]>([]);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditModule, setAuditModule] = useState("todos");
+  const [auditStatus, setAuditStatus] = useState("todos");
+  const [expandedAuditId, setExpandedAuditId] = useState<string | null>(null);
+
+  // Form state (default safe read-only total)
+  const [name, setName] = useState("Muse — Tarcísio (Super Muse)");
   const [actorLabel, setActorLabel] = useState("muse");
-  const [selectedScopes, setSelectedScopes] = useState<string[]>(["financeiro:ler"]);
+  const [selectedScopes, setSelectedScopes] = useState<string[]>(PRESETS[0].scopes);
   const [newlyCreatedToken, setNewlyCreatedToken] = useState<string | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
   const mcpUrl =
     typeof window !== "undefined"
-      ? `${window.location.origin}/mcp`
-      : "https://leadger.teltech.com.br/mcp";
+      ? `${window.location.origin}/api/mcp`
+      : "https://leadger.teltech.com.br/api/mcp";
 
   const loadKeys = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await API.get<{ keys: McpApiKeyRow[] }>("/finance/mcp-keys");
+      const res = await API.get<{
+        keys: McpApiKeyRow[];
+        totalTools?: number;
+        toolsByScope?: Record<string, number>;
+      }>("/finance/mcp-keys");
       setKeys(res?.keys ?? []);
+      if (res?.totalTools) setTotalTools(res.totalTools);
+      if (res?.toolsByScope) setToolsByScope(res.toolsByScope);
     } catch (err: any) {
       setError(err?.message || "Não foi possível carregar as chaves MCP.");
     } finally {
@@ -71,9 +243,31 @@ export function McpSettingsPanel() {
     }
   }, []);
 
+  const loadAudit = useCallback(async () => {
+    setAuditLoading(true);
+    try {
+      const qs = new URLSearchParams();
+      if (auditModule !== "todos") qs.set("modulo", auditModule);
+      if (auditStatus !== "todos") qs.set("status", auditStatus);
+      qs.set("por_pagina", "40");
+      const res = await API.get<{ registros: McpAuditRow[] }>(`/finance/mcp-audit?${qs.toString()}`);
+      setAuditRows(res?.registros ?? []);
+    } catch (err: any) {
+      toast.error(err?.message || "Erro ao carregar auditoria MCP.");
+    } finally {
+      setAuditLoading(false);
+    }
+  }, [auditModule, auditStatus]);
+
   useEffect(() => {
     void loadKeys();
   }, [loadKeys]);
+
+  useEffect(() => {
+    if (activeTab === "audit") {
+      void loadAudit();
+    }
+  }, [activeTab, loadAudit]);
 
   const toggleScope = (scope: string) => {
     setSelectedScopes((prev) =>
@@ -105,6 +299,16 @@ export function McpSettingsPanel() {
       toast.error(err?.message || "Erro ao criar chave MCP.");
     } finally {
       setCreating(false);
+    }
+  };
+
+  const handleApplyPresetToKey = async (key: McpApiKeyRow, scopes: string[], presetLabel: string) => {
+    try {
+      await API.put(`/finance/mcp-keys/${key.id}`, { scopes });
+      toast.success(`Preset "${presetLabel}" aplicado à chave "${key.name}".`);
+      await loadKeys();
+    } catch (err: any) {
+      toast.error(err?.message || "Erro ao atualizar escopos.");
     }
   };
 
@@ -158,11 +362,18 @@ export function McpSettingsPanel() {
     }
   };
 
+  const groupedScopes = Object.entries(SCOPE_META).reduce<Record<string, Array<[string, ScopeMetaItem]>>>((acc, entry) => {
+    const grp = entry[1].group;
+    if (!acc[grp]) acc[grp] = [];
+    acc[grp].push(entry);
+    return acc;
+  }, {});
+
   return (
     <div
       style={{
         marginTop: 28,
-        background: "linear-gradient(135deg, rgba(28,28,34,0.92), rgba(20,20,25,0.92))",
+        background: "linear-gradient(135deg, rgba(28,28,34,0.94), rgba(18,18,23,0.94))",
         border: "1px solid hsl(240 4% 20%)",
         borderRadius: 14,
         padding: 24,
@@ -191,9 +402,9 @@ export function McpSettingsPanel() {
             <KeyRound size={20} />
           </div>
           <div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#fafafa" }}>
-                Servidor MCP do Financeiro (Muse / Agentes)
+                Servidor MCP Completo — Teltech Ledger (Muse)
               </h3>
               <span
                 style={{
@@ -206,32 +417,74 @@ export function McpSettingsPanel() {
                   color: "hsl(152 65% 55%)",
                 }}
               >
-                Streamable HTTP · 42 Tools
+                v2.0 · {totalTools} Tools · 6 Resources · 5 Prompts
               </span>
             </div>
-            <p style={{ margin: "4px 0 0", fontSize: 12, color: "hsl(240 5% 65%)", maxWidth: 640 }}>
-              Conecte o agente Muse via HTTPS + Bearer API Key com escopos granulares, dry-run obrigatório em escritas, idempotência e trilha de auditoria. Comece liberando apenas <code style={{ color: "#fafafa" }}>financeiro:ler</code>.
+            <p style={{ margin: "4px 0 0", fontSize: 12, color: "hsl(240 5% 65%)", maxWidth: 680 }}>
+              Acesso unificado aos 10 módulos (Financeiro, Projetos, Kanban, Tarefas, Metas, Reuniões, WhatsApp, Funil Demo, Equipe e Webhooks) com execução direta em ações operacionais (Tier 1), dry-run obrigatório em ações sensíveis (Tier 2) e auditoria completa.
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => void loadKeys()}
-          style={{
-            padding: "7px 12px",
-            borderRadius: 8,
-            background: "rgba(255,255,255,0.05)",
-            border: "1px solid hsl(240 4% 20%)",
-            color: "#d4d4d8",
-            fontSize: 12,
-            cursor: "pointer",
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 6,
-          }}
-        >
-          <RefreshCw size={13} /> Atualizar
-        </button>
+
+        {/* Tab switcher */}
+        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          <button
+            type="button"
+            onClick={() => setActiveTab("keys")}
+            style={{
+              padding: "7px 12px",
+              borderRadius: 8,
+              background: activeTab === "keys" ? "hsl(265 85% 62% / 0.2)" : "rgba(255,255,255,0.04)",
+              border: `1px solid ${activeTab === "keys" ? "hsl(265 85% 62% / 0.5)" : "hsl(240 4% 20%)"}`,
+              color: activeTab === "keys" ? "#e9d5ff" : "#a1a1aa",
+              fontSize: 12,
+              fontWeight: 600,
+              cursor: "pointer",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+            }}
+          >
+            <KeyRound size={13} /> Chaves & Escopos
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("audit")}
+            style={{
+              padding: "7px 12px",
+              borderRadius: 8,
+              background: activeTab === "audit" ? "hsl(265 85% 62% / 0.2)" : "rgba(255,255,255,0.04)",
+              border: `1px solid ${activeTab === "audit" ? "hsl(265 85% 62% / 0.5)" : "hsl(240 4% 20%)"}`,
+              color: activeTab === "audit" ? "#e9d5ff" : "#a1a1aa",
+              fontSize: 12,
+              fontWeight: 600,
+              cursor: "pointer",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+            }}
+          >
+            <Activity size={13} /> Auditoria da Muse
+          </button>
+          <button
+            type="button"
+            onClick={() => (activeTab === "keys" ? void loadKeys() : void loadAudit())}
+            style={{
+              padding: "7px 10px",
+              borderRadius: 8,
+              background: "rgba(255,255,255,0.05)",
+              border: "1px solid hsl(240 4% 20%)",
+              color: "#d4d4d8",
+              fontSize: 12,
+              cursor: "pointer",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+            }}
+          >
+            <RefreshCw size={13} />
+          </button>
+        </div>
       </div>
 
       {/* Endpoint Box */}
@@ -248,9 +501,9 @@ export function McpSettingsPanel() {
           flexWrap: "wrap",
         }}
       >
-        <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
           <span style={{ fontSize: 10, textTransform: "uppercase", fontWeight: 700, color: "hsl(240 5% 65%)" }}>
-            Endpoint MCP (HTTPS POST JSON-RPC 2.0)
+            Endpoint MCP Único (Streamable HTTP · filtro opcional ?modulos=financeiro,projetos,whatsapp)
           </span>
           <code style={{ fontSize: 13, color: "hsl(265 85% 74%)", fontWeight: 600 }}>{mcpUrl}</code>
         </div>
@@ -275,272 +528,469 @@ export function McpSettingsPanel() {
         </button>
       </div>
 
-      {/* Newly Generated Token Reveal */}
-      {newlyCreatedToken && (
-        <div
-          style={{
-            padding: "14px 16px",
-            borderRadius: 10,
-            background: "hsl(152 65% 45% / 0.12)",
-            border: "1px solid hsl(152 65% 45% / 0.45)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, color: "hsl(152 65% 60%)", fontSize: 13, fontWeight: 700 }}>
-            <Sparkles size={15} /> Guarde esta credencial no cofre do Muse agora (exibida uma única vez):
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            <code
-              style={{
-                flex: 1,
-                minWidth: 220,
-                padding: "10px 12px",
-                borderRadius: 8,
-                background: "#111113",
-                border: "1px solid hsl(152 65% 45% / 0.35)",
-                color: "#fafafa",
-                fontSize: 12,
-                wordBreak: "break-all",
-              }}
-            >
-              {newlyCreatedToken}
-            </code>
-            <button
-              type="button"
-              onClick={() => void copyText(newlyCreatedToken, "token")}
-              style={{
-                padding: "9px 14px",
-                borderRadius: 8,
-                background: "hsl(152 65% 45%)",
-                border: "none",
-                color: "#fff",
-                fontSize: 12,
-                fontWeight: 700,
-                cursor: "pointer",
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 6,
-              }}
-            >
-              {copiedToken ? <Check size={14} /> : <Copy size={14} />} {copiedToken ? "Copiado" : "Copiar Token"}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Create Key Form */}
-      <form
-        onSubmit={handleCreateKey}
-        style={{
-          padding: 16,
-          borderRadius: 12,
-          background: "rgba(255,255,255,0.025)",
-          border: "1px solid hsl(240 4% 20%)",
-          display: "flex",
-          flexDirection: "column",
-          gap: 14,
-        }}
-      >
-        <div style={{ fontSize: 13, fontWeight: 700, color: "#fafafa" }}>Gerar nova chave de API MCP</div>
-        <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 12 }}>
-          <div>
-            <label style={{ display: "block", fontSize: 11, color: "hsl(240 5% 65%)", marginBottom: 4 }}>Nome da chave</label>
-            <input
-              type="text"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Ex.: Muse — Tarcísio (Produção)"
-              style={{
-                width: "100%",
-                background: "#111113",
-                border: "1px solid hsl(240 4% 20%)",
-                borderRadius: 8,
-                padding: "9px 11px",
-                color: "#fff",
-                fontSize: 13,
-                boxSizing: "border-box",
-              }}
-            />
-          </div>
-          <div>
-            <label style={{ display: "block", fontSize: 11, color: "hsl(240 5% 65%)", marginBottom: 4 }}>Ator na auditoria</label>
-            <input
-              type="text"
-              value={actorLabel}
-              onChange={(e) => setActorLabel(e.target.value)}
-              placeholder="muse"
-              style={{
-                width: "100%",
-                background: "#111113",
-                border: "1px solid hsl(240 4% 20%)",
-                borderRadius: 8,
-                padding: "9px 11px",
-                color: "#fff",
-                fontSize: 13,
-                boxSizing: "border-box",
-              }}
-            />
-          </div>
-        </div>
-
-        <div>
-          <label style={{ display: "block", fontSize: 11, color: "hsl(240 5% 65%)", marginBottom: 8 }}>Escopos permitidos</label>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 8 }}>
-            {Object.entries(SCOPE_META).map(([scopeKey, meta]) => {
-              const checked = selectedScopes.includes(scopeKey);
-              return (
-                <label
-                  key={scopeKey}
-                  style={{
-                    display: "flex",
-                    alignItems: "flex-start",
-                    gap: 8,
-                    padding: "10px 12px",
-                    borderRadius: 9,
-                    cursor: "pointer",
-                    background: checked ? "hsl(265 85% 62% / 0.12)" : "#111113",
-                    border: `1px solid ${checked ? "hsl(265 85% 62% / 0.45)" : "hsl(240 4% 20%)"}`,
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={() => toggleScope(scopeKey)}
-                    style={{ marginTop: 2, accentColor: "hsl(265 85% 62%)" }}
-                  />
-                  <div>
-                    <div style={{ fontSize: 12, fontWeight: 700, color: meta.color }}>{meta.label}</div>
-                    <div style={{ fontSize: 11, color: "hsl(240 5% 65%)", lineHeight: 1.35, marginTop: 2 }}>{meta.desc}</div>
-                  </div>
-                </label>
-              );
-            })}
-          </div>
-        </div>
-
-        <div style={{ display: "flex", justifyContent: "flex-end" }}>
-          <button
-            type="submit"
-            disabled={creating}
-            style={{
-              padding: "9px 18px",
-              borderRadius: 8,
-              border: "none",
-              background: "linear-gradient(135deg, hsl(265 85% 62%), hsl(265 85% 50%))",
-              color: "#fff",
-              fontSize: 13,
-              fontWeight: 700,
-              cursor: creating ? "not-allowed" : "pointer",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-              boxShadow: "0 0 24px hsl(265 85% 62% / 0.35)",
-            }}
-          >
-            <Plus size={15} /> {creating ? "Gerando..." : "Gerar Chave MCP"}
-          </button>
-        </div>
-      </form>
-
-      {/* Active Keys List */}
-      {error ? (
-        <div style={{ display: "flex", alignItems: "center", gap: 8, color: "hsl(0 70% 65%)", fontSize: 13 }}>
-          <AlertTriangle size={15} /> {error}
-        </div>
-      ) : loading ? (
-        <div style={{ fontSize: 13, color: "hsl(240 5% 65%)" }}>Carregando chaves MCP...</div>
-      ) : keys.length === 0 ? (
-        <div style={{ fontSize: 13, color: "hsl(240 5% 65%)", padding: 14, borderRadius: 10, border: "1px dashed hsl(240 4% 20%)", textAlign: "center" }}>
-          Nenhuma chave MCP criada ainda. Gere uma chave acima com <code style={{ color: "#fafafa" }}>financeiro:ler</code> para testar o Muse com segurança.
-        </div>
-      ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {keys.map((k) => (
+      {activeTab === "keys" ? (
+        <>
+          {/* Newly Generated Token Reveal */}
+          {newlyCreatedToken && (
             <div
-              key={k.id}
               style={{
                 padding: "14px 16px",
                 borderRadius: 10,
-                background: "#111113",
-                border: `1px solid ${k.isActive ? "hsl(240 4% 20%)" : "hsl(0 70% 58% / 0.25)"}`,
-                opacity: k.isActive ? 1 : 0.6,
+                background: "hsl(152 65% 45% / 0.12)",
+                border: "1px solid hsl(152 65% 45% / 0.45)",
                 display: "flex",
                 flexDirection: "column",
                 gap: 10,
               }}
             >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <Shield size={16} style={{ color: k.isActive ? "hsl(152 65% 45%)" : "#71717a" }} />
-                  <div>
-                    <div style={{ fontSize: 14, fontWeight: 700, color: "#fafafa" }}>
-                      {k.name}{" "}
-                      <span style={{ fontSize: 11, fontWeight: 600, color: "hsl(240 5% 65%)", marginLeft: 6 }}>
-                        ator: {k.actorLabel}
-                      </span>
-                    </div>
-                    <div style={{ fontSize: 11, color: "hsl(240 5% 65%)", marginTop: 2 }}>
-                      Prefixo: <code style={{ color: "#d4d4d8" }}>{k.keyPrefix}</code>
-                      {k.lastUsedAt && ` · Último uso: ${new Date(k.lastUsedAt).toLocaleString("pt-BR")}`}
-                      {!k.isActive && " · REVOGADA"}
-                    </div>
-                  </div>
-                </div>
-                {k.isActive && (
+              <div style={{ display: "flex", alignItems: "center", gap: 8, color: "hsl(152 65% 60%)", fontSize: 13, fontWeight: 700 }}>
+                <Sparkles size={15} /> Guarde esta credencial no cofre da Muse agora (exibida uma única vez):
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <code
+                  style={{
+                    flex: 1,
+                    minWidth: 220,
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    background: "#111113",
+                    border: "1px solid hsl(152 65% 45% / 0.35)",
+                    color: "#fafafa",
+                    fontSize: 12,
+                    wordBreak: "break-all",
+                  }}
+                >
+                  {newlyCreatedToken}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void copyText(newlyCreatedToken, "token")}
+                  style={{
+                    padding: "9px 14px",
+                    borderRadius: 8,
+                    background: "hsl(152 65% 45%)",
+                    border: "none",
+                    color: "#fff",
+                    fontSize: 12,
+                    fontWeight: 700,
+                    cursor: "pointer",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                  }}
+                >
+                  {copiedToken ? <Check size={14} /> : <Copy size={14} />} {copiedToken ? "Copiado" : "Copiar Token"}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Create Key Form */}
+          <form
+            onSubmit={handleCreateKey}
+            style={{
+              padding: 16,
+              borderRadius: 12,
+              background: "rgba(255,255,255,0.025)",
+              border: "1px solid hsl(240 4% 20%)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 14,
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+              <div style={{ fontSize: 13, fontWeight: 700, color: "#fafafa" }}>Gerar nova chave de API MCP</div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                <span style={{ fontSize: 11, color: "hsl(240 5% 65%)", display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <Zap size={12} /> Presets rápidos:
+                </span>
+                {PRESETS.map((preset) => (
                   <button
+                    key={preset.id}
                     type="button"
-                    onClick={() => void handleRevoke(k)}
+                    onClick={() => setSelectedScopes([...preset.scopes])}
                     style={{
-                      padding: "6px 10px",
-                      borderRadius: 7,
-                      background: "hsl(0 70% 58% / 0.12)",
-                      border: "1px solid hsl(0 70% 58% / 0.3)",
-                      color: "hsl(0 70% 68%)",
+                      padding: "4px 10px",
+                      borderRadius: 16,
                       fontSize: 11,
-                      fontWeight: 700,
+                      fontWeight: 600,
                       cursor: "pointer",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 5,
+                      background: preset.id === "super_muse" ? "hsl(265 85% 62% / 0.2)" : "rgba(255,255,255,0.05)",
+                      border: `1px solid ${preset.id === "super_muse" ? "hsl(265 85% 62% / 0.5)" : "hsl(240 4% 22%)"}`,
+                      color: preset.id === "super_muse" ? "#e9d5ff" : "#e4e4e7",
                     }}
                   >
-                    <Trash2 size={12} /> Revogar
+                    {preset.label} <span style={{ opacity: 0.65 }}>· {preset.badge}</span>
                   </button>
-                )}
+                ))}
               </div>
+            </div>
 
-              {k.isActive && (
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                  {Object.keys(SCOPE_META).map((sc) => {
-                    const has = k.scopes.includes(sc);
-                    return (
-                      <button
-                        key={sc}
-                        type="button"
-                        onClick={() => void handleToggleKeyScope(k, sc)}
-                        title={has ? "Clique para remover este escopo" : "Clique para liberar este escopo"}
+            <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 12 }}>
+              <div>
+                <label style={{ display: "block", fontSize: 11, color: "hsl(240 5% 65%)", marginBottom: 4 }}>Nome da chave</label>
+                <input
+                  type="text"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Ex.: Muse — Tarcísio (Super Muse)"
+                  style={{
+                    width: "100%",
+                    background: "#111113",
+                    border: "1px solid hsl(240 4% 20%)",
+                    borderRadius: 8,
+                    padding: "9px 11px",
+                    color: "#fff",
+                    fontSize: 13,
+                    boxSizing: "border-box",
+                  }}
+                />
+              </div>
+              <div>
+                <label style={{ display: "block", fontSize: 11, color: "hsl(240 5% 65%)", marginBottom: 4 }}>Ator na auditoria</label>
+                <input
+                  type="text"
+                  value={actorLabel}
+                  onChange={(e) => setActorLabel(e.target.value)}
+                  placeholder="muse"
+                  style={{
+                    width: "100%",
+                    background: "#111113",
+                    border: "1px solid hsl(240 4% 20%)",
+                    borderRadius: 8,
+                    padding: "9px 11px",
+                    color: "#fff",
+                    fontSize: 13,
+                    boxSizing: "border-box",
+                  }}
+                />
+              </div>
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <label style={{ fontSize: 11, color: "hsl(240 5% 65%)" }}>
+                  Escopos permitidos ({selectedScopes.length}/{Object.keys(SCOPE_META).length} selecionados)
+                </label>
+              </div>
+              {Object.entries(groupedScopes).map(([groupName, entries]) => (
+                <div key={groupName} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div style={{ fontSize: 11, fontWeight: 700, color: "hsl(240 5% 70%)", textTransform: "uppercase", letterSpacing: 0.4 }}>
+                    {groupName}
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 8 }}>
+                    {entries.map(([scopeKey, meta]) => {
+                      const checked = selectedScopes.includes(scopeKey);
+                      const count = toolsByScope[scopeKey];
+                      return (
+                        <label
+                          key={scopeKey}
+                          style={{
+                            display: "flex",
+                            alignItems: "flex-start",
+                            gap: 8,
+                            padding: "9px 11px",
+                            borderRadius: 9,
+                            cursor: "pointer",
+                            background: checked ? "hsl(265 85% 62% / 0.12)" : "#111113",
+                            border: `1px solid ${checked ? "hsl(265 85% 62% / 0.45)" : "hsl(240 4% 20%)"}`,
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleScope(scopeKey)}
+                            style={{ marginTop: 2, accentColor: "hsl(265 85% 62%)" }}
+                          />
+                          <div style={{ flex: 1 }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                              <span style={{ fontSize: 12, fontWeight: 700, color: meta.color }}>{meta.label}</span>
+                              {typeof count === "number" && (
+                                <span style={{ fontSize: 10, color: "hsl(240 5% 58%)" }}>{count} tools</span>
+                              )}
+                            </div>
+                            <div style={{ fontSize: 11, color: "hsl(240 5% 65%)", lineHeight: 1.35, marginTop: 2 }}>{meta.desc}</div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+              <span style={{ fontSize: 11, color: "hsl(240 5% 58%)" }}>
+                Travas vermelhas permanentes no MCP: <code>reset-all</code>, chaves MCP e troca de senha de terceiros.
+              </span>
+              <button
+                type="submit"
+                disabled={creating}
+                style={{
+                  padding: "9px 18px",
+                  borderRadius: 8,
+                  border: "none",
+                  background: "linear-gradient(135deg, hsl(265 85% 62%), hsl(265 85% 50%))",
+                  color: "#fff",
+                  fontSize: 13,
+                  fontWeight: 700,
+                  cursor: creating ? "not-allowed" : "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  boxShadow: "0 0 24px hsl(265 85% 62% / 0.35)",
+                }}
+              >
+                <Plus size={15} /> {creating ? "Gerando..." : "Gerar Chave MCP"}
+              </button>
+            </div>
+          </form>
+
+          {/* Active Keys List */}
+          {error ? (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, color: "hsl(0 70% 65%)", fontSize: 13 }}>
+              <AlertTriangle size={15} /> {error}
+            </div>
+          ) : loading ? (
+            <div style={{ fontSize: 13, color: "hsl(240 5% 65%)" }}>Carregando chaves MCP...</div>
+          ) : keys.length === 0 ? (
+            <div style={{ fontSize: 13, color: "hsl(240 5% 65%)", padding: 14, borderRadius: 10, border: "1px dashed hsl(240 4% 20%)", textAlign: "center" }}>
+              Nenhuma chave MCP criada ainda. Escolha um preset acima (ex.: <strong>Somente Leitura Total</strong> ou <strong>Super Muse</strong>) e clique em <strong>Gerar Chave MCP</strong>.
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {keys.map((k) => (
+                <div
+                  key={k.id}
+                  style={{
+                    padding: "14px 16px",
+                    borderRadius: 10,
+                    background: "#111113",
+                    border: `1px solid ${k.isActive ? "hsl(240 4% 20%)" : "hsl(0 70% 58% / 0.25)"}`,
+                    opacity: k.isActive ? 1 : 0.6,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      <Shield size={16} style={{ color: k.isActive ? "hsl(152 65% 45%)" : "#71717a" }} />
+                      <div>
+                        <div style={{ fontSize: 14, fontWeight: 700, color: "#fafafa" }}>
+                          {k.name}{" "}
+                          <span style={{ fontSize: 11, fontWeight: 600, color: "hsl(240 5% 65%)", marginLeft: 6 }}>
+                            ator: {k.actorLabel} · {k.scopes.length} escopos
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 11, color: "hsl(240 5% 65%)", marginTop: 2 }}>
+                          Prefixo: <code style={{ color: "#d4d4d8" }}>{k.keyPrefix}</code>
+                          {k.lastUsedAt && ` · Último uso: ${new Date(k.lastUsedAt).toLocaleString("pt-BR")}`}
+                          {!k.isActive && " · REVOGADA"}
+                        </div>
+                      </div>
+                    </div>
+                    {k.isActive && (
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          onClick={() => void handleApplyPresetToKey(k, PRESETS[2].scopes, PRESETS[2].label)}
+                          style={{
+                            padding: "5px 9px",
+                            borderRadius: 7,
+                            background: "hsl(265 85% 62% / 0.14)",
+                            border: "1px solid hsl(265 85% 62% / 0.35)",
+                            color: "#e9d5ff",
+                            fontSize: 11,
+                            fontWeight: 600,
+                            cursor: "pointer",
+                          }}
+                        >
+                          Liberar Super Muse
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleRevoke(k)}
+                          style={{
+                            padding: "6px 10px",
+                            borderRadius: 7,
+                            background: "hsl(0 70% 58% / 0.12)",
+                            border: "1px solid hsl(0 70% 58% / 0.3)",
+                            color: "hsl(0 70% 68%)",
+                            fontSize: 11,
+                            fontWeight: 700,
+                            cursor: "pointer",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 5,
+                          }}
+                        >
+                          <Trash2 size={12} /> Revogar
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {k.isActive && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {Object.keys(SCOPE_META).map((sc) => {
+                        const has = k.scopes.includes(sc);
+                        return (
+                          <button
+                            key={sc}
+                            type="button"
+                            onClick={() => void handleToggleKeyScope(k, sc)}
+                            title={has ? "Clique para remover este escopo" : "Clique para liberar este escopo"}
+                            style={{
+                              padding: "3px 9px",
+                              borderRadius: 20,
+                              fontSize: 11,
+                              fontWeight: 600,
+                              cursor: "pointer",
+                              background: has ? "hsl(265 85% 62% / 0.18)" : "rgba(255,255,255,0.03)",
+                              border: `1px solid ${has ? "hsl(265 85% 62% / 0.45)" : "hsl(240 4% 20%)"}`,
+                              color: has ? "#e9d5ff" : "#71717a",
+                            }}
+                          >
+                            {has ? "✓ " : "+ "}
+                            {sc}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      ) : (
+        /* Audit Log Tab */
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+            <select
+              value={auditModule}
+              onChange={(e) => setAuditModule(e.target.value)}
+              style={{
+                background: "#111113",
+                border: "1px solid hsl(240 4% 20%)",
+                borderRadius: 8,
+                padding: "7px 10px",
+                color: "#fafafa",
+                fontSize: 12,
+              }}
+            >
+              {MODULE_OPTIONS.map((m) => (
+                <option key={m} value={m}>
+                  Módulo: {m}
+                </option>
+              ))}
+            </select>
+            <select
+              value={auditStatus}
+              onChange={(e) => setAuditStatus(e.target.value)}
+              style={{
+                background: "#111113",
+                border: "1px solid hsl(240 4% 20%)",
+                borderRadius: 8,
+                padding: "7px 10px",
+                color: "#fafafa",
+                fontSize: 12,
+              }}
+            >
+              <option value="todos">Status: todos</option>
+              <option value="ok">OK</option>
+              <option value="denied">Negado</option>
+              <option value="error">Erro</option>
+            </select>
+            <span style={{ fontSize: 11, color: "hsl(240 5% 65%)", marginLeft: "auto" }}>
+              Exibindo {auditRows.length} registros recentes (parâmetros sensíveis mascarados)
+            </span>
+          </div>
+
+          {auditLoading ? (
+            <div style={{ fontSize: 13, color: "hsl(240 5% 65%)", padding: 14 }}>Carregando auditoria da Muse...</div>
+          ) : auditRows.length === 0 ? (
+            <div style={{ fontSize: 13, color: "hsl(240 5% 65%)", padding: 20, borderRadius: 10, border: "1px dashed hsl(240 4% 20%)", textAlign: "center" }}>
+              Nenhuma chamada MCP registrada ainda com os filtros selecionados.
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              {auditRows.map((row) => {
+                const isExpanded = expandedAuditId === row.id;
+                const statusColor =
+                  row.status === "ok"
+                    ? row.dry_run
+                      ? "#F59E0B"
+                      : "hsl(152 65% 50%)"
+                    : "hsl(0 75% 62%)";
+                return (
+                  <div
+                    key={row.id}
+                    style={{
+                      background: "#111113",
+                      border: "1px solid hsl(240 4% 20%)",
+                      borderRadius: 9,
+                      overflow: "hidden",
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setExpandedAuditId(isExpanded ? null : row.id)}
+                      style={{
+                        width: "100%",
+                        padding: "10px 12px",
+                        background: "transparent",
+                        border: "none",
+                        color: "#fafafa",
+                        cursor: "pointer",
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 10,
+                        textAlign: "left",
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                      <span
                         style={{
-                          padding: "3px 9px",
-                          borderRadius: 20,
-                          fontSize: 11,
-                          fontWeight: 600,
-                          cursor: "pointer",
-                          background: has ? "hsl(265 85% 62% / 0.18)" : "rgba(255,255,255,0.03)",
-                          border: `1px solid ${has ? "hsl(265 85% 62% / 0.45)" : "hsl(240 4% 20%)"}`,
-                          color: has ? "#e9d5ff" : "#71717a",
+                          fontSize: 10,
+                          fontWeight: 700,
+                          padding: "2px 7px",
+                          borderRadius: 10,
+                          color: statusColor,
+                          background: `${statusColor}20`,
+                          border: `1px solid ${statusColor}55`,
                         }}
                       >
-                        {has ? "✓ " : "+ "}
-                        {sc}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+                        {row.dry_run ? "DRY_RUN" : row.status.toUpperCase()}
+                      </span>
+                      <span style={{ fontSize: 11, fontWeight: 700, color: "hsl(265 85% 74%)" }}>{row.modulo}</span>
+                      <code style={{ fontSize: 12, color: "#fafafa", fontWeight: 600 }}>{row.ferramenta}</code>
+                      <span style={{ fontSize: 11, color: "hsl(240 5% 65%)" }}>
+                        ator: {row.ator} · {row.duracao_ms}ms
+                      </span>
+                      <span style={{ fontSize: 11, color: "hsl(240 5% 58%)", marginLeft: "auto" }}>
+                        {row.criado_em ?? ""}
+                      </span>
+                    </button>
+                    {isExpanded && (
+                      <div style={{ padding: "10px 14px", borderTop: "1px solid hsl(240 4% 18%)", fontSize: 11, color: "#d4d4d8", display: "flex", flexDirection: "column", gap: 8 }}>
+                        <div>
+                          <strong style={{ color: "hsl(240 5% 65%)" }}>Nível de risco:</strong> {row.nivel_risco}
+                          {row.idempotency_key && <> · <strong>idempotency_key:</strong> <code>{row.idempotency_key}</code></>}
+                          {row.codigo_erro && <> · <strong style={{ color: "hsl(0 75% 62%)" }}>erro:</strong> {row.codigo_erro}</>}
+                        </div>
+                        <pre style={{ margin: 0, padding: 10, borderRadius: 7, background: "#09090b", overflowX: "auto", fontSize: 11 }}>
+                          {JSON.stringify({ parametros: row.parametros, resumo_resultado: row.resumo_resultado }, null, 2)}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
-          ))}
+          )}
         </div>
       )}
     </div>

@@ -1,5 +1,6 @@
-import { db, projectsTable, clientsTable, usersTable, financialAccountsTable } from "@workspace/db";
-import { and, eq } from "drizzle-orm";
+import { db, projectsTable, clientsTable, usersTable, financialAccountsTable, workspaceMembersTable, columnsTable } from "@workspace/db";
+import { and, asc, eq } from "drizzle-orm";
+import type { McpPrincipal, McpScope } from "./types";
 import {
   FinanceDomainError,
   accountTypeToMcp,
@@ -173,6 +174,138 @@ export function formatAccountMcp(acc: {
     saldo: moneyFields(acc.currentBalance),
     saldo_inicial: moneyFields(acc.initialBalance),
   };
+}
+
+export function assertScope(principal: McpPrincipal, scope: McpScope, actionLabel?: string): void {
+  if (!principal.scopes.has(scope)) {
+    throw new FinanceDomainError(
+      "sem_permissao",
+      `Escopo insuficiente${actionLabel ? ` para ${actionLabel}` : ""}. Necessário: ${scope}.`,
+      { escopo_necessario: scope, escopos_atuais: Array.from(principal.scopes) },
+    );
+  }
+}
+
+export function requireReason(args: Record<string, unknown>, actionLabel: string): string {
+  const motivo = typeof args.motivo === "string" ? args.motivo.trim() : "";
+  if (motivo.length < 3) {
+    throw new FinanceDomainError(
+      "validacao",
+      `O campo 'motivo' (mínimo 3 caracteres) é obrigatório para ${actionLabel}.`,
+    );
+  }
+  return motivo;
+}
+
+export async function resolveActorUserId(
+  workspaceId: string,
+  principal: McpPrincipal,
+  explicitInput?: unknown,
+): Promise<{ userId: string; userName: string; userEmail: string }> {
+  const members = await db
+    .select({
+      id: usersTable.id,
+      name: usersTable.name,
+      email: usersTable.email,
+      role: workspaceMembersTable.role,
+    })
+    .from(workspaceMembersTable)
+    .innerJoin(usersTable, eq(workspaceMembersTable.userId, usersTable.id))
+    .where(eq(workspaceMembersTable.workspaceId, workspaceId));
+
+  if (explicitInput !== undefined && explicitInput !== null && String(explicitInput).trim() !== "") {
+    const raw: string = String(explicitInput).trim();
+    if (UUID_RE.test(raw)) {
+      const hit = members.find((m) => m.id === raw);
+      if (!hit) throw new FinanceDomainError("nao_encontrado", `Usuário não encontrado no workspace: ${raw}`);
+      return { userId: hit.id, userName: hit.name, userEmail: hit.email };
+    }
+    const lower = raw.toLowerCase();
+    const byEmail = members.find((m) => m.email.toLowerCase() === lower);
+    if (byEmail) return { userId: byEmail.id, userName: byEmail.name, userEmail: byEmail.email };
+    const norm = normalizeSlug(raw);
+    const byName = members.find((m) => normalizeSlug(m.name) === norm || normalizeSlug(m.name).includes(norm));
+    if (byName) return { userId: byName.id, userName: byName.name, userEmail: byName.email };
+    throw new FinanceDomainError("nao_encontrado", `Membro não encontrado: "${raw}".`, {
+      disponiveis: members.map((m) => ({ id: m.id, nome: m.name, email: m.email, papel: m.role })),
+    });
+  }
+
+  if (principal.userId) {
+    const hit = members.find((m) => m.id === principal.userId);
+    if (hit) return { userId: hit.id, userName: hit.name, userEmail: hit.email };
+  }
+
+  const priorityOrder = ["owner", "ceo", "admin", "cto", "cmo", "member"];
+  const fallback = [...members].sort(
+    (a, b) => (priorityOrder.indexOf(a.role) === -1 ? 99 : priorityOrder.indexOf(a.role)) -
+              (priorityOrder.indexOf(b.role) === -1 ? 99 : priorityOrder.indexOf(b.role)),
+  )[0];
+  if (!fallback) {
+    throw new FinanceDomainError("conflito_estado", "Nenhum membro encontrado no workspace para atribuir autoria.");
+  }
+  return { userId: fallback.id, userName: fallback.name, userEmail: fallback.email };
+}
+
+export async function resolveProjectRequired(
+  workspaceId: string,
+  projetoInput: unknown,
+): Promise<{ id: string; name: string; color: string; status: string }> {
+  const raw = typeof projetoInput === "string" ? projetoInput.trim() : "";
+  if (!raw) throw new FinanceDomainError("validacao", "Informe projeto_id ou nome/slug do projeto.");
+
+  const projects = await db
+    .select({ id: projectsTable.id, name: projectsTable.name, color: projectsTable.color, status: projectsTable.status })
+    .from(projectsTable)
+    .where(eq(projectsTable.workspaceId, workspaceId));
+
+  if (isUuid(raw)) {
+    const found = projects.find((p) => p.id === raw);
+    if (!found) throw new FinanceDomainError("nao_encontrado", `Projeto não encontrado: ${raw}`);
+    return found;
+  }
+  const slug = normalizeSlug(raw);
+  const exact = projects.find((p) => normalizeSlug(p.name) === slug);
+  if (exact) return exact;
+  const partial = projects.find((p) => normalizeSlug(p.name).includes(slug) || slug.includes(normalizeSlug(p.name)));
+  if (partial) return partial;
+
+  throw new FinanceDomainError("nao_encontrado", `Projeto não encontrado: "${raw}".`, {
+    disponiveis: projects.map((p) => ({ id: p.id, nome: p.name, slug: normalizeSlug(p.name) })),
+  });
+}
+
+export async function resolveColumnForProject(
+  projectId: string,
+  colunaInput?: unknown,
+): Promise<{ id: string; title: string; position: number }> {
+  const cols = await db
+    .select({ id: columnsTable.id, title: columnsTable.title, position: columnsTable.position })
+    .from(columnsTable)
+    .where(eq(columnsTable.projectId, projectId))
+    .orderBy(asc(columnsTable.position));
+
+  if (cols.length === 0) {
+    throw new FinanceDomainError("conflito_estado", "Este projeto não possui colunas Kanban cadastradas.");
+  }
+  if (colunaInput === undefined || colunaInput === null || String(colunaInput).trim() === "") {
+    return cols[0];
+  }
+  const raw = String(colunaInput).trim();
+  if (isUuid(raw)) {
+    const found = cols.find((c) => c.id === raw);
+    if (!found) throw new FinanceDomainError("nao_encontrado", `Coluna Kanban não encontrada neste projeto: ${raw}`);
+    return found;
+  }
+  const slug = normalizeSlug(raw);
+  const exact = cols.find((c) => normalizeSlug(c.title) === slug);
+  if (exact) return exact;
+  const partial = cols.find((c) => normalizeSlug(c.title).includes(slug) || slug.includes(normalizeSlug(c.title)));
+  if (partial) return partial;
+
+  throw new FinanceDomainError("nao_encontrado", `Coluna Kanban não encontrada: "${raw}".`, {
+    colunas_disponiveis: cols.map((c) => ({ id: c.id, titulo: c.title, posicao: c.position })),
+  });
 }
 
 export function buildDryRunResponse(

@@ -1,0 +1,269 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
+import fs from "node:fs/promises";
+import { FinanceDomainError } from "../services/finance-format";
+import { ALL_MCP_MODULES, ALL_MCP_SCOPES, type McpPrincipal, type McpScope, type McpToolDefinition } from "../mcp/types";
+import { ingestMcpMedia, resolveAllowedMimeAndExt, validateSafeMediaUrl } from "../mcp/media";
+
+process.env.DATABASE_URL ??= "postgresql://unit:test@127.0.0.1:5432/unit_test";
+
+async function loadMcpV2() {
+  const [server, auth, audit, idem, resources, prompts] = await Promise.all([
+    import("../mcp/server"),
+    import("../mcp/auth"),
+    import("../mcp/audit"),
+    import("../mcp/idempotency"),
+    import("../mcp/resources"),
+    import("../mcp/prompts"),
+  ]);
+  return { ...server, ...auth, ...audit, ...idem, ...resources, ...prompts };
+}
+
+function makePrincipal(scopes: readonly McpScope[]): McpPrincipal {
+  return {
+    keyId: "super-muse-test",
+    name: "Super Muse Test",
+    actorLabel: "muse",
+    workspaceId: "00000000-0000-0000-0000-000000000001",
+    userId: "00000000-0000-0000-0000-000000000002",
+    userRole: "ceo",
+    scopes: new Set(scopes),
+  };
+}
+
+test("catálogo MCP v2 completo: 96 tools sem duplicatas, cobrindo todos os 10 módulos e respeitando travas vermelhas", async () => {
+  const { ALL_MCP_TOOLS, FORBIDDEN_TOOL_NAMES } = await loadMcpV2();
+  const names = ALL_MCP_TOOLS.map((t) => t.name);
+  const uniqueNames = new Set(names);
+
+  assert.equal(names.length, uniqueNames.size, "Não pode haver nomes de ferramentas MCP duplicados");
+  assert.ok(names.length >= 90, `Esperado >= 90 ferramentas no MCP completo, obtido ${names.length}`);
+
+  // Garantir presença de todos os 10 módulos
+  const presentModules = new Set(ALL_MCP_TOOLS.map((t) => t.module));
+  for (const mod of ALL_MCP_MODULES) {
+    assert.ok(presentModules.has(mod), `Módulo "${mod}" não tem ferramentas registradas no catálogo MCP`);
+  }
+
+  // Travas vermelhas: NUNCA expor reset, chaves MCP ou troca de senha de terceiros
+  for (const name of names) {
+    assert.ok(!FORBIDDEN_TOOL_NAMES.has(name), `Ferramenta proibida registrada: ${name}`);
+    assert.ok(!name.includes("reset"), `Ferramenta de reset proibida: ${name}`);
+    assert.ok(!name.includes("mcp_chave"), `Ferramenta de chave MCP proibida: ${name}`);
+    assert.ok(!name.includes("trocar_senha"), `Ferramenta de troca de senha proibida: ${name}`);
+  }
+
+  // Verificar ferramentas-chave de todos os novos módulos
+  for (const expected of [
+    "painel_executivo",
+    "sistema_buscar",
+    "midia_upload",
+    "auditoria_sistema_listar",
+    "notificacao_push_enviar",
+    "webhooks_integracoes_listar",
+    "webhooks_integracao_gerenciar",
+    "projetos_listar",
+    "projeto_obter_board",
+    "projeto_criar",
+    "projeto_excluir",
+    "kanban_coluna_gerenciar",
+    "tarefas_listar",
+    "tarefa_criar",
+    "tarefa_mover",
+    "tarefa_subtarefas_gerenciar",
+    "tarefa_colaborar",
+    "metas_listar",
+    "meta_criar",
+    "reunioes_listar",
+    "reuniao_gerenciar",
+    "whatsapp_status_e_metricas",
+    "whatsapp_conversas_listar",
+    "whatsapp_enviar_mensagem",
+    "whatsapp_enviar_pix",
+    "whatsapp_admin_gerenciar",
+    "leads_demo_listar",
+    "lead_demo_agir",
+    "leads_cadencia_gerenciar",
+    "membros_listar",
+    "membro_gerenciar",
+    "financeiro_categorias_gerenciar",
+    "financeiro_orcamentos_gerenciar",
+    "financeiro_configuracoes_gerenciar",
+    "modulos_saas_gerenciar",
+    "venda_gerenciar",
+    "cliente_alterar_status",
+    "equipe_performance_comissoes",
+    "colaborador_promover",
+  ]) {
+    assert.ok(uniqueNames.has(expected), `Ferramenta esperada faltando no catálogo MCP v2: ${expected}`);
+  }
+});
+
+test("trava vermelha em membro_gerenciar: rejeita qualquer tentativa de alterar senha de membro existente", async () => {
+  const { dispatchMcpRequest, createMemoryMcpAuditStore } = await loadMcpV2();
+  const audit = createMemoryMcpAuditStore();
+  const admin = makePrincipal(ALL_MCP_SCOPES);
+
+  const res = await dispatchMcpRequest(
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "membro_gerenciar",
+        arguments: {
+          acao: "editar",
+          membro_id: "00000000-0000-0000-0000-000000000099",
+          senha_inicial: "NovaSenha123",
+          confirmado: true,
+        },
+      },
+    },
+    admin,
+    { auditStore: audit.store },
+  );
+
+  assert.equal((res?.result as any).isError, true);
+  assert.equal((res?.result as any).structuredContent.erro.codigo, "sem_permissao");
+  assert.equal(audit.entries.length, 1);
+  assert.equal(audit.entries[0].status, "denied");
+  // Garantir que a senha enviada foi mascarada na auditoria!
+  assert.match(String((audit.entries[0].paramsJson as any).senha_inicial), /^<redacted/);
+});
+
+test("Tier 1 (execução direta) vs Tier 2 (dry_run) + filtro ?modulos= + escopo wildcard '*'", async () => {
+  const { dispatchMcpRequest, parseModuleFilter, filterValidScopes, createMemoryIdempotencyStore, createMemoryMcpAuditStore } = await loadMcpV2();
+  const expanded = filterValidScopes(["*"]);
+  assert.equal(expanded.size, ALL_MCP_SCOPES.length);
+
+  const superMuse = makePrincipal(ALL_MCP_SCOPES);
+  const onlyProjects = parseModuleFilter("projetos,tarefas");
+  const listFiltered = await dispatchMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" }, superMuse, { moduleFilter: onlyProjects });
+  const names: string[] = (listFiltered?.result as any).tools.map((t: any) => t.name);
+  assert.ok(names.includes("projeto_criar"));
+  assert.ok(names.includes("tarefa_criar"));
+  assert.ok(!names.includes("financeiro_resumo_mes"), "Filtro ?modulos=projetos,tarefas não deve listar financeiro");
+  assert.ok(!names.includes("whatsapp_enviar_mensagem"), "Filtro ?modulos=projetos,tarefas não deve listar whatsapp");
+
+  // Exercitar Tier 1 direto com idempotência e auditoria
+  let directRuns = 0;
+  const mockTier1: McpToolDefinition = {
+    name: "tarefa_criar",
+    module: "tarefas",
+    description: "Cria tarefa direta",
+    requiredScope: "projetos:escrever",
+    isWrite: true,
+    requiresConfirmation: false,
+    inputSchema: { type: "object", properties: { titulo: { type: "string" }, idempotency_key: { type: "string" } }, required: ["titulo"] },
+    async execute(args) {
+      directRuns += 1;
+      return { ok: true, id: "t-1", titulo: args.titulo };
+    },
+  };
+  const idem = createMemoryIdempotencyStore();
+  const audit = createMemoryMcpAuditStore();
+
+  const r1 = await dispatchMcpRequest(
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "tarefa_criar", arguments: { titulo: "Revisar Railway", idempotency_key: "k-t1" } } },
+    superMuse,
+    { tools: [mockTier1], idempotencyStore: idem, auditStore: audit.store },
+  );
+  assert.equal((r1?.result as any).isError, false);
+  assert.equal(directRuns, 1);
+  assert.equal(audit.entries[0].riskTier, "tier1_direct");
+  assert.equal(audit.entries[0].dryRun, false);
+
+  // Replay idempotente no Tier 1 não executa novamente
+  const r2 = await dispatchMcpRequest(
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "tarefa_criar", arguments: { titulo: "Revisar Railway", idempotency_key: "k-t1" } } },
+    superMuse,
+    { tools: [mockTier1], idempotencyStore: idem, auditStore: audit.store },
+  );
+  assert.equal((r2?.result as any).structuredContent.idempotent_replay, true);
+  assert.equal(directRuns, 1);
+});
+
+test("MCP Resources e Prompts respeitam escopos e renderizam corretamente", async () => {
+  const { dispatchMcpRequest } = await loadMcpV2();
+  const superMuse = makePrincipal(ALL_MCP_SCOPES);
+  const finOnly = makePrincipal(["financeiro:ler"]);
+
+  const resListAll = await dispatchMcpRequest({ jsonrpc: "2.0", id: 10, method: "resources/list" }, superMuse);
+  assert.equal((resListAll?.result as any).resources.length, 6);
+
+  const resListFin = await dispatchMcpRequest({ jsonrpc: "2.0", id: 11, method: "resources/list" }, finOnly);
+  const finUris: string[] = (resListFin?.result as any).resources.map((r: any) => r.uri);
+  assert.deepEqual(finUris, ["teltech://financeiro/alertas"]);
+
+  const deniedRead = await dispatchMcpRequest(
+    { jsonrpc: "2.0", id: 12, method: "resources/read", params: { uri: "teltech://whatsapp/nao-lidas" } },
+    finOnly,
+  );
+  assert.equal(deniedRead?.error?.code, -32003);
+
+  const promptList = await dispatchMcpRequest({ jsonrpc: "2.0", id: 13, method: "prompts/list" }, superMuse);
+  assert.equal((promptList?.result as any).prompts.length, 5);
+
+  const promptGet = await dispatchMcpRequest(
+    { jsonrpc: "2.0", id: 14, method: "prompts/get", params: { name: "fechamento_financeiro", arguments: { mes: "2026-12" } } },
+    finOnly,
+  );
+  assert.match((promptGet?.result as any).messages[0].content.text, /2026-12/);
+});
+
+test("sanitização de auditoria remove segredos, senhas, tokens e data URLs base64", async () => {
+  const { sanitizeAuditValue } = await loadMcpV2();
+  const clean = sanitizeAuditValue({
+    nome: "Teste",
+    secret: "super-secret-hmac-123456789012345678901234567890",
+    senha_inicial: "MinhaSenha123",
+    midia_base64: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+    nested: { apiKey: "ttm_abcdef", normal: 42 },
+  }) as any;
+
+  assert.equal(clean.nome, "Teste");
+  assert.match(clean.secret, /^<redacted/);
+  assert.match(clean.senha_inicial, /^<redacted/);
+  assert.match(clean.midia_base64, /^<redacted/);
+  assert.match(clean.nested.apiKey, /^<redacted/);
+  assert.equal(clean.nested.normal, 42);
+});
+
+test("mídia MCP: bloqueia URLs SSRF/HTTP/credenciais e extensões perigosas; permite upload base64 válido", async () => {
+  // Bloqueios de URL insegura
+  for (const bad of [
+    "http://example.com/a.png",
+    "https://localhost/a.png",
+    "https://api.railway.internal/a.png",
+    "https://user:pass@example.com/a.png",
+    "https://example.com:8443/a.png",
+  ]) {
+    assert.throws(() => validateSafeMediaUrl(bad), FinanceDomainError, `Devia bloquear URL: ${bad}`);
+  }
+
+  // Bloqueio de extensão/MIME perigoso
+  assert.throws(() => resolveAllowedMimeAndExt("text/html", "exploit.html"), FinanceDomainError);
+  assert.throws(() => resolveAllowedMimeAndExt("image/svg+xml", "xss.svg"), FinanceDomainError);
+  assert.throws(() => resolveAllowedMimeAndExt("application/x-msdownload", "virus.exe"), FinanceDomainError);
+
+  // Upload base64 seguro em diretório temporário
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "teltech-mcp-media-"));
+  try {
+    const samplePdf = Buffer.from("%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF").toString("base64");
+    const saved = await ingestMcpMedia({
+      base64: `data:application/pdf;base64,${samplePdf}`,
+      filename: "comprovante_teste.pdf",
+      subdir: "receipts",
+      uploadRoot: tmpDir,
+    });
+    assert.equal(saved.mimeType, "application/pdf");
+    assert.equal(saved.mediaKind, "document");
+    assert.match(saved.fileUrl, /^\/uploads\/receipts\/comprovante_teste-.*\.pdf$/);
+    const stat = await fs.stat(saved.absPath);
+    assert.ok(stat.size > 10);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

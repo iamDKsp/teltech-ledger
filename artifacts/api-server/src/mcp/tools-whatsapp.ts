@@ -1,0 +1,800 @@
+import fs from "node:fs/promises";
+import {
+  db,
+  clientsTable,
+  financialTransactionsTable,
+  whatsappContactsTable,
+  whatsappMessagesTable,
+  whatsappSettingsTable,
+} from "@workspace/db";
+import { and, asc, desc, eq, isNull, or } from "drizzle-orm";
+import { detectPixKeyType, generatePixPayload, PIX_KEY_TYPE_LABEL, type PixKeyType } from "../lib/pix";
+import {
+  FinanceDomainError,
+  formatBRL,
+  formatTimestampSaoPaulo,
+  moneyFields,
+  parseMoneyToCents,
+  parsePagination,
+} from "../services/finance-format";
+import { settleTransaction } from "../services/finance-domain";
+import { requeueMessage } from "../services/whatsapp-automation";
+import {
+  canonicalBrazilianPhone,
+  checkWhatsAppNumber,
+  connectWhatsApp,
+  disconnectWhatsApp,
+  getWhatsAppStatus,
+  normalizeWhatsAppPhone,
+  phonesMatch,
+  sendManualMediaMessage,
+  sendManualTextMessage,
+} from "../services/whatsapp-session";
+import {
+  isTemplateKind,
+  renderTemplate,
+  resolveTemplate,
+  sampleVariables,
+  TEMPLATE_META,
+} from "../services/whatsapp-templates";
+import { assertScope, buildDryRunResponse, isUuid, requireReason } from "./helpers";
+import { ingestMcpMedia } from "./media";
+import type { McpToolDefinition } from "./types";
+
+const CONFIRM_PROPS = {
+  confirmado: { type: "boolean", description: "false (padrão) retorna prévia dry_run; true executa o envio/alteração.", default: false },
+  idempotency_key: { type: "string" },
+} as const;
+
+export const WHATSAPP_TOOLS: McpToolDefinition[] = [
+  // 1. whatsapp_status_e_metricas
+  {
+    name: "whatsapp_status_e_metricas",
+    module: "whatsapp",
+    description: "Retorna status da sessão WhatsApp (conectado, número pareado, reconexão) e estatísticas da inbox/monitoramento (conversas, não lidas, falhas).",
+    requiredScope: "whatsapp:ler",
+    isWrite: false,
+    inputSchema: { type: "object", properties: {} },
+    async execute(_args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      const [status, msgs, settings] = await Promise.all([
+        getWhatsAppStatus(wsId),
+        db.select().from(whatsappMessagesTable).where(eq(whatsappMessagesTable.workspaceId, wsId)).orderBy(desc(whatsappMessagesTable.createdAt)).limit(500),
+        db.select().from(whatsappSettingsTable).where(eq(whatsappSettingsTable.workspaceId, wsId)).limit(1),
+      ]);
+
+      const unread = msgs.filter((m) => m.direction === "inbound" && !m.isRead);
+      const failed = msgs.filter((m) => m.status === "failed");
+      const queued = msgs.filter((m) => m.status === "queued");
+      const phones = new Set(
+        msgs.map((m) => canonicalBrazilianPhone(m.direction === "inbound" ? m.senderPhone : m.recipient)).filter(Boolean),
+      );
+
+      return {
+        conexao: status,
+        metricas: {
+          conversas_recentes: phones.size,
+          mensagens_nao_lidas: unread.length,
+          conversas_nao_lidas: new Set(unread.map((m) => canonicalBrazilianPhone(m.senderPhone)).filter(Boolean)).size,
+          mensagens_na_fila: queued.length,
+          mensagens_com_falha: failed.length,
+        },
+        configuracoes_resumo: settings[0]
+          ? {
+              cobranca_automatica_ativa: settings[0].autoBillingEnabled,
+              dias_antes_vencimento: settings[0].daysBeforeDue,
+              enviar_no_vencimento: settings[0].sendOnDueDate,
+              dias_apos_vencimento: settings[0].daysAfterDue,
+              hora_envio_diario: settings[0].dailySendHour,
+              chave_pix_configurada: Boolean(settings[0].pixKey),
+              nome_assistente: settings[0].assistantName,
+              limite_diario: settings[0].dailyMessageLimit,
+            }
+          : null,
+      };
+    },
+  },
+
+  // 2. whatsapp_conversas_listar
+  {
+    name: "whatsapp_conversas_listar",
+    module: "whatsapp",
+    description: "Lista conversas da inbox/monitoramento WhatsApp ordenadas pela última interação, com contagem de não lidas e vínculo ao cliente.",
+    requiredScope: "whatsapp:ler",
+    isWrite: false,
+    inputSchema: {
+      type: "object",
+      properties: {
+        busca: { type: "string", description: "Filtrar por nome, telefone ou conteúdo da última mensagem." },
+        apenas_nao_lidas: { type: "boolean", default: false },
+        limite: { type: "number", default: 30, maximum: 100 },
+      },
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      const [msgs, clients] = await Promise.all([
+        db.select().from(whatsappMessagesTable).where(eq(whatsappMessagesTable.workspaceId, wsId)).orderBy(desc(whatsappMessagesTable.createdAt)).limit(1000),
+        db.select().from(clientsTable).where(eq(clientsTable.workspaceId, wsId)),
+      ]);
+
+      const convMap = new Map<
+        string,
+        {
+          telefone: string;
+          ultimaMensagem: (typeof msgs)[number];
+          naoLidas: number;
+          totalMensagens: number;
+          cliente: (typeof clients)[number] | null;
+        }
+      >();
+
+      for (const m of msgs) {
+        const rawPhone = m.direction === "inbound" ? (m.senderPhone || m.recipient) : m.recipient;
+        const canonical = canonicalBrazilianPhone(rawPhone) || rawPhone;
+        if (!canonical) continue;
+        let conv = convMap.get(canonical);
+        if (!conv) {
+          const client =
+            (m.clientId ? clients.find((c) => c.id === m.clientId) : null) ||
+            clients.find((c) => c.phone && phonesMatch(c.phone, canonical)) ||
+            null;
+          conv = { telefone: canonical, ultimaMensagem: m, naoLidas: 0, totalMensagens: 0, cliente: client };
+          convMap.set(canonical, conv);
+        }
+        conv.totalMensagens += 1;
+        if (m.direction === "inbound" && !m.isRead) conv.naoLidas += 1;
+      }
+
+      const search = typeof args.busca === "string" ? args.busca.trim().toLowerCase() : "";
+      const onlyUnread = args.apenas_nao_lidas === true;
+      const limit = Math.min(100, Math.max(1, Number(args.limite ?? 30)));
+
+      const list = Array.from(convMap.values()).filter((c) => {
+        if (onlyUnread && c.naoLidas === 0) return false;
+        if (search) {
+          const hay = [c.telefone, c.cliente?.name, c.ultimaMensagem.senderName, c.ultimaMensagem.body].filter(Boolean).join(" ").toLowerCase();
+          if (!hay.includes(search)) return false;
+        }
+        return true;
+      });
+
+      return {
+        total: list.length,
+        conversas: list.slice(0, limit).map((c) => ({
+          telefone: c.telefone,
+          nome_exibicao: c.cliente?.name ?? c.ultimaMensagem.senderName ?? c.telefone,
+          cliente: c.cliente ? { id: c.cliente.id, nome: c.cliente.name, whatsapp_opt_in: c.cliente.whatsappOptIn } : null,
+          nao_lidas: c.naoLidas,
+          total_mensagens: c.totalMensagens,
+          ultima_mensagem: {
+            id: c.ultimaMensagem.id,
+            direcao: c.ultimaMensagem.direction,
+            status: c.ultimaMensagem.status,
+            texto: c.ultimaMensagem.body.slice(0, 240),
+            tipo_midia: c.ultimaMensagem.mediaType,
+            em: formatTimestampSaoPaulo(c.ultimaMensagem.sentAt ?? c.ultimaMensagem.createdAt),
+          },
+        })),
+      };
+    },
+  },
+
+  // 3. whatsapp_conversa_mensagens
+  {
+    name: "whatsapp_conversa_mensagens",
+    module: "whatsapp",
+    description: "Lê o histórico de mensagens de uma conversa específica do WhatsApp por telefone ou cliente_id.",
+    requiredScope: "whatsapp:ler",
+    isWrite: false,
+    inputSchema: {
+      type: "object",
+      properties: {
+        telefone: { type: "string", description: "Telefone do contato/cliente (DDD + número)." },
+        cliente_id: { type: "string", description: "UUID opcional do cliente (resolve o telefone automaticamente)." },
+        marcar_como_lidas: { type: "boolean", default: false },
+        pagina: { type: "number", default: 1 },
+        por_pagina: { type: "number", default: 40 },
+      },
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      let targetPhone = typeof args.telefone === "string" ? args.telefone.trim() : "";
+      let clientRow: typeof clientsTable.$inferSelect | null = null;
+
+      if (args.cliente_id) {
+        if (!isUuid(args.cliente_id)) throw new FinanceDomainError("validacao", "cliente_id inválido.");
+        const [c] = await db.select().from(clientsTable).where(and(eq(clientsTable.id, args.cliente_id), eq(clientsTable.workspaceId, wsId))).limit(1);
+        if (!c) throw new FinanceDomainError("nao_encontrado", "Cliente não encontrado.");
+        clientRow = c;
+        if (!targetPhone && c.phone) targetPhone = c.phone;
+      }
+
+      if (!targetPhone) throw new FinanceDomainError("validacao", "Informe 'telefone' ou 'cliente_id' (com telefone cadastrado).");
+      const canonical = canonicalBrazilianPhone(targetPhone) || normalizeWhatsAppPhone(targetPhone) || targetPhone;
+
+      const all = await db
+        .select()
+        .from(whatsappMessagesTable)
+        .where(eq(whatsappMessagesTable.workspaceId, wsId))
+        .orderBy(desc(whatsappMessagesTable.createdAt))
+        .limit(1000);
+
+      const matched = all.filter(
+        (m) =>
+          (clientRow && m.clientId === clientRow.id) ||
+          phonesMatch(m.recipient, canonical) ||
+          phonesMatch(m.senderPhone, canonical),
+      );
+
+      if (args.marcar_como_lidas === true) {
+        const unreadIds = matched.filter((m) => m.direction === "inbound" && !m.isRead).map((m) => m.id);
+        for (const id of unreadIds) {
+          await db.update(whatsappMessagesTable).set({ isRead: true }).where(eq(whatsappMessagesTable.id, id));
+        }
+      }
+
+      const { page, perPage, offset } = parsePagination(args.pagina, args.por_pagina);
+      const slice = matched.slice(offset, offset + perPage).reverse();
+
+      return {
+        telefone: canonical,
+        cliente: clientRow ? { id: clientRow.id, nome: clientRow.name } : null,
+        paginacao: {
+          pagina: page,
+          por_pagina: perPage,
+          total: matched.length,
+          total_paginas: Math.max(1, Math.ceil(matched.length / perPage)),
+        },
+        mensagens: slice.map((m) => ({
+          id: m.id,
+          direcao: m.direction,
+          tipo: m.kind,
+          status: m.status,
+          lida: m.isRead,
+          remetente: m.senderName ?? m.senderPhone,
+          texto: m.body,
+          midia: m.mediaUrl ? { tipo: m.mediaType, url: m.mediaUrl, nome: m.mediaFilename, mime: m.mediaMimeType } : null,
+          erro: m.lastError,
+          em: formatTimestampSaoPaulo(m.sentAt ?? m.createdAt),
+        })),
+      };
+    },
+  },
+
+  // 4. whatsapp_enviar_mensagem (Tier 2 — envio externo para cliente/contato)
+  {
+    name: "whatsapp_enviar_mensagem",
+    module: "whatsapp",
+    description:
+      "Envia mensagem de texto livre ou mídia (imagem, áudio, PDF/documento por /uploads/..., URL HTTPS segura ou base64) via WhatsApp. Sempre requer confirmado=true (Tier 2).",
+    requiredScope: "whatsapp:enviar",
+    isWrite: true,
+    requiresConfirmation: true,
+    inputSchema: {
+      type: "object",
+      properties: {
+        telefone: { type: "string", description: "Telefone destino (DDD + número)." },
+        cliente_id: { type: "string", description: "UUID opcional do cliente (resolve telefone automaticamente)." },
+        texto: { type: "string", description: "Mensagem de texto ou legenda da mídia." },
+        midia_url: { type: "string", description: "URL HTTPS segura ou caminho /uploads/... para envio de mídia." },
+        midia_base64: { type: "string", description: "Conteúdo base64 opcional da mídia (até 10 MB)." },
+        nome_arquivo: { type: "string" },
+        mime_type: { type: "string" },
+        ...CONFIRM_PROPS,
+      },
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      let phone = typeof args.telefone === "string" ? args.telefone.trim() : "";
+      let clientId: string | null = null;
+      let clientName: string | null = null;
+
+      if (args.cliente_id) {
+        if (!isUuid(args.cliente_id)) throw new FinanceDomainError("validacao", "cliente_id inválido.");
+        const [c] = await db.select().from(clientsTable).where(and(eq(clientsTable.id, args.cliente_id), eq(clientsTable.workspaceId, wsId))).limit(1);
+        if (!c) throw new FinanceDomainError("nao_encontrado", "Cliente não encontrado.");
+        clientId = c.id;
+        clientName = c.name;
+        if (!phone && c.phone) phone = c.phone;
+      }
+
+      const normalized = normalizeWhatsAppPhone(phone);
+      if (!normalized) throw new FinanceDomainError("validacao", "Informe um 'telefone' válido ou 'cliente_id' com telefone.");
+      const texto = typeof args.texto === "string" ? args.texto.trim() : "";
+      const hasMedia = Boolean((typeof args.midia_url === "string" && args.midia_url.trim()) || (typeof args.midia_base64 === "string" && args.midia_base64.trim()));
+      if (!texto && !hasMedia) throw new FinanceDomainError("validacao", "Informe 'texto' ou uma mídia ('midia_url' / 'midia_base64').");
+
+      if (!ctx.confirmed) {
+        return buildDryRunResponse(
+          "whatsapp_enviar_mensagem",
+          `Enviar WhatsApp ${hasMedia ? "com mídia" : "de texto"} para ${clientName ?? normalized} (${normalized})`,
+          {
+            telefone: normalized,
+            cliente: clientName ? { id: clientId, nome: clientName } : null,
+            texto: texto || null,
+            tem_midia: hasMedia,
+            nome_arquivo: args.nome_arquivo ?? null,
+          },
+        );
+      }
+
+      if (hasMedia) {
+        const ingested = await ingestMcpMedia({
+          url: typeof args.midia_url === "string" ? args.midia_url : null,
+          base64: typeof args.midia_base64 === "string" ? args.midia_base64 : null,
+          filename: typeof args.nome_arquivo === "string" ? args.nome_arquivo : null,
+          mimeType: typeof args.mime_type === "string" ? args.mime_type : null,
+          subdir: "whatsapp",
+        });
+        const buffer = await fs.readFile(ingested.absPath);
+        const sent = await sendManualMediaMessage(
+          wsId,
+          normalized,
+          {
+            buffer,
+            mimetype: ingested.mimeType,
+            filename: ingested.fileName,
+            caption: texto || undefined,
+            mediaType: ingested.mediaKind,
+          },
+          { clientId, senderName: ctx.principal.actorLabel },
+        );
+        return {
+          ok: true,
+          dry_run: false,
+          confirmado: true,
+          mensagem: { id: sent.id, telefone: sent.recipient, status: sent.status, midia_url: sent.mediaUrl, enviado_em: formatTimestampSaoPaulo(sent.sentAt) },
+        };
+      }
+
+      const sent = await sendManualTextMessage(wsId, normalized, texto, { clientId, senderName: ctx.principal.actorLabel });
+      return {
+        ok: true,
+        dry_run: false,
+        confirmado: true,
+        mensagem: { id: sent.id, telefone: sent.recipient, status: sent.status, texto: sent.body, enviado_em: formatTimestampSaoPaulo(sent.sentAt) },
+      };
+    },
+  },
+
+  // 5. whatsapp_enviar_pix (Tier 2)
+  {
+    name: "whatsapp_enviar_pix",
+    module: "whatsapp",
+    description: "Gera o código Pix Copia e Cola (padrão BACEN) usando a chave do workspace e envia direto numa conversa do WhatsApp. Sempre requer confirmado=true.",
+    requiredScope: "whatsapp:enviar",
+    isWrite: true,
+    requiresConfirmation: true,
+    inputSchema: {
+      type: "object",
+      properties: {
+        telefone: { type: "string" },
+        cliente_id: { type: "string" },
+        valor: { type: ["number", "string"], description: "Valor em reais (ex.: 300.00)." },
+        descricao: { type: "string", description: "Descrição exibida junto ao Pix." },
+        lancamento_id: { type: "string", description: "UUID opcional do lançamento financeiro associado." },
+        ...CONFIRM_PROPS,
+      },
+      required: ["valor"],
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      const [settings] = await db.select().from(whatsappSettingsTable).where(eq(whatsappSettingsTable.workspaceId, wsId)).limit(1);
+      if (!settings?.pixKey) {
+        throw new FinanceDomainError("conflito_estado", "Nenhuma chave Pix está configurada em Configurações -> WhatsApp.");
+      }
+      let phone = typeof args.telefone === "string" ? args.telefone.trim() : "";
+      let clientId: string | null = null;
+      let clientName: string | null = null;
+      if (args.cliente_id && isUuid(args.cliente_id)) {
+        const [c] = await db.select().from(clientsTable).where(and(eq(clientsTable.id, args.cliente_id), eq(clientsTable.workspaceId, wsId))).limit(1);
+        if (c) {
+          clientId = c.id;
+          clientName = c.name;
+          if (!phone && c.phone) phone = c.phone;
+        }
+      }
+      const normalized = normalizeWhatsAppPhone(phone);
+      if (!normalized) throw new FinanceDomainError("validacao", "Informe um telefone válido ou cliente_id com telefone.");
+
+      const amountCents = parseMoneyToCents({ valor: args.valor as any, fieldName: "valor" });
+      const descricao = typeof args.descricao === "string" && args.descricao.trim() ? args.descricao.trim() : "Pagamento Teltech";
+      const payload = generatePixPayload({
+        pixKey: settings.pixKey,
+        pixKeyType: (settings.pixKeyType as PixKeyType | "auto") ?? "auto",
+        amountCents,
+        merchantName: settings.pixMerchantName ?? settings.companyName ?? "TELTECH",
+        merchantCity: settings.pixMerchantCity ?? "SAO PAULO",
+      });
+      const text = `Segue o Pix referente a *${descricao}* no valor de *${formatBRL(amountCents)}*:\n\n🔑 Chave Pix: ${settings.pixKey}\n\n📋 Pix Copia e Cola:\n${payload}`;
+
+      if (!ctx.confirmed) {
+        return buildDryRunResponse("whatsapp_enviar_pix", `Enviar cobrança Pix de ${formatBRL(amountCents)} para ${clientName ?? normalized}`, {
+          telefone: normalized,
+          valor: moneyFields(amountCents),
+          descricao,
+          previa_mensagem: text,
+        });
+      }
+
+      const sent = await sendManualTextMessage(wsId, normalized, text, {
+        clientId,
+        transactionId: isUuid(args.lancamento_id) ? args.lancamento_id : null,
+        senderName: ctx.principal.actorLabel,
+      });
+      return { ok: true, dry_run: false, confirmado: true, mensagem_id: sent.id, telefone: sent.recipient, payload_pix: payload };
+    },
+  },
+
+  // 6. whatsapp_conversa_agir (Tier 2: dar baixa rápida, opt-in, retry)
+  {
+    name: "whatsapp_conversa_agir",
+    module: "whatsapp",
+    description:
+      "Executa ações operacionais na inbox do WhatsApp: dar baixa rápida em lançamento do cliente, ativar/desativar opt-in de cobranças automáticas ou reenviar mensagem com falha (retry). Requer confirmado=true.",
+    requiredScope: "whatsapp:enviar",
+    isWrite: true,
+    requiresConfirmation: true,
+    inputSchema: {
+      type: "object",
+      properties: {
+        acao: { type: "string", enum: ["reenviar_falha", "alternar_opt_in", "marcar_pago"] },
+        mensagem_id: { type: "string", description: "UUID da mensagem com falha (para reenviar_falha)." },
+        cliente_id: { type: "string", description: "UUID do cliente (para alternar_opt_in)." },
+        opt_in: { type: "boolean", description: "Novo valor de opt-in WhatsApp do cliente." },
+        lancamento_id: { type: "string", description: "UUID do lançamento (para marcar_pago)." },
+        ...CONFIRM_PROPS,
+      },
+      required: ["acao"],
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      const acao = String(args.acao);
+
+      if (acao === "reenviar_falha") {
+        if (!isUuid(args.mensagem_id)) throw new FinanceDomainError("validacao", "mensagem_id inválido.");
+        if (!ctx.confirmed) {
+          return buildDryRunResponse("whatsapp_conversa_agir", `Reenfileirar mensagem WhatsApp ${args.mensagem_id} para reenvio`, {
+            mensagem_id: args.mensagem_id,
+          });
+        }
+        const res = await requeueMessage(wsId, args.mensagem_id);
+        if (!res.ok) throw new FinanceDomainError("conflito_estado", res.reason || "Não foi possível reenfileirar a mensagem.");
+        return { ok: true, dry_run: false, confirmado: true, mensagem_id: args.mensagem_id };
+      }
+
+      if (acao === "alternar_opt_in") {
+        if (!isUuid(args.cliente_id)) throw new FinanceDomainError("validacao", "cliente_id inválido.");
+        const [client] = await db.select().from(clientsTable).where(and(eq(clientsTable.id, args.cliente_id), eq(clientsTable.workspaceId, wsId))).limit(1);
+        if (!client) throw new FinanceDomainError("nao_encontrado", "Cliente não encontrado.");
+        const nextOptIn = args.opt_in !== undefined ? Boolean(args.opt_in) : !client.whatsappOptIn;
+        if (!ctx.confirmed) {
+          return buildDryRunResponse("whatsapp_conversa_agir", `${nextOptIn ? "Ativar" : "Desativar"} opt-in de cobranças WhatsApp para "${client.name}"`, {
+            cliente_id: client.id,
+            nome: client.name,
+            opt_in_atual: client.whatsappOptIn,
+            opt_in_novo: nextOptIn,
+          });
+        }
+        await db.update(clientsTable).set({ whatsappOptIn: nextOptIn }).where(eq(clientsTable.id, client.id));
+        return { ok: true, dry_run: false, confirmado: true, cliente_id: client.id, opt_in: nextOptIn };
+      }
+
+      if (acao === "marcar_pago") {
+        assertScope(ctx.principal, "financeiro:escrever", "dar baixa financeira pela conversa WhatsApp");
+        if (!isUuid(args.lancamento_id)) throw new FinanceDomainError("validacao", "lancamento_id inválido.");
+        const [tx] = await db
+          .select()
+          .from(financialTransactionsTable)
+          .where(and(eq(financialTransactionsTable.id, args.lancamento_id), eq(financialTransactionsTable.workspaceId, wsId), isNull(financialTransactionsTable.deletedAt)))
+          .limit(1);
+        if (!tx) throw new FinanceDomainError("nao_encontrado", "Lançamento não encontrado.");
+        if (!ctx.confirmed) {
+          return buildDryRunResponse("whatsapp_conversa_agir", `Baixar lançamento "${tx.description}" (${formatBRL(tx.amount)})`, {
+            lancamento_id: tx.id,
+            descricao: tx.description,
+            valor: moneyFields(tx.amount),
+          });
+        }
+        const settled = await settleTransaction({
+          workspaceId: wsId,
+          transactionId: tx.id,
+          actor: ctx.actor,
+        });
+        return { ok: true, dry_run: false, confirmado: true, baixa: settled };
+      }
+
+      throw new FinanceDomainError("validacao", `Ação inválida: ${acao}`);
+    },
+  },
+
+  // 7. whatsapp_contatos_gerenciar
+  {
+    name: "whatsapp_contatos_gerenciar",
+    module: "whatsapp",
+    description:
+      "Lista contatos internos de alertas WhatsApp, verifica se um número existe no WhatsApp (leitura) ou cria/edita/exclui contatos internos (Tier 2 + whatsapp:enviar).",
+    requiredScope: "whatsapp:ler",
+    requiredScopesAny: ["whatsapp:ler", "whatsapp:enviar"],
+    isWrite: true,
+    requiresConfirmation: false,
+    inputSchema: {
+      type: "object",
+      properties: {
+        acao: { type: "string", enum: ["listar", "verificar_numero", "criar", "editar", "excluir"] },
+        contato_id: { type: "string" },
+        nome: { type: "string" },
+        apelido: { type: "string" },
+        cargo: { type: "string" },
+        telefone: { type: "string" },
+        ativo: { type: "boolean" },
+        notificar_retiradas: { type: "boolean" },
+        notificar_pagamentos: { type: "boolean" },
+        notificar_despesas: { type: "boolean" },
+        notificar_movimentacoes: { type: "boolean" },
+        motivo: { type: "string" },
+        ...CONFIRM_PROPS,
+      },
+      required: ["acao"],
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      const acao = String(args.acao);
+
+      if (acao === "listar") {
+        assertScope(ctx.principal, "whatsapp:ler", "listar contatos WhatsApp");
+        const contacts = await db
+          .select()
+          .from(whatsappContactsTable)
+          .where(eq(whatsappContactsTable.workspaceId, wsId))
+          .orderBy(asc(whatsappContactsTable.name));
+        return {
+          total: contacts.length,
+          contatos: contacts.map((c) => ({
+            id: c.id,
+            nome: c.name,
+            apelido: c.nickname,
+            cargo: c.roleLabel,
+            telefone: c.phone,
+            ativo: c.active,
+            alertas: {
+              retiradas: c.notifyWithdrawals,
+              pagamentos: c.notifyPayments,
+              despesas: c.notifyExpenses,
+              movimentacoes: c.notifyMovements,
+            },
+          })),
+        };
+      }
+
+      if (acao === "verificar_numero") {
+        assertScope(ctx.principal, "whatsapp:ler", "verificar número no WhatsApp");
+        const phone = String(args.telefone ?? "").trim();
+        if (!phone) throw new FinanceDomainError("validacao", "Informe 'telefone'.");
+        const check = await checkWhatsAppNumber(wsId, phone);
+        return { telefone: phone, resultado: check };
+      }
+
+      assertScope(ctx.principal, "whatsapp:enviar", `${acao} contato interno WhatsApp`);
+
+      if (acao === "criar") {
+        const nome = String(args.nome ?? "").trim();
+        const phone = normalizeWhatsAppPhone(String(args.telefone ?? ""));
+        if (!nome || !phone) throw new FinanceDomainError("validacao", "Informe 'nome' e 'telefone' válido.");
+        if (!ctx.confirmed) {
+          return buildDryRunResponse("whatsapp_contatos_gerenciar", `Cadastrar contato interno WhatsApp "${nome}" (${phone})`, {
+            nome,
+            telefone: phone,
+            cargo: args.cargo ?? null,
+          });
+        }
+        const [created] = await db
+          .insert(whatsappContactsTable)
+          .values({
+            workspaceId: wsId,
+            name: nome,
+            nickname: typeof args.apelido === "string" ? args.apelido.trim() || null : null,
+            roleLabel: typeof args.cargo === "string" ? args.cargo.trim() || null : null,
+            phone,
+            active: args.ativo !== false,
+            notifyWithdrawals: args.notificar_retiradas !== false,
+            notifyPayments: args.notificar_pagamentos === true,
+            notifyExpenses: args.notificar_despesas !== false,
+            notifyMovements: args.notificar_movimentacoes !== false,
+          })
+          .returning();
+        return { ok: true, dry_run: false, confirmado: true, contato: { id: created.id, nome: created.name, telefone: created.phone } };
+      }
+
+      if (!isUuid(args.contato_id)) throw new FinanceDomainError("validacao", "contato_id inválido.");
+      const [contact] = await db.select().from(whatsappContactsTable).where(and(eq(whatsappContactsTable.id, args.contato_id), eq(whatsappContactsTable.workspaceId, wsId))).limit(1);
+      if (!contact) throw new FinanceDomainError("nao_encontrado", "Contato não encontrado.");
+
+      if (acao === "editar") {
+        const updates: Record<string, unknown> = { updatedAt: new Date() };
+        if (args.nome !== undefined) updates.name = String(args.nome).trim();
+        if (args.apelido !== undefined) updates.nickname = args.apelido ? String(args.apelido).trim() : null;
+        if (args.cargo !== undefined) updates.roleLabel = args.cargo ? String(args.cargo).trim() : null;
+        if (args.telefone !== undefined) {
+          const p = normalizeWhatsAppPhone(String(args.telefone));
+          if (!p) throw new FinanceDomainError("validacao", "Telefone inválido.");
+          updates.phone = p;
+        }
+        if (args.ativo !== undefined) updates.active = Boolean(args.ativo);
+        if (args.notificar_retiradas !== undefined) updates.notifyWithdrawals = Boolean(args.notificar_retiradas);
+        if (args.notificar_pagamentos !== undefined) updates.notifyPayments = Boolean(args.notificar_pagamentos);
+        if (args.notificar_despesas !== undefined) updates.notifyExpenses = Boolean(args.notificar_despesas);
+        if (args.notificar_movimentacoes !== undefined) updates.notifyMovements = Boolean(args.notificar_movimentacoes);
+
+        if (!ctx.confirmed) {
+          return buildDryRunResponse("whatsapp_contatos_gerenciar", `Editar contato interno "${contact.name}"`, { id: contact.id, alteracoes: updates });
+        }
+        const [updated] = await db.update(whatsappContactsTable).set(updates).where(eq(whatsappContactsTable.id, contact.id)).returning();
+        return { ok: true, dry_run: false, confirmado: true, contato: { id: updated.id, nome: updated.name, telefone: updated.phone, ativo: updated.active } };
+      }
+
+      if (acao === "excluir") {
+        const motivo = requireReason(args, `excluir contato WhatsApp "${contact.name}"`);
+        if (!ctx.confirmed) {
+          return buildDryRunResponse("whatsapp_contatos_gerenciar", `Excluir contato interno "${contact.name}" (${contact.phone})`, {
+            id: contact.id,
+            nome: contact.name,
+            motivo,
+          });
+        }
+        await db.delete(whatsappContactsTable).where(eq(whatsappContactsTable.id, contact.id));
+        return { ok: true, dry_run: false, confirmado: true, contato_excluido: { id: contact.id, nome: contact.name, motivo } };
+      }
+
+      throw new FinanceDomainError("validacao", `Ação inválida: ${acao}`);
+    },
+  },
+
+  // 8. whatsapp_templates_e_previa
+  {
+    name: "whatsapp_templates_e_previa",
+    module: "whatsapp",
+    description: "Lista templates de mensagens WhatsApp do workspace, detecta tipo de chave Pix ou renderiza uma prévia de mensagem.",
+    requiredScope: "whatsapp:ler",
+    isWrite: false,
+    inputSchema: {
+      type: "object",
+      properties: {
+        acao: { type: "string", enum: ["listar_templates", "previa", "detectar_pix"], default: "listar_templates" },
+        tipo_template: { type: "string", description: "Ex.: billing_before, billing_due, billing_overdue, payment_receipt..." },
+        chave_pix: { type: "string" },
+      },
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      const acao = String(args.acao ?? "listar_templates");
+
+      if (acao === "detectar_pix") {
+        const key = String(args.chave_pix ?? "").trim();
+        if (!key) throw new FinanceDomainError("validacao", "Informe 'chave_pix'.");
+        const detected = detectPixKeyType(key);
+        return { chave: key, tipo_detectado: detected, rotulo: detected ? PIX_KEY_TYPE_LABEL[detected] : null };
+      }
+
+      const [settings] = await db.select().from(whatsappSettingsTable).where(eq(whatsappSettingsTable.workspaceId, wsId)).limit(1);
+      const customTemplates = settings?.templates ?? {};
+
+      if (acao === "previa") {
+        const kind = String(args.tipo_template ?? "billing_due");
+        if (!isTemplateKind(kind)) {
+          throw new FinanceDomainError("validacao", `tipo_template inválido: "${kind}".`, { validos: Object.keys(TEMPLATE_META) });
+        }
+        const body = resolveTemplate(kind, customTemplates);
+        const vars = sampleVariables(kind, {
+          assistente: settings?.assistantName ?? "Nexus",
+          empresa: settings?.companyName ?? "Teltech",
+        });
+        return { tipo: kind, template_ativo: body, previa_renderizada: renderTemplate(body, vars) };
+      }
+
+      return {
+        templates: Object.values(TEMPLATE_META).map((meta) => ({
+          tipo: meta.kind,
+          titulo: meta.label,
+          audiencia: meta.audience,
+          personalizado: Boolean(customTemplates[meta.kind]),
+          corpo_ativo: resolveTemplate(meta.kind, customTemplates),
+          variaveis: meta.variables.map((v) => v.key),
+        })),
+      };
+    },
+  },
+
+  // 9. whatsapp_admin_gerenciar (Tier 2 + sistema:admin)
+  {
+    name: "whatsapp_admin_gerenciar",
+    module: "whatsapp",
+    description:
+      "Gerencia administração da sessão e réguas globais do WhatsApp: atualizar configurações/réguas automáticas, reconectar, iniciar conexão ou desconectar sessão. Requer sistema:admin e confirmado=true.",
+    requiredScope: "sistema:admin",
+    isWrite: true,
+    requiresConfirmation: true,
+    inputSchema: {
+      type: "object",
+      properties: {
+        acao: { type: "string", enum: ["atualizar_configuracoes", "conectar", "reconectar", "desconectar"] },
+        cobranca_automatica_ativa: { type: "boolean" },
+        dias_antes_vencimento: { type: "number" },
+        enviar_no_vencimento: { type: "boolean" },
+        dias_apos_vencimento: { type: "number" },
+        hora_envio_diario: { type: "number" },
+        chave_pix: { type: "string" },
+        tipo_chave_pix: { type: "string", enum: ["auto", "cpf", "cnpj", "phone", "email", "random"] },
+        nome_assistente: { type: "string" },
+        nome_empresa: { type: "string" },
+        limite_diario: { type: "number" },
+        recibo_automatico: { type: "boolean" },
+        alertas_despesas: { type: "boolean" },
+        alertas_retiradas: { type: "boolean" },
+        alertas_movimentacoes: { type: "boolean" },
+        motivo: { type: "string", description: "Motivo obrigatório ao desconectar sessão." },
+        ...CONFIRM_PROPS,
+      },
+      required: ["acao"],
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      const acao = String(args.acao);
+
+      if (acao === "conectar" || acao === "reconectar") {
+        if (!ctx.confirmed) {
+          return buildDryRunResponse("whatsapp_admin_gerenciar", `Iniciar/reconectar sessão WhatsApp do workspace`, { acao });
+        }
+        await connectWhatsApp(wsId);
+        const status = await getWhatsAppStatus(wsId);
+        return { ok: true, dry_run: false, confirmado: true, status };
+      }
+
+      if (acao === "desconectar") {
+        const motivo = requireReason(args, "desconectar a sessão do WhatsApp");
+        if (!ctx.confirmed) {
+          return buildDryRunResponse(
+            "whatsapp_admin_gerenciar",
+            "DESCONECTAR sessão do WhatsApp (será necessário novo QR Code para reconectar)",
+            { acao, motivo },
+            ["ATENÇÃO: automações de cobrança e cadência de leads ficarão paradas até novo pareamento."],
+          );
+        }
+        await disconnectWhatsApp(wsId);
+        return { ok: true, dry_run: false, confirmado: true, desconectado: true, motivo };
+      }
+
+      if (acao === "atualizar_configuracoes") {
+        const updates: Record<string, unknown> = { updatedAt: new Date() };
+        if (args.cobranca_automatica_ativa !== undefined) updates.autoBillingEnabled = Boolean(args.cobranca_automatica_ativa);
+        if (args.dias_antes_vencimento !== undefined) updates.daysBeforeDue = Math.max(0, Math.round(Number(args.dias_antes_vencimento)));
+        if (args.enviar_no_vencimento !== undefined) updates.sendOnDueDate = Boolean(args.enviar_no_vencimento);
+        if (args.dias_apos_vencimento !== undefined) updates.daysAfterDue = Math.max(0, Math.round(Number(args.dias_apos_vencimento)));
+        if (args.hora_envio_diario !== undefined) updates.dailySendHour = Math.min(23, Math.max(0, Math.round(Number(args.hora_envio_diario))));
+        if (args.chave_pix !== undefined) updates.pixKey = args.chave_pix ? String(args.chave_pix).trim() : null;
+        if (args.tipo_chave_pix !== undefined) updates.pixKeyType = String(args.tipo_chave_pix);
+        if (args.nome_assistente !== undefined) updates.assistantName = String(args.nome_assistente).trim();
+        if (args.nome_empresa !== undefined) updates.companyName = String(args.nome_empresa).trim();
+        if (args.limite_diario !== undefined) updates.dailyMessageLimit = Math.max(1, Math.round(Number(args.limite_diario)));
+        if (args.recibo_automatico !== undefined) updates.receiptEnabled = Boolean(args.recibo_automatico);
+        if (args.alertas_despesas !== undefined) updates.expenseAlertsEnabled = Boolean(args.alertas_despesas);
+        if (args.alertas_retiradas !== undefined) updates.withdrawalAlertsEnabled = Boolean(args.alertas_retiradas);
+        if (args.alertas_movimentacoes !== undefined) updates.movementAlertsEnabled = Boolean(args.alertas_movimentacoes);
+
+        if (!ctx.confirmed) {
+          return buildDryRunResponse("whatsapp_admin_gerenciar", "Atualizar configurações e réguas automáticas do WhatsApp", { alteracoes: updates });
+        }
+
+        const [existing] = await db.select().from(whatsappSettingsTable).where(eq(whatsappSettingsTable.workspaceId, wsId)).limit(1);
+        if (existing) {
+          await db.update(whatsappSettingsTable).set(updates).where(eq(whatsappSettingsTable.workspaceId, wsId));
+        } else {
+          await db.insert(whatsappSettingsTable).values({ workspaceId: wsId, ...(updates as any) });
+        }
+        return { ok: true, dry_run: false, confirmado: true, alteracoes_aplicadas: updates };
+      }
+
+      throw new FinanceDomainError("validacao", `Ação inválida: ${acao}`);
+    },
+  },
+];
