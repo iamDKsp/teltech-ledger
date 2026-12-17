@@ -6031,7 +6031,7 @@ function TransactionsLedgerView({
                           >
                             <RotateCcw size={12} /> Estornar
                           </button>
-                        )}
+                        ) : null}
                         <button
                           onClick={() => onEditTx(tx)}
                           style={{
@@ -6267,7 +6267,7 @@ function TransactionsLedgerView({
                                   >
                                     <RotateCcw size={11} /> Estornar
                                   </button>
-                                )}
+                                ) : null}
                                 <button
                                   onClick={() => onEditTx(tx)}
                                   title="Editar lançamento"
