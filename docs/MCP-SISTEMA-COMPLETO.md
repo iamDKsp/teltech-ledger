@@ -66,7 +66,7 @@ O **Teltech Ledger MCP v2.0** expõe **todos os 10 módulos** do sistema atravé
 - **Projetos & Kanban (10 tools)**: `projetos_listar`, `projeto_obter_board`, `projeto_criar`, `projeto_editar`, `projeto_excluir`, `kanban_coluna_gerenciar`, `projeto_tags_gerenciar`, `projeto_mensagens_listar`, `projeto_mensagem_enviar`, `projeto_arquivos_listar`.
 - **Tarefas (8 tools)**: `tarefas_listar`, `tarefa_obter`, `tarefa_criar`, `tarefa_editar`, `tarefa_mover`, `tarefa_excluir`, `tarefa_subtarefas_gerenciar`, `tarefa_colaborar`.
 - **Metas & Reuniões (6 tools)**: `metas_listar`, `meta_criar`, `meta_editar`, `meta_excluir`, `reunioes_listar`, `reuniao_gerenciar`.
-- **WhatsApp & Inbox (9 tools)**: `whatsapp_status_e_metricas`, `whatsapp_conversas_listar`, `whatsapp_conversa_mensagens`, `whatsapp_enviar_mensagem`, `whatsapp_enviar_pix`, `whatsapp_conversa_agir`, `whatsapp_contatos_gerenciar`, `whatsapp_templates_e_previa`, `whatsapp_admin_gerenciar`.
+- **WhatsApp & Inbox (11 tools)**: `mensagens_listar`, `whatsapp_status`, `whatsapp_status_e_metricas`, `whatsapp_conversas_listar`, `whatsapp_conversa_mensagens`, `whatsapp_enviar_mensagem`, `whatsapp_enviar_pix`, `whatsapp_conversa_agir`, `whatsapp_contatos_gerenciar`, `whatsapp_templates_e_previa`, `whatsapp_admin_gerenciar`.
 - **Funil Demo / Leads (4 tools)**: `leads_demo_listar`, `lead_demo_obter_mensagens`, `lead_demo_agir`, `leads_cadencia_gerenciar`.
 - **Equipe / Membros (2 tools)**: `membros_listar`, `membro_gerenciar`.
 

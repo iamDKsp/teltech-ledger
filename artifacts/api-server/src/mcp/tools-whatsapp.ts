@@ -37,6 +37,16 @@ import {
   sampleVariables,
   TEMPLATE_META,
 } from "../services/whatsapp-templates";
+import {
+  BILLING_BLOCK_REASONS,
+  BILLING_ORIGINS,
+  BILLING_STATUSES_MCP,
+  QUEUED_DB_STATUSES,
+  createDbBillingMonitorDeps,
+  getDetailedWhatsAppStatus,
+  listBillingMessages,
+  type BillingMonitorDeps,
+} from "../services/whatsapp-billing-monitor";
 import { assertScope, buildDryRunResponse, isUuid, requireReason } from "./helpers";
 import { ingestMcpMedia } from "./media";
 import type { McpToolDefinition } from "./types";
@@ -46,7 +56,109 @@ const CONFIRM_PROPS = {
   idempotency_key: { type: "string" },
 } as const;
 
+export function createWhatsAppMonitoringTools(
+  deps?: BillingMonitorDeps,
+): McpToolDefinition[] {
+  const resolveDeps = () => deps ?? createDbBillingMonitorDeps();
+
+  return [
+    // A. mensagens_listar (Monitoramento completo de mensagens de cobrança WhatsApp — leitura livre, sem confirmado)
+    {
+      name: "mensagens_listar",
+      module: "whatsapp",
+      description:
+        "Lista mensagens de cobrança WhatsApp registradas (régua automática, interface manual e MCP) com filtros por período, status, cliente_id, lancamento_id, origem, modelo e motivo, paginação padrão e resumo agregado do filtro (totais por status, erros por motivo, duplicadas barradas e não enviadas por motivo). Leitura livre, sem confirmado.",
+      requiredScope: "whatsapp:ler",
+      requiredScopesAny: ["whatsapp:ler", "financeiro:ler", "cobranca:enviar"],
+      isWrite: false,
+      inputSchema: {
+        type: "object",
+        properties: {
+          periodo_de: { type: "string", description: "Data/hora inicial (YYYY-MM-DD ou ISO-8601, America/Sao_Paulo)." },
+          periodo_ate: { type: "string", description: "Data/hora final (YYYY-MM-DD ou ISO-8601, America/Sao_Paulo)." },
+          de: { type: "string", description: "Alias para periodo_de (YYYY-MM-DD ou ISO-8601)." },
+          ate: { type: "string", description: "Alias para periodo_ate (YYYY-MM-DD ou ISO-8601)." },
+          status: {
+            type: "string",
+            enum: [...BILLING_STATUSES_MCP],
+            description: "Filtra por status da mensagem.",
+          },
+          cliente_id: { type: "string", description: "UUID do cliente." },
+          lancamento_id: { type: "string", description: "UUID do lançamento financeiro." },
+          origem: {
+            type: "string",
+            enum: [...BILLING_ORIGINS],
+            description: "Origem do disparo: regua_automatica, manual_ui ou mcp.",
+          },
+          modelo: {
+            type: "string",
+            description: "Modelo/template usado (ex.: billing_before, billing_due, billing_overdue, manual_billing).",
+          },
+          motivo: {
+            type: "string",
+            enum: [...BILLING_BLOCK_REASONS],
+            description: "Filtra por motivo de não envio ou cancelamento.",
+          },
+          incluir_nao_cobrancas: {
+            type: "boolean",
+            default: false,
+            description: "false (padrão) lista apenas mensagens de cobrança; true inclui demais mensagens de saída.",
+          },
+          pagina: { type: "integer", minimum: 1, default: 1 },
+          por_pagina: { type: "integer", minimum: 1, maximum: 100, default: 20 },
+        },
+      },
+      async execute(args, ctx) {
+        const wsId = ctx.principal.workspaceId;
+        if (args.cliente_id && !isUuid(args.cliente_id)) {
+          throw new FinanceDomainError("validacao", "cliente_id deve ser um UUID válido.");
+        }
+        if (args.lancamento_id && !isUuid(args.lancamento_id)) {
+          throw new FinanceDomainError("validacao", "lancamento_id deve ser um UUID válido.");
+        }
+        return listBillingMessages(
+          wsId,
+          {
+            periodo_de: typeof args.periodo_de === "string" ? args.periodo_de : undefined,
+            periodo_ate: typeof args.periodo_ate === "string" ? args.periodo_ate : undefined,
+            de: typeof args.de === "string" ? args.de : undefined,
+            ate: typeof args.ate === "string" ? args.ate : undefined,
+            status: typeof args.status === "string" ? args.status : undefined,
+            cliente_id: typeof args.cliente_id === "string" ? args.cliente_id : undefined,
+            lancamento_id: typeof args.lancamento_id === "string" ? args.lancamento_id : undefined,
+            origem: typeof args.origem === "string" ? args.origem : undefined,
+            modelo: typeof args.modelo === "string" ? args.modelo : undefined,
+            motivo: typeof args.motivo === "string" ? args.motivo : undefined,
+            incluir_nao_cobrancas: args.incluir_nao_cobrancas === true,
+            pagina: args.pagina as number | string | undefined,
+            por_pagina: args.por_pagina as number | string | undefined,
+          },
+          resolveDeps(),
+        );
+      },
+    },
+
+    // B. whatsapp_status (Status operacional completo da sessão WhatsApp — leitura livre, sem confirmado)
+    {
+      name: "whatsapp_status",
+      module: "whatsapp",
+      description:
+        "Retorna status operacional completo da conexão WhatsApp: conectado (true/false), número conectado, estado da sessão (conectado, desconectado, aguardando_qr, sessao_expirada, restrito, banido), conectado desde, última atividade, última mensagem enviada e recebida, data e motivo da desconexão (se desconectado) e fila atual aguardando envio. Leitura livre, sem confirmado.",
+      requiredScope: "whatsapp:ler",
+      requiredScopesAny: ["whatsapp:ler", "financeiro:ler", "cobranca:enviar"],
+      isWrite: false,
+      inputSchema: { type: "object", properties: {} },
+      async execute(_args, ctx) {
+        const result = await getDetailedWhatsAppStatus(ctx.principal.workspaceId, resolveDeps());
+        return result as unknown as Record<string, unknown>;
+      },
+    },
+  ];
+}
+
 export const WHATSAPP_TOOLS: McpToolDefinition[] = [
+  ...createWhatsAppMonitoringTools(),
+
   // 1. whatsapp_status_e_metricas
   {
     name: "whatsapp_status_e_metricas",
@@ -57,21 +169,23 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
     inputSchema: { type: "object", properties: {} },
     async execute(_args, ctx) {
       const wsId = ctx.principal.workspaceId;
-      const [status, msgs, settings] = await Promise.all([
+      const [status, detailed, msgs, settings] = await Promise.all([
         getWhatsAppStatus(wsId),
+        getDetailedWhatsAppStatus(wsId),
         db.select().from(whatsappMessagesTable).where(eq(whatsappMessagesTable.workspaceId, wsId)).orderBy(desc(whatsappMessagesTable.createdAt)).limit(500),
         db.select().from(whatsappSettingsTable).where(eq(whatsappSettingsTable.workspaceId, wsId)).limit(1),
       ]);
 
       const unread = msgs.filter((m) => m.direction === "inbound" && !m.isRead);
       const failed = msgs.filter((m) => m.status === "failed");
-      const queued = msgs.filter((m) => m.status === "queued");
+      const queued = msgs.filter((m) => m.direction === "outbound" && (QUEUED_DB_STATUSES as readonly string[]).includes(m.status));
       const phones = new Set(
         msgs.map((m) => canonicalBrazilianPhone(m.direction === "inbound" ? m.senderPhone : m.recipient)).filter(Boolean),
       );
 
       return {
         conexao: status,
+        sessao_detalhada: detailed,
         metricas: {
           conversas_recentes: phones.size,
           mensagens_nao_lidas: unread.length,
@@ -760,7 +874,7 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
             ["ATENÇÃO: automações de cobrança e cadência de leads ficarão paradas até novo pareamento."],
           );
         }
-        await disconnectWhatsApp(wsId);
+        await disconnectWhatsApp(wsId, motivo);
         return { ok: true, dry_run: false, confirmado: true, desconectado: true, motivo };
       }
 

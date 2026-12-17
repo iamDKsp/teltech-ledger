@@ -11,6 +11,7 @@ import {
 import { and, eq, gte, isNotNull, isNull } from "drizzle-orm";
 import { logger } from "../lib/logger";
 import { resolveDefaultAccountId } from "./finance-domain";
+import { applyPendingReferralCreditsForClientInTx } from "./referrals-domain";
 import {
   horizonEndFor,
   listSubscriptionDueDates,
@@ -103,6 +104,7 @@ export async function generateSubscriptionCharges(
   item: SaleItem,
   ctx: SaleContext,
   now: Date = new Date(),
+  options: { firstMonthFree?: boolean } = {},
 ): Promise<number> {
   if (item.kind !== "subscription" || item.status !== "active" || !item.startDate || item.billingSource === "external") return 0;
 
@@ -116,6 +118,7 @@ export async function generateSubscriptionCharges(
 
   const windows = await loadModuleWindows(ex, item.id);
   const defaultAccountId = await resolveDefaultAccountId(ex, ctx.workspaceId);
+  const isInitialGeneration = !item.generatedThrough;
 
   const rows = dueList
     .map(({ dueDate, referenceMonth }) => {
@@ -124,25 +127,32 @@ export async function generateSubscriptionCharges(
       return { dueDate, referenceMonth, amount, names };
     })
     .filter((r) => r.amount > 0)
-    .map((r) => ({
-      workspaceId: ctx.workspaceId,
-      type: "inflow" as const,
-      status: "pending" as const,
-      description: `${ctx.clientName} — ${item.label} ${formatMonth(r.referenceMonth)}${r.names.length ? ` (${r.names.join(", ")})` : ""}`,
-      amount: r.amount,
-      dueDate: r.dueDate,
-      accountId: defaultAccountId,
-      costType: null,
-      clientId: ctx.clientId,
-      projectId: ctx.projectId,
-      saleId: ctx.saleId,
-      saleItemId: item.id,
-      revenueType: "recurring",
-      referenceMonth: r.referenceMonth,
-      isRecurring: true,
-      recurringInterval: "monthly",
-      approvalStatus: "approved",
-    }));
+    .map((r, index) => {
+      const isFreeConversionMonth = Boolean(options.firstMonthFree && isInitialGeneration && index === 0);
+      return {
+        workspaceId: ctx.workspaceId,
+        type: "inflow" as const,
+        status: (isFreeConversionMonth ? "abonado" : "pending") as "pending" | "abonado",
+        abonado: isFreeConversionMonth,
+        motivoAbono: isFreeConversionMonth ? "Primeiro mês grátis (cortesia de conversão)" : null,
+        abonadoEm: isFreeConversionMonth ? now : null,
+        pauseBilling: isFreeConversionMonth,
+        description: `${ctx.clientName} — ${item.label} ${formatMonth(r.referenceMonth)}${r.names.length ? ` (${r.names.join(", ")})` : ""}${isFreeConversionMonth ? " (1º mês grátis)" : ""}`,
+        amount: r.amount,
+        dueDate: r.dueDate,
+        accountId: defaultAccountId,
+        costType: null,
+        clientId: ctx.clientId,
+        projectId: ctx.projectId,
+        saleId: ctx.saleId,
+        saleItemId: item.id,
+        revenueType: "recurring",
+        referenceMonth: r.referenceMonth,
+        isRecurring: true,
+        recurringInterval: "monthly",
+        approvalStatus: "approved",
+      };
+    });
 
   if (rows.length > 0) {
     await ex.insert(financialTransactionsTable).values(rows);
@@ -152,6 +162,14 @@ export async function generateSubscriptionCharges(
     .update(saleItemsTable)
     .set({ generatedThrough: dueList[dueList.length - 1].referenceMonth, updatedAt: new Date() })
     .where(eq(saleItemsTable.id, item.id));
+
+  // If this client has any saved referral abono credit waiting for the next future charge, apply it automatically
+  if (rows.some((r) => r.status === "pending")) {
+    await applyPendingReferralCreditsForClientInTx(ex, {
+      workspaceId: ctx.workspaceId,
+      referrerClientId: ctx.clientId,
+    });
+  }
 
   return rows.length;
 }

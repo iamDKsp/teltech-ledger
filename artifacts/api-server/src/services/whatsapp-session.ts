@@ -10,7 +10,7 @@ import makeWASocket, {
   downloadContentFromMessage,
 } from "@whiskeysockets/baileys";
 import { db, clientsTable, demoLeadsTable, financialTransactionsTable, whatsappConnectionsTable, whatsappMessagesTable, whatsappContactsTable, usersTable, workspaceMembersTable } from "@workspace/db";
-import { and, desc, eq, gte, inArray, isNotNull, or } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, or, sql } from "drizzle-orm";
 import pino from "pino";
 import QRCode from "qrcode";
 import { logger } from "../lib/logger";
@@ -24,13 +24,107 @@ import {
 import { sendPushNotificationToWorkspace } from "./push-notification";
 import { ensureDemoLeadsSchema, pauseLeadCadenceOnInteraction } from "./lead-cadence";
 
-type SessionStatus = "connecting" | "qr" | "connected" | "disconnected" | "logged_out" | "error";
+export type WhatsAppSessionState =
+  | "conectado"
+  | "desconectado"
+  | "aguardando_qr"
+  | "sessao_expirada"
+  | "restrito"
+  | "banido";
+
+export class WhatsAppProviderError extends Error {
+  public readonly code: string;
+  public readonly retryable: boolean;
+  public readonly statusCode?: number;
+  public readonly isDisconnected: boolean;
+
+  constructor(
+    code: string,
+    message: string,
+    options?: { retryable?: boolean; statusCode?: number; isDisconnected?: boolean },
+  ) {
+    super(message);
+    this.name = "WhatsAppProviderError";
+    this.code = code;
+    this.retryable = options?.retryable ?? true;
+    this.statusCode = options?.statusCode;
+    this.isDisconnected = options?.isDisconnected ?? false;
+  }
+}
+
+export function classifyWhatsAppProviderError(error: unknown): {
+  code: string;
+  message: string;
+  retryable: boolean;
+  isDisconnected: boolean;
+} {
+  if (error instanceof WhatsAppProviderError) {
+    return {
+      code: error.code,
+      message: error.message,
+      retryable: error.retryable,
+      isDisconnected: error.isDisconnected,
+    };
+  }
+  const errObj = error as {
+    code?: string | number;
+    message?: string;
+    output?: { statusCode?: number; payload?: { error?: string; message?: string } };
+    data?: number | string;
+  } | undefined;
+  const rawMessage = error instanceof Error ? error.message : String(error ?? "Falha desconhecida no provedor WhatsApp");
+  const statusCode = errObj?.output?.statusCode ?? (typeof errObj?.data === "number" ? errObj.data : undefined);
+  const lower = rawMessage.toLowerCase();
+
+  if (lower.includes("telefone de destino inválido") || lower.includes("jid-malformed") || lower.includes("invalid phone") || statusCode === 400) {
+    return { code: statusCode === 400 ? "WA_400_INVALID_RECIPIENT" : "INVALID_PHONE_NUMBER", message: rawMessage, retryable: false, isDisconnected: false };
+  }
+  if (lower.includes("não possui conta") || lower.includes("not registered") || lower.includes("item-not-found") || statusCode === 404) {
+    return { code: "NUMBER_NOT_REGISTERED", message: rawMessage, retryable: false, isDisconnected: false };
+  }
+  if (statusCode === DisconnectReason.loggedOut || lower.includes("sessão expirada") || lower.includes("logged out")) {
+    return { code: "WHATSAPP_SESSION_EXPIRED", message: rawMessage, retryable: false, isDisconnected: true };
+  }
+  if (statusCode === DisconnectReason.forbidden || lower.includes("banid") || lower.includes("restrit") || lower.includes("forbidden")) {
+    return { code: "WHATSAPP_RESTRICTED", message: rawMessage, retryable: false, isDisconnected: true };
+  }
+  if (
+    rawMessage === "WhatsApp não conectado" ||
+    lower.includes("whatsapp não conectado") ||
+    lower.includes("whatsapp desconectado") ||
+    statusCode === DisconnectReason.connectionClosed ||
+    statusCode === DisconnectReason.connectionReplaced ||
+    statusCode === DisconnectReason.connectionLost
+  ) {
+    return { code: "WHATSAPP_DISCONNECTED", message: rawMessage, retryable: true, isDisconnected: true };
+  }
+  if (lower.includes("tempo esgotado") || lower.includes("timed out") || lower.includes("timeout") || statusCode === 408) {
+    return { code: "PROVIDER_TIMEOUT", message: rawMessage, retryable: true, isDisconnected: false };
+  }
+  if (statusCode === 429 || lower.includes("rate-overlimit") || lower.includes("rate limit")) {
+    return { code: "PROVIDER_RATE_LIMITED", message: rawMessage, retryable: true, isDisconnected: false };
+  }
+  if (statusCode && statusCode >= 500) {
+    return { code: `WA_${statusCode}`, message: rawMessage, retryable: true, isDisconnected: false };
+  }
+  if (errObj?.code !== undefined && errObj?.code !== null && String(errObj.code).trim()) {
+    return { code: String(errObj.code).trim().toUpperCase(), message: rawMessage, retryable: true, isDisconnected: false };
+  }
+  return { code: "PROVIDER_ERROR", message: rawMessage, retryable: true, isDisconnected: false };
+}
+
+type SessionStatus = "connecting" | "qr" | "connected" | "disconnected" | "logged_out" | "restricted" | "banned" | "error";
 type Session = {
   socket: WASocket;
   status: SessionStatus;
+  sessionState: WhatsAppSessionState;
   qr: string | null;
   phone: string | null;
   connectedAt: number | null;
+  disconnectedAt: number | null;
+  disconnectReason: string | null;
+  disconnectCode: string | null;
+  lastActivityAt: number | null;
   lastError: string | null;
   reconnectAttempt: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
@@ -39,11 +133,187 @@ type Session = {
   flushCreds: () => Promise<void>;
 };
 
+type CachedTelemetry = {
+  sessionState: WhatsAppSessionState;
+  phone: string | null;
+  connectedAt: Date | null;
+  disconnectedAt: Date | null;
+  disconnectReason: string | null;
+  disconnectCode: string | null;
+  lastActivityAt: Date | null;
+};
+
 const sessions = new Map<string, Session>();
+const sessionTelemetry = new Map<string, CachedTelemetry>();
 const connecting = new Map<string, Promise<void>>();
 const finalizing = new Map<string, Promise<void>>();
 const baileysLogger = pino({ level: "error" });
 const systemSentMessageIds = new Set<string>();
+
+function updateMemoryTelemetry(workspaceId: string, patch: Partial<CachedTelemetry>): CachedTelemetry {
+  const prev = sessionTelemetry.get(workspaceId) ?? {
+    sessionState: "desconectado" as WhatsAppSessionState,
+    phone: null,
+    connectedAt: null,
+    disconnectedAt: null,
+    disconnectReason: null,
+    disconnectCode: null,
+    lastActivityAt: null,
+  };
+  const next: CachedTelemetry = { ...prev, ...patch };
+  sessionTelemetry.set(workspaceId, next);
+  return next;
+}
+
+async function persistConnectionTelemetry(
+  workspaceId: string,
+  patch: Partial<CachedTelemetry>,
+): Promise<void> {
+  const merged = updateMemoryTelemetry(workspaceId, patch);
+  try {
+    await db
+      .insert(whatsappConnectionsTable)
+      .values({
+        workspaceId,
+        sessionState: merged.sessionState,
+        connectedPhone: merged.phone,
+        connectedAt: merged.connectedAt,
+        disconnectedAt: merged.disconnectedAt,
+        disconnectReason: merged.disconnectReason,
+        disconnectCode: merged.disconnectCode,
+        lastActivityAt: merged.lastActivityAt,
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: whatsappConnectionsTable.workspaceId,
+        set: {
+          sessionState: merged.sessionState,
+          connectedPhone: merged.phone,
+          connectedAt: merged.connectedAt,
+          disconnectedAt: merged.disconnectedAt,
+          disconnectReason: merged.disconnectReason,
+          disconnectCode: merged.disconnectCode,
+          lastActivityAt: merged.lastActivityAt,
+          updatedAt: new Date(),
+        },
+      });
+  } catch (err) {
+    logger.warn({ err, workspaceId }, "Could not persist WhatsApp connection telemetry");
+  }
+}
+
+function touchSessionActivity(workspaceId: string, session?: Session | null, at = new Date()): void {
+  if (session) {
+    session.lastActivityAt = at.getTime();
+  }
+  updateMemoryTelemetry(workspaceId, { lastActivityAt: at });
+  void db
+    .update(whatsappConnectionsTable)
+    .set({ lastActivityAt: at, updatedAt: at })
+    .where(eq(whatsappConnectionsTable.workspaceId, workspaceId))
+    .catch(() => undefined);
+}
+
+export function classifyDisconnectReason(
+  reasonCode: number | undefined,
+  rawError?: unknown,
+): {
+  sessionState: WhatsAppSessionState;
+  internalStatus: SessionStatus;
+  reasonText: string;
+  code: string;
+  isRevoked: boolean;
+} {
+  if (reasonCode === DisconnectReason.forbidden) {
+    return {
+      sessionState: "banido",
+      internalStatus: "banned",
+      reasonText: "Conta WhatsApp banida ou restringida pelo provedor (403)",
+      code: String(reasonCode),
+      isRevoked: true,
+    };
+  }
+  if (reasonCode === DisconnectReason.loggedOut) {
+    return {
+      sessionState: "sessao_expirada",
+      internalStatus: "logged_out",
+      reasonText: "Sessão expirada ou desconectada pelo aparelho (401)",
+      code: String(reasonCode),
+      isRevoked: true,
+    };
+  }
+  if (reasonCode === DisconnectReason.badSession) {
+    return {
+      sessionState: "sessao_expirada",
+      internalStatus: "logged_out",
+      reasonText: "Sessão WhatsApp inválida ou expirada; necessário novo pareamento (500)",
+      code: String(reasonCode),
+      isRevoked: true,
+    };
+  }
+  if (reasonCode === DisconnectReason.multideviceMismatch) {
+    return {
+      sessionState: "sessao_expirada",
+      internalStatus: "logged_out",
+      reasonText: "Incompatibilidade de dispositivos vinculados; necessário novo pareamento (411)",
+      code: String(reasonCode),
+      isRevoked: true,
+    };
+  }
+  if (reasonCode === DisconnectReason.connectionReplaced) {
+    return {
+      sessionState: "desconectado",
+      internalStatus: "disconnected",
+      reasonText: "Sessão substituída por outra conexão ativa (440)",
+      code: String(reasonCode),
+      isRevoked: false,
+    };
+  }
+  if (reasonCode === DisconnectReason.connectionLost || reasonCode === DisconnectReason.timedOut) {
+    return {
+      sessionState: "desconectado",
+      internalStatus: "disconnected",
+      reasonText: "Conexão perdida ou tempo esgotado com o WhatsApp (408)",
+      code: String(reasonCode),
+      isRevoked: false,
+    };
+  }
+  if (reasonCode === DisconnectReason.connectionClosed) {
+    return {
+      sessionState: "desconectado",
+      internalStatus: "disconnected",
+      reasonText: "Conexão encerrada pelo servidor WhatsApp (428)",
+      code: String(reasonCode),
+      isRevoked: false,
+    };
+  }
+  if (reasonCode === DisconnectReason.unavailableService) {
+    return {
+      sessionState: "desconectado",
+      internalStatus: "disconnected",
+      reasonText: "Serviço do WhatsApp temporariamente indisponível (503)",
+      code: String(reasonCode),
+      isRevoked: false,
+    };
+  }
+  if (reasonCode === DisconnectReason.restartRequired) {
+    return {
+      sessionState: "desconectado",
+      internalStatus: "disconnected",
+      reasonText: "Reinício de sessão solicitado pelo WhatsApp (515)",
+      code: String(reasonCode),
+      isRevoked: false,
+    };
+  }
+  const fallbackMsg = rawError instanceof Error && rawError.message ? rawError.message : "Conexão com o WhatsApp interrompida";
+  return {
+    sessionState: "desconectado",
+    internalStatus: "disconnected",
+    reasonText: reasonCode ? `${fallbackMsg} (${reasonCode})` : fallbackMsg,
+    code: reasonCode ? String(reasonCode) : "connection_closed",
+    isRevoked: false,
+  };
+}
 
 function rememberSystemSentId(id: string | null | undefined): void {
   if (!id) return;
@@ -134,36 +404,60 @@ export function phonesMatch(a: string | null | undefined, b: string | null | und
 /**
  * Resolves the destination JID by consulting WhatsApp servers through onWhatsApp.
  * Checks the exact number and automatically tests the 8-digit / 9-digit variation for Brazil.
+ * If WhatsApp explicitly confirms the number is not registered, throws a structured non-retryable provider error.
  */
 export async function resolveDestinationJid(session: Session, phone: string): Promise<string> {
   const normalized = normalizeWhatsAppPhone(phone);
-  if (!normalized) throw new Error("Telefone de destino inválido");
+  if (!normalized) {
+    throw new WhatsAppProviderError("INVALID_PHONE_NUMBER", "Telefone de destino inválido", {
+      retryable: false,
+      statusCode: 400,
+    });
+  }
 
+  let confirmedNotRegistered = false;
   try {
-    const [result] = (await withTimeout(session.socket.onWhatsApp(normalized), 8_000, "onWhatsApp").catch(() => [])) ?? [];
+    const firstLookup = await withTimeout(session.socket.onWhatsApp(normalized), 8_000, "onWhatsApp");
+    const result = firstLookup?.[0];
     if (result?.exists && result.jid) {
       return result.jid;
+    }
+    if (Array.isArray(firstLookup)) {
+      confirmedNotRegistered = true;
     }
 
     // If Brazilian 13 digits (with 9), try 12 digits (without 9)
     if (normalized.startsWith("55") && normalized.length === 13) {
       const without9 = `55${normalized.slice(2, 4)}${normalized.slice(5)}`;
-      const [alt] = (await withTimeout(session.socket.onWhatsApp(without9), 8_000, "onWhatsApp").catch(() => [])) ?? [];
+      const altLookup = await withTimeout(session.socket.onWhatsApp(without9), 8_000, "onWhatsApp");
+      const alt = altLookup?.[0];
       if (alt?.exists && alt.jid) {
         return alt.jid;
       }
+      if (!Array.isArray(altLookup)) confirmedNotRegistered = false;
     }
 
     // If Brazilian 12 digits (without 9), try 13 digits (with 9)
     if (normalized.startsWith("55") && normalized.length === 12) {
       const with9 = `55${normalized.slice(2, 4)}9${normalized.slice(4)}`;
-      const [alt] = (await withTimeout(session.socket.onWhatsApp(with9), 8_000, "onWhatsApp").catch(() => [])) ?? [];
+      const altLookup = await withTimeout(session.socket.onWhatsApp(with9), 8_000, "onWhatsApp");
+      const alt = altLookup?.[0];
       if (alt?.exists && alt.jid) {
         return alt.jid;
       }
+      if (!Array.isArray(altLookup)) confirmedNotRegistered = false;
     }
   } catch (err) {
     logger.warn({ err, phone: normalized }, "Falha ao verificar onWhatsApp; usando JID padrão");
+    return `${normalized}@s.whatsapp.net`;
+  }
+
+  if (confirmedNotRegistered) {
+    throw new WhatsAppProviderError(
+      "NUMBER_NOT_REGISTERED",
+      `Número ${normalized} não possui conta ativa no WhatsApp`,
+      { retryable: false, statusCode: 404 },
+    );
   }
 
   return `${normalized}@s.whatsapp.net`;
@@ -206,7 +500,13 @@ async function processOptOut(workspaceId: string, messages: any[]): Promise<void
         .set({ whatsappOptIn: false, whatsappOptInAt: null, updatedAt: new Date() })
         .where(and(eq(clientsTable.workspaceId, workspaceId), inArray(clientsTable.id, ids)));
       await tx.update(whatsappMessagesTable)
-        .set({ status: "skipped", lastError: "Cliente solicitou parar mensagens", updatedAt: new Date() })
+        .set({
+          status: "cancelled",
+          blockReason: "cliente_sem_autorizacao",
+          cancelledAt: new Date(),
+          lastError: "Cliente solicitou parar mensagens",
+          updatedAt: new Date(),
+        })
         .where(and(eq(whatsappMessagesTable.workspaceId, workspaceId), inArray(whatsappMessagesTable.clientId, ids),
           inArray(whatsappMessagesTable.status, ["queued", "retry"])));
     });
@@ -833,9 +1133,14 @@ async function createSocket(workspaceId: string): Promise<void> {
   const session: Session = {
     socket,
     status: "connecting",
+    sessionState: "desconectado",
     qr: null,
     phone: initialPhone,
     connectedAt: null,
+    disconnectedAt: existing?.disconnectedAt ?? null,
+    disconnectReason: existing?.disconnectReason ?? null,
+    disconnectCode: existing?.disconnectCode ?? null,
+    lastActivityAt: existing?.lastActivityAt ?? null,
     lastError: null,
     reconnectAttempt: previousAttempt,
     reconnectTimer: null,
@@ -851,7 +1156,20 @@ async function createSocket(workspaceId: string): Promise<void> {
     if (sessions.get(workspaceId) !== session || session.stopped) return;
     if (session.status === "connecting") {
       logger.warn({ workspaceId }, "WhatsApp connection handshake timed out; forcing reconnect");
+      const now = new Date();
       session.status = "disconnected";
+      session.sessionState = "desconectado";
+      session.disconnectedAt = session.disconnectedAt ?? now.getTime();
+      session.disconnectReason = "Tempo esgotado no handshake de conexão com o WhatsApp";
+      session.disconnectCode = "handshake_timeout";
+      session.lastError = session.disconnectReason;
+      void persistConnectionTelemetry(workspaceId, {
+        sessionState: "desconectado",
+        connectedAt: null,
+        disconnectedAt: new Date(session.disconnectedAt),
+        disconnectReason: session.disconnectReason,
+        disconnectCode: session.disconnectCode,
+      });
       void socket.end(undefined).catch(() => undefined);
       scheduleReconnect(workspaceId, session, false);
     }
@@ -866,7 +1184,7 @@ async function createSocket(workspaceId: string): Promise<void> {
     if (updatedPhone) {
       session.phone = updatedPhone;
     }
-    if (session.status === "logged_out") return;
+    if (session.status === "logged_out" || session.status === "banned") return;
     void saveCreds().catch((error) => {
       session.lastError = "Falha ao persistir sessão";
       logger.error({ err: error, workspaceId }, "WhatsApp credentials persistence failed");
@@ -875,6 +1193,7 @@ async function createSocket(workspaceId: string): Promise<void> {
 
   socket.ev.on("messages.upsert", ({ messages, type }) => {
     if (sessions.get(workspaceId) !== session || session.stopped) return;
+    touchSessionActivity(workspaceId, session);
     void processOptOut(workspaceId, messages).catch((error) => {
       logger.error({ err: error, workspaceId }, "WhatsApp opt-out processing failed");
     });
@@ -883,14 +1202,63 @@ async function createSocket(workspaceId: string): Promise<void> {
     });
   });
 
+  socket.ev.on("messages.update", (updates) => {
+    if (sessions.get(workspaceId) !== session || session.stopped) return;
+    touchSessionActivity(workspaceId, session);
+    void processMessageStatusUpdates(workspaceId, updates).catch((error) => {
+      logger.error({ err: error, workspaceId }, "WhatsApp message status update processing failed");
+    });
+  });
+
+  socket.ev.on("message-receipt.update", (receipts) => {
+    if (sessions.get(workspaceId) !== session || session.stopped) return;
+    touchSessionActivity(workspaceId, session);
+    void processMessageReceiptUpdates(workspaceId, receipts).catch((error) => {
+      logger.error({ err: error, workspaceId }, "WhatsApp message receipt update processing failed");
+    });
+  });
+
   socket.ev.on("connection.update", (update) => {
     if (sessions.get(workspaceId) !== session || session.stopped) return;
+    if (update.reachoutTimeLock?.isActive) {
+      const now = new Date();
+      const enforcement = update.reachoutTimeLock.enforcementType ?? "RESTRICTED";
+      session.status = "restricted";
+      session.sessionState = "restrito";
+      session.connectedAt = null;
+      session.disconnectedAt = session.disconnectedAt ?? now.getTime();
+      session.disconnectReason = `Conta WhatsApp temporariamente restrita pelo provedor (${enforcement})`;
+      session.disconnectCode = String(enforcement);
+      session.lastError = session.disconnectReason;
+      void persistConnectionTelemetry(workspaceId, {
+        sessionState: "restrito",
+        phone: session.phone,
+        connectedAt: null,
+        disconnectedAt: new Date(session.disconnectedAt),
+        disconnectReason: session.disconnectReason,
+        disconnectCode: session.disconnectCode,
+        lastActivityAt: now,
+      });
+      logger.warn({ workspaceId, enforcement }, "WhatsApp reachout timelock active (restricted)");
+    }
     if (update.qr) {
       if (session.connectTimeoutTimer) {
         clearTimeout(session.connectTimeoutTimer);
         session.connectTimeoutTimer = null;
       }
+      const now = new Date();
       session.status = "qr";
+      session.sessionState = "aguardando_qr";
+      session.disconnectedAt = session.disconnectedAt ?? now.getTime();
+      session.disconnectReason = "Aguardando leitura do QR Code para pareamento";
+      session.disconnectCode = "awaiting_qr";
+      void persistConnectionTelemetry(workspaceId, {
+        sessionState: "aguardando_qr",
+        connectedAt: null,
+        disconnectedAt: new Date(session.disconnectedAt),
+        disconnectReason: session.disconnectReason,
+        disconnectCode: session.disconnectCode,
+      });
       const qr = update.qr;
       void QRCode.toDataURL(qr, { margin: 1, width: 320 }).then((dataUrl) => {
         if (sessions.get(workspaceId) === session && session.status === "qr") session.qr = dataUrl;
@@ -910,17 +1278,32 @@ async function createSocket(workspaceId: string): Promise<void> {
         clearTimeout(session.connectTimeoutTimer);
         session.connectTimeoutTimer = null;
       }
+      const now = new Date();
       session.status = "connected";
+      session.sessionState = "conectado";
       session.qr = null;
       session.phone =
         socket.user?.id?.split(":")[0]?.split("@")[0] ??
         extractPhoneFromCreds(state.creds) ??
         session.phone;
-      session.connectedAt = Date.now();
+      session.connectedAt = now.getTime();
+      session.disconnectedAt = null;
+      session.disconnectReason = null;
+      session.disconnectCode = null;
+      session.lastActivityAt = now.getTime();
       session.lastError = null;
       session.reconnectAttempt = 0;
       void saveCreds().catch((error) => {
         logger.error({ err: error, workspaceId }, "WhatsApp credentials save on open failed");
+      });
+      void persistConnectionTelemetry(workspaceId, {
+        sessionState: "conectado",
+        phone: session.phone,
+        connectedAt: now,
+        disconnectedAt: null,
+        disconnectReason: null,
+        disconnectCode: null,
+        lastActivityAt: now,
       });
       logger.info({ workspaceId, phone: session.phone }, "WhatsApp connected");
     } else if (update.connection === "close") {
@@ -928,21 +1311,36 @@ async function createSocket(workspaceId: string): Promise<void> {
         clearTimeout(session.connectTimeoutTimer);
         session.connectTimeoutTimer = null;
       }
-      session.status = "disconnected";
+      const now = new Date();
       session.qr = null;
       session.connectedAt = null;
       const reason = disconnectedReason(update.lastDisconnect?.error);
-      const isRevoked =
-        reason === DisconnectReason.loggedOut ||
-        reason === DisconnectReason.multideviceMismatch ||
-        reason === DisconnectReason.forbidden;
+      const classified = classifyDisconnectReason(reason, update.lastDisconnect?.error);
+      session.status = classified.internalStatus;
+      session.sessionState = classified.sessionState;
+      session.disconnectedAt = session.disconnectedAt ?? now.getTime();
+      session.disconnectReason = classified.reasonText;
+      session.disconnectCode = classified.code;
+      session.lastError = classified.reasonText;
 
-      if (isRevoked) {
-        session.lastError = reason ? `Sessão desconectada pelo aparelho (${reason})` : "Sessão encerrada";
-        session.status = "logged_out";
+      if (classified.isRevoked) {
         session.stopped = true;
+        const disconnectedDate = new Date(session.disconnectedAt);
+        updateMemoryTelemetry(workspaceId, {
+          sessionState: classified.sessionState,
+          phone: session.phone,
+          connectedAt: null,
+          disconnectedAt: disconnectedDate,
+          disconnectReason: classified.reasonText,
+          disconnectCode: classified.code,
+        });
         const cleanup = (async () => {
-          await clearWhatsAppAuth(workspaceId);
+          await clearWhatsAppAuth(workspaceId, {
+            sessionState: classified.sessionState,
+            disconnectedAt: disconnectedDate,
+            disconnectReason: classified.reasonText,
+            disconnectCode: classified.code,
+          });
         })();
         finalizing.set(workspaceId, cleanup);
         void cleanup.catch((error) => {
@@ -951,20 +1349,139 @@ async function createSocket(workspaceId: string): Promise<void> {
           if (finalizing.get(workspaceId) === cleanup) finalizing.delete(workspaceId);
         });
       } else {
+        void persistConnectionTelemetry(workspaceId, {
+          sessionState: classified.sessionState,
+          phone: session.phone,
+          connectedAt: null,
+          disconnectedAt: new Date(session.disconnectedAt),
+          disconnectReason: classified.reasonText,
+          disconnectCode: classified.code,
+        });
         const isReplaced = reason === DisconnectReason.connectionReplaced;
-        if (reason !== DisconnectReason.restartRequired) {
-          session.lastError = isReplaced
-            ? "Sessão substituída por outra conexão; aguardando para reconectar…"
-            : reason
-            ? `Reconectando sessão (${reason})…`
-            : null;
-        }
         const immediate = reason === DisconnectReason.restartRequired;
         scheduleReconnect(workspaceId, session, immediate, isReplaced ? 25_000 : 0);
       }
-      logger.warn({ workspaceId, reason }, "WhatsApp disconnected");
+      logger.warn({ workspaceId, reason, state: classified.sessionState }, "WhatsApp disconnected");
     }
   });
+}
+
+/**
+ * Processes Baileys `messages.update` events (delivery ACK, read ACK, error)
+ * and transitions outbound messages in `whatsapp_messages` forward monotonically.
+ */
+export async function processMessageStatusUpdates(workspaceId: string, updates: any[]): Promise<void> {
+  for (const item of updates ?? []) {
+    const waId: string | undefined = item?.key?.id;
+    if (!waId || item?.key?.fromMe === false) continue;
+    const st = item?.update?.status;
+    if (typeof st !== "number") continue;
+    const now = new Date();
+    if (st === proto.WebMessageInfo.Status.READ || st === proto.WebMessageInfo.Status.PLAYED) {
+      await db
+        .update(whatsappMessagesTable)
+        .set({
+          status: "read",
+          isRead: true,
+          deliveredAt: sql`COALESCE(${whatsappMessagesTable.deliveredAt}, ${now})`,
+          readAt: sql`COALESCE(${whatsappMessagesTable.readAt}, ${now})`,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(whatsappMessagesTable.workspaceId, workspaceId),
+            eq(whatsappMessagesTable.waMessageId, waId),
+            eq(whatsappMessagesTable.direction, "outbound"),
+            inArray(whatsappMessagesTable.status, ["processing", "sent", "delivered"]),
+          ),
+        );
+    } else if (st === proto.WebMessageInfo.Status.DELIVERY_ACK) {
+      await db
+        .update(whatsappMessagesTable)
+        .set({
+          status: "delivered",
+          deliveredAt: sql`COALESCE(${whatsappMessagesTable.deliveredAt}, ${now})`,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(whatsappMessagesTable.workspaceId, workspaceId),
+            eq(whatsappMessagesTable.waMessageId, waId),
+            eq(whatsappMessagesTable.direction, "outbound"),
+            inArray(whatsappMessagesTable.status, ["processing", "sent"]),
+          ),
+        );
+    } else if (st === proto.WebMessageInfo.Status.ERROR) {
+      await db
+        .update(whatsappMessagesTable)
+        .set({
+          status: "failed",
+          providerErrorCode: "WA_DELIVERY_ERROR",
+          providerErrorMessage: "WhatsApp reportou erro de entrega para a mensagem",
+          lastError: "WhatsApp reportou erro de entrega para a mensagem",
+          failedAt: sql`COALESCE(${whatsappMessagesTable.failedAt}, ${now})`,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(whatsappMessagesTable.workspaceId, workspaceId),
+            eq(whatsappMessagesTable.waMessageId, waId),
+            eq(whatsappMessagesTable.direction, "outbound"),
+            inArray(whatsappMessagesTable.status, ["processing", "sent"]),
+          ),
+        );
+    }
+  }
+}
+
+export async function processMessageReceiptUpdates(workspaceId: string, receipts: any[]): Promise<void> {
+  for (const item of receipts ?? []) {
+    const waId: string | undefined = item?.key?.id;
+    const receipt = item?.receipt;
+    if (!waId || !receipt) continue;
+    const now = new Date();
+    const readTs = receipt.readTimestamp ?? receipt.playedTimestamp;
+    const receiptTs = receipt.receiptTimestamp;
+    if (readTs) {
+      const readDate = new Date(Number(readTs) * 1000);
+      const validReadDate = Number.isNaN(readDate.getTime()) ? now : readDate;
+      await db
+        .update(whatsappMessagesTable)
+        .set({
+          status: "read",
+          isRead: true,
+          deliveredAt: sql`COALESCE(${whatsappMessagesTable.deliveredAt}, ${validReadDate})`,
+          readAt: sql`COALESCE(${whatsappMessagesTable.readAt}, ${validReadDate})`,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(whatsappMessagesTable.workspaceId, workspaceId),
+            eq(whatsappMessagesTable.waMessageId, waId),
+            eq(whatsappMessagesTable.direction, "outbound"),
+            inArray(whatsappMessagesTable.status, ["processing", "sent", "delivered"]),
+          ),
+        );
+    } else if (receiptTs) {
+      const deliveredDate = new Date(Number(receiptTs) * 1000);
+      const validDeliveredDate = Number.isNaN(deliveredDate.getTime()) ? now : deliveredDate;
+      await db
+        .update(whatsappMessagesTable)
+        .set({
+          status: "delivered",
+          deliveredAt: sql`COALESCE(${whatsappMessagesTable.deliveredAt}, ${validDeliveredDate})`,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(whatsappMessagesTable.workspaceId, workspaceId),
+            eq(whatsappMessagesTable.waMessageId, waId),
+            eq(whatsappMessagesTable.direction, "outbound"),
+            inArray(whatsappMessagesTable.status, ["processing", "sent"]),
+          ),
+        );
+    }
+  }
 }
 
 export function connectWhatsApp(workspaceId: string): Promise<void> {
@@ -977,12 +1494,23 @@ export function connectWhatsApp(workspaceId: string): Promise<void> {
   return promise;
 }
 
-export async function disconnectWhatsApp(workspaceId: string): Promise<void> {
+export async function disconnectWhatsApp(
+  workspaceId: string,
+  reason = "Desconexão manual solicitada pelo operador",
+): Promise<void> {
   await connecting.get(workspaceId)?.catch(() => undefined);
   await finalizing.get(workspaceId)?.catch(() => undefined);
+  const now = new Date();
   const session = sessions.get(workspaceId);
+  const lastPhone = session?.phone ?? sessionTelemetry.get(workspaceId)?.phone ?? null;
   if (session) {
     session.stopped = true;
+    session.status = "disconnected";
+    session.sessionState = "desconectado";
+    session.connectedAt = null;
+    session.disconnectedAt = now.getTime();
+    session.disconnectReason = reason;
+    session.disconnectCode = "manual_disconnect";
     if (session.reconnectTimer) clearTimeout(session.reconnectTimer);
     if (session.connectTimeoutTimer) clearTimeout(session.connectTimeoutTimer);
     sessions.delete(workspaceId);
@@ -999,7 +1527,154 @@ export async function disconnectWhatsApp(workspaceId: string): Promise<void> {
       logger.error({ err: error, workspaceId }, "WhatsApp credential flush failed");
     });
   }
-  await clearWhatsAppAuth(workspaceId);
+  updateMemoryTelemetry(workspaceId, {
+    sessionState: "desconectado",
+    phone: lastPhone,
+    connectedAt: null,
+    disconnectedAt: now,
+    disconnectReason: reason,
+    disconnectCode: "manual_disconnect",
+    lastActivityAt: now,
+  });
+  await clearWhatsAppAuth(workspaceId, {
+    sessionState: "desconectado",
+    disconnectedAt: now,
+    disconnectReason: reason,
+    disconnectCode: "manual_disconnect",
+  });
+}
+
+export interface WhatsAppSessionSnapshot {
+  conectado: boolean;
+  numeroConectado: string | null;
+  ultimoNumero: string | null;
+  estadoSessao: WhatsAppSessionState;
+  conectadoDesde: Date | null;
+  ultimaAtividade: Date | null;
+  desconectadoDesde: Date | null;
+  motivoDesconexao: string | null;
+  codigoDesconexao: string | null;
+  paired: boolean;
+  configured: boolean;
+  reconnecting: boolean;
+  qr: string | null;
+}
+
+export async function getWhatsAppSessionSnapshot(
+  workspaceId: string,
+  options: { autoConnect?: boolean } = {},
+): Promise<WhatsAppSessionSnapshot> {
+  const configured = isWhatsAppEncryptionConfigured();
+  const stored = await readStoredWhatsAppCredsInfo(workspaceId);
+  let persisted: typeof whatsappConnectionsTable.$inferSelect | null = null;
+  try {
+    const [row] = await db
+      .select()
+      .from(whatsappConnectionsTable)
+      .where(eq(whatsappConnectionsTable.workspaceId, workspaceId))
+      .limit(1);
+    persisted = row ?? null;
+  } catch {
+    persisted = null;
+  }
+
+  let session = sessions.get(workspaceId);
+  const mem = sessionTelemetry.get(workspaceId);
+
+  const isActivelyConnectingOrConnected =
+    session && !session.stopped && ["connecting", "qr", "connected"].includes(session.status);
+  const hasScheduledReconnect = Boolean(session && !session.stopped && session.reconnectTimer);
+  const isBlockedSession =
+    session?.status === "logged_out" || session?.status === "banned" || session?.status === "restricted";
+
+  if (
+    options.autoConnect !== false &&
+    configured &&
+    stored.paired &&
+    !isActivelyConnectingOrConnected &&
+    !hasScheduledReconnect &&
+    !isBlockedSession
+  ) {
+    if (!connecting.has(workspaceId) && !finalizing.has(workspaceId)) {
+      void connectWhatsApp(workspaceId).catch((error) => {
+        logger.error({ err: error, workspaceId }, "WhatsApp auto-connect from status check failed");
+      });
+    }
+    session = sessions.get(workspaceId);
+  }
+
+  const connected = session?.status === "connected" && session.sessionState === "conectado";
+  const reconnecting = Boolean(
+    !connected &&
+      configured &&
+      stored.paired &&
+      (session?.status === "connecting" || connecting.has(workspaceId) || session?.reconnectTimer != null),
+  );
+
+  let estadoSessao: WhatsAppSessionState;
+  if (connected) {
+    estadoSessao = "conectado";
+  } else if (session?.sessionState && session.sessionState !== "conectado") {
+    estadoSessao = session.sessionState;
+  } else if (session?.status === "qr") {
+    estadoSessao = "aguardando_qr";
+  } else if (mem?.sessionState && mem.sessionState !== "conectado") {
+    estadoSessao = mem.sessionState;
+  } else if (
+    persisted?.sessionState &&
+    ["desconectado", "aguardando_qr", "sessao_expirada", "restrito", "banido"].includes(persisted.sessionState)
+  ) {
+    estadoSessao = persisted.sessionState as WhatsAppSessionState;
+  } else {
+    estadoSessao = "desconectado";
+  }
+
+  const lastKnownPhone = session?.phone ?? stored.phone ?? mem?.phone ?? persisted?.connectedPhone ?? null;
+  const connectedAt = connected
+    ? (session?.connectedAt ? new Date(session.connectedAt) : mem?.connectedAt ?? persisted?.connectedAt ?? null)
+    : null;
+  const disconnectedAt = connected
+    ? null
+    : (session?.disconnectedAt
+        ? new Date(session.disconnectedAt)
+        : mem?.disconnectedAt ?? persisted?.disconnectedAt ?? null);
+  const disconnectReason = connected
+    ? null
+    : (session?.disconnectReason ??
+        session?.lastError ??
+        mem?.disconnectReason ??
+        persisted?.disconnectReason ??
+        (!stored.paired ? "Sessão WhatsApp não conectada" : "Sessão desconectada"));
+  const disconnectCode = connected
+    ? null
+    : (session?.disconnectCode ?? mem?.disconnectCode ?? persisted?.disconnectCode ?? null);
+
+  const activityCandidates = [
+    session?.lastActivityAt ? new Date(session.lastActivityAt) : null,
+    mem?.lastActivityAt ?? null,
+    persisted?.lastActivityAt ?? null,
+    connectedAt,
+  ].filter((d): d is Date => Boolean(d));
+  const ultimaAtividade =
+    activityCandidates.length > 0
+      ? new Date(Math.max(...activityCandidates.map((d) => d.getTime())))
+      : null;
+
+  return {
+    conectado: connected,
+    numeroConectado: connected ? lastKnownPhone : stored.paired ? lastKnownPhone : null,
+    ultimoNumero: lastKnownPhone,
+    estadoSessao,
+    conectadoDesde: connectedAt,
+    ultimaAtividade,
+    desconectadoDesde: disconnectedAt,
+    motivoDesconexao: disconnectReason,
+    codigoDesconexao: disconnectCode,
+    paired: stored.paired,
+    configured,
+    reconnecting,
+    qr: session?.qr ?? null,
+  };
 }
 
 export async function getWhatsAppStatus(workspaceId: string): Promise<{
@@ -1011,57 +1686,76 @@ export async function getWhatsAppStatus(workspaceId: string): Promise<{
   phone: string | null;
   connectedAt: string | null;
   lastError: string | null;
+  sessionState: WhatsAppSessionState;
+  disconnectedAt: string | null;
+  disconnectReason: string | null;
+  lastActivityAt: string | null;
 }> {
-  const configured = isWhatsAppEncryptionConfigured();
-  const stored = await readStoredWhatsAppCredsInfo(workspaceId);
-  let session = sessions.get(workspaceId);
-
-  const isActivelyConnectingOrConnected =
-    session && !session.stopped && ["connecting", "qr", "connected"].includes(session.status);
-  const hasScheduledReconnect = Boolean(session && !session.stopped && session.reconnectTimer);
-
-  // Auto-connect whenever a paired session is missing or disconnected WITHOUT a pending backoff timer
-  if (configured && stored.paired && !isActivelyConnectingOrConnected && !hasScheduledReconnect && session?.status !== "logged_out") {
-    if (!connecting.has(workspaceId) && !finalizing.has(workspaceId)) {
-      void connectWhatsApp(workspaceId).catch((error) => {
-        logger.error({ err: error, workspaceId }, "WhatsApp auto-connect from status check failed");
-      });
-    }
-    session = sessions.get(workspaceId);
-  }
-
-  const effectiveStatus: "connecting" | "qr" | "connected" | "disconnected" =
-    session && ["connecting", "qr", "connected"].includes(session.status)
-      ? (session.status as "connecting" | "qr" | "connected")
-      : (configured && stored.paired && (connecting.has(workspaceId) || session?.reconnectTimer != null))
-      ? "connecting"
-      : "disconnected";
+  const snap = await getWhatsAppSessionSnapshot(workspaceId, { autoConnect: true });
+  const effectiveStatus: "connecting" | "qr" | "connected" | "disconnected" = snap.conectado
+    ? "connected"
+    : snap.estadoSessao === "aguardando_qr"
+      ? "qr"
+      : snap.reconnecting
+        ? "connecting"
+        : "disconnected";
 
   return {
     status: effectiveStatus,
-    connected: session?.status === "connected",
-    configured,
-    paired: stored.paired,
-    qr: session?.qr ?? null,
-    phone: session?.phone ?? stored.phone ?? null,
-    connectedAt: session?.connectedAt ? new Date(session.connectedAt).toISOString() : null,
-    lastError: session?.status === "connected" ? null : (session?.lastError ?? null),
+    connected: snap.conectado,
+    configured: snap.configured,
+    paired: snap.paired,
+    qr: snap.qr,
+    phone: snap.numeroConectado ?? snap.ultimoNumero,
+    connectedAt: snap.conectadoDesde ? snap.conectadoDesde.toISOString() : null,
+    lastError: snap.conectado ? null : snap.motivoDesconexao,
+    sessionState: snap.estadoSessao,
+    disconnectedAt: snap.desconectadoDesde ? snap.desconectadoDesde.toISOString() : null,
+    disconnectReason: snap.motivoDesconexao,
+    lastActivityAt: snap.ultimaAtividade ? snap.ultimaAtividade.toISOString() : null,
   };
 }
 
 function connectedSession(workspaceId: string): Session {
   const session = sessions.get(workspaceId);
-  if (!session || session.status !== "connected") throw new Error("WhatsApp não conectado");
+  if (!session || session.status !== "connected") {
+    const state = session?.sessionState ?? sessionTelemetry.get(workspaceId)?.sessionState ?? "desconectado";
+    if (state === "sessao_expirada") {
+      throw new WhatsAppProviderError(
+        "WHATSAPP_SESSION_EXPIRED",
+        session?.disconnectReason ?? "Sessão WhatsApp expirada; necessário novo pareamento",
+        { retryable: false, isDisconnected: true },
+      );
+    }
+    if (state === "restrito" || state === "banido") {
+      throw new WhatsAppProviderError(
+        "WHATSAPP_RESTRICTED",
+        session?.disconnectReason ?? "Conta WhatsApp restrita ou banida",
+        { retryable: false, isDisconnected: true },
+      );
+    }
+    throw new WhatsAppProviderError("WHATSAPP_DISCONNECTED", "WhatsApp não conectado", {
+      retryable: true,
+      isDisconnected: true,
+    });
+  }
   return session;
 }
 
 async function ensureConnectedSession(workspaceId: string, timeoutMs = 12_000): Promise<Session> {
   const current = sessions.get(workspaceId);
-  if (current?.status === "connected") return current;
+  if (current?.status === "connected" && current.sessionState === "conectado") return current;
+
+  if (current?.status === "logged_out" || current?.status === "banned" || current?.status === "restricted") {
+    return connectedSession(workspaceId);
+  }
 
   const stored = await readStoredWhatsAppCredsInfo(workspaceId);
   if (!stored.paired && current?.status !== "connecting") {
-    throw new Error("WhatsApp não conectado");
+    throw new WhatsAppProviderError("WHATSAPP_DISCONNECTED", "WhatsApp não conectado", {
+      retryable: false,
+      isDisconnected: true,
+    });
   }
 
   if (!connecting.has(workspaceId) && current?.status !== "connecting") {
@@ -1073,8 +1767,8 @@ async function ensureConnectedSession(workspaceId: string, timeoutMs = 12_000): 
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const s = sessions.get(workspaceId);
-    if (s?.status === "connected") return s;
-    if (s?.status === "logged_out" || s?.status === "qr") break;
+    if (s?.status === "connected" && s.sessionState === "conectado") return s;
+    if (s?.status === "logged_out" || s?.status === "qr" || s?.status === "banned" || s?.status === "restricted") break;
     await new Promise((r) => setTimeout(r, 250));
   }
 
@@ -1088,7 +1782,12 @@ function stableMessageId(messageId: string): string {
 export async function sendWhatsAppText(workspaceId: string, recipient: string, body: string, messageId: string): Promise<string | null> {
   const session = await ensureConnectedSession(workspaceId);
   const phone = normalizeWhatsAppPhone(recipient);
-  if (!phone) throw new Error("Telefone de destino inválido");
+  if (!phone) {
+    throw new WhatsAppProviderError("INVALID_PHONE_NUMBER", "Telefone de destino inválido", {
+      retryable: false,
+      statusCode: 400,
+    });
+  }
   const target = await resolveDestinationJid(session, phone);
   const id = stableMessageId(messageId);
   rememberSystemSentId(id);
@@ -1098,6 +1797,7 @@ export async function sendWhatsAppText(workspaceId: string, recipient: string, b
     "sendMessage",
   );
   rememberSystemSentId(result?.key?.id);
+  touchSessionActivity(workspaceId, session);
   return result?.key?.id ?? null;
 }
 
@@ -1276,7 +1976,12 @@ export async function sendWhatsAppMessage(
 ): Promise<SendOutcome> {
   const session = await ensureConnectedSession(workspaceId);
   const phone = normalizeWhatsAppPhone(recipient);
-  if (!phone) throw new Error("Telefone de destino inválido");
+  if (!phone) {
+    throw new WhatsAppProviderError("INVALID_PHONE_NUMBER", "Telefone de destino inválido", {
+      retryable: false,
+      statusCode: 400,
+    });
+  }
   const target = jid ?? (await resolveDestinationJid(session, phone));
   const id = stableMessageId(messageId);
 
@@ -1289,6 +1994,7 @@ export async function sendWhatsAppMessage(
   );
   const primaryWaId = sent?.key?.id ?? id;
   rememberSystemSentId(primaryWaId);
+  touchSessionActivity(workspaceId, session);
 
   if (!message.pix) {
     return { waMessageId: primaryWaId, mode: "plain" };
@@ -1393,6 +2099,7 @@ export async function sendManualTextMessage(
   );
   const waMessageId = sent?.key?.id ?? id;
   rememberSystemSentId(waMessageId);
+  touchSessionActivity(workspaceId, session);
 
   const dedupeKey = `outbound:${workspaceId}:${waMessageId}`;
 
@@ -1403,12 +2110,14 @@ export async function sendManualTextMessage(
     transactionId: options?.transactionId ?? null,
     dedupeKey,
     kind: "manual_chat",
+    channel: "whatsapp",
     recipient: canonicalRecipient,
     senderPhone: session.phone ?? null,
     senderName: options?.senderName ?? "Nexus",
     direction: "outbound",
     body: text,
     status: "sent",
+    attempts: 1,
     isRead: true,
     sentAt: new Date(),
     waMessageId,
@@ -1517,6 +2226,7 @@ export async function sendManualMediaMessage(
 
   const waMessageId = sent?.key?.id ?? id;
   rememberSystemSentId(waMessageId);
+  touchSessionActivity(workspaceId, session);
   const dedupeKey = `outbound:${workspaceId}:${waMessageId}`;
 
   let body = media.caption || "";
@@ -1534,6 +2244,7 @@ export async function sendManualMediaMessage(
     transactionId: options?.transactionId ?? null,
     dedupeKey,
     kind: "manual_chat",
+    channel: "whatsapp",
     recipient: canonicalBrazilianPhone(phone) || phone,
     senderPhone: session.phone ?? null,
     senderName: options?.senderName ?? "Operador (Celular)",
@@ -1545,6 +2256,7 @@ export async function sendManualMediaMessage(
     mediaFilename: media.filename || diskFilename,
     mediaSize: media.buffer.length,
     status: "sent",
+    attempts: 1,
     isRead: true,
     sentAt: new Date(),
     waMessageId,

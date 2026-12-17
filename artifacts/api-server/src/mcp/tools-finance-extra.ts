@@ -14,18 +14,22 @@ import {
   saleModulesTable,
   teamCommissionsTable,
   teamMembersTable,
+  whatsappMessagesTable,
 } from "@workspace/db";
-import { and, asc, desc, eq, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
 import {
   FinanceDomainError,
   formatDateISO,
   formatTimestampSaoPaulo,
+  isAbonadoTransaction,
   moneyFields,
   parseIsoDateToNoonUtc,
   parseMoneyToCents,
   parseMonthParam,
+  todaySaoPauloISO,
 } from "../services/finance-format";
 import { recordFinanceAudit } from "../services/finance-domain";
+import { cancelClientInTx, cancelReferralsOnSaleCancelledInTx } from "../services/referrals-domain";
 import { syncAllSubscriptions } from "../services/sales-billing";
 import { assertScope, buildDryRunResponse, isUuid, normalizeSlug, requireReason, resolveActorUserId, resolveProjectId } from "./helpers";
 import type { McpToolDefinition } from "./types";
@@ -535,14 +539,22 @@ export const FINANCE_EXTRA_TOOLS: McpToolDefinition[] = [
           });
         }
 
+        let cancelledReferralsCount = 0;
         await db.transaction(async (tx) => {
           await tx.update(clientSalesTable).set({ status: nextStatus, updatedAt: new Date() }).where(eq(clientSalesTable.id, sale.id));
           await tx.update(saleItemsTable).set({ status: nextStatus, updatedAt: new Date() }).where(eq(saleItemsTable.saleId, sale.id));
           if (nextStatus === "cancelled") {
             await tx
               .update(financialTransactionsTable)
-              .set({ status: "cancelled", updatedAt: new Date() })
+              .set({ status: "cancelled", pauseBilling: true, updatedAt: new Date() })
               .where(and(eq(financialTransactionsTable.saleId, sale.id), eq(financialTransactionsTable.status, "pending"), isNull(financialTransactionsTable.deletedAt)));
+            cancelledReferralsCount = await cancelReferralsOnSaleCancelledInTx(tx, {
+              workspaceId: wsId,
+              saleId: sale.id,
+              clientId: sale.clientId,
+              reason: typeof args.motivo === "string" ? args.motivo.trim() : null,
+              actor: ctx.actor,
+            });
           }
         });
         await recordFinanceAudit(db, {
@@ -552,9 +564,16 @@ export const FINANCE_EXTRA_TOOLS: McpToolDefinition[] = [
           entityId: sale.id,
           action: "status_updated",
           beforeJson: { status: sale.status },
-          afterJson: { status: nextStatus },
+          afterJson: { status: nextStatus, cancelledReferralsCount },
         });
-        return { ok: true, dry_run: false, confirmado: true, venda_id: sale.id, status: nextStatus };
+        return {
+          ok: true,
+          dry_run: false,
+          confirmado: true,
+          venda_id: sale.id,
+          status: nextStatus,
+          indicacoes_canceladas: cancelledReferralsCount,
+        };
       }
 
       if (acao === "iniciar_item") {
@@ -635,7 +654,8 @@ export const FINANCE_EXTRA_TOOLS: McpToolDefinition[] = [
   {
     name: "cliente_alterar_status",
     module: "financeiro",
-    description: "Desativa (soft delete) ou reativa um cliente existente no Financeiro.",
+    description:
+      "Cancela/desativa ou reativa cliente. Cancelar inativa o cliente, cancela contratos e futuros pendentes, pausa WhatsApp e remove do MRR (vencidos só com cancelar_vencidos=true). Reativar não ressuscita cancelados.",
     requiredScope: "clientes:escrever",
     isWrite: true,
     requiresConfirmation: true,
@@ -643,7 +663,12 @@ export const FINANCE_EXTRA_TOOLS: McpToolDefinition[] = [
       type: "object",
       properties: {
         cliente_id: { type: "string", description: "UUID do cliente." },
-        acao: { type: "string", enum: ["desativar", "reativar"], description: "Operação desejada." },
+        acao: { type: "string", enum: ["cancelar", "desativar", "reativar"], description: "Operação desejada." },
+        cancelar_vencidos: {
+          type: "boolean",
+          default: false,
+          description: "false (padrão) preserva lançamentos já vencidos (com WhatsApp pausado); true cancela também os vencidos.",
+        },
         motivo: { type: "string", description: "Motivo da alteração de status." },
         ...CONFIRM_PROPS,
       },
@@ -653,21 +678,101 @@ export const FINANCE_EXTRA_TOOLS: McpToolDefinition[] = [
       const wsId = ctx.principal.workspaceId;
       if (!isUuid(args.cliente_id)) throw new FinanceDomainError("validacao", "cliente_id inválido.");
       const acao = String(args.acao);
-      if (acao !== "desativar" && acao !== "reativar") throw new FinanceDomainError("validacao", "acao deve ser desativar ou reativar.");
-      const motivo = acao === "desativar" ? requireReason(args, "desativar cliente") : (typeof args.motivo === "string" ? args.motivo.trim() : null);
+      if (acao !== "desativar" && acao !== "cancelar" && acao !== "reativar") {
+        throw new FinanceDomainError("validacao", "acao deve ser cancelar, desativar ou reativar.");
+      }
+      const isCancel = acao === "desativar" || acao === "cancelar";
+      const motivo = isCancel ? requireReason(args, "cancelar/desativar cliente") : (typeof args.motivo === "string" ? args.motivo.trim() : null);
 
       const [client] = await db.select().from(clientsTable).where(and(eq(clientsTable.id, args.cliente_id), eq(clientsTable.workspaceId, wsId))).limit(1);
       if (!client) throw new FinanceDomainError("nao_encontrado", `Cliente não encontrado: ${args.cliente_id}`);
-      const nextStatus = acao === "reativar" ? "active" : "inactive";
+      const nextStatus = isCancel ? "inactive" : "active";
+      const cancelOverdue = args.cancelar_vencidos === true;
+      const todayISO = todaySaoPauloISO();
 
       if (!ctx.confirmed) {
-        return buildDryRunResponse("cliente_alterar_status", `${nextStatus === "active" ? "Reativar" : "Desativar"} cliente "${client.name}"`, {
-          cliente_id: client.id,
-          nome: client.name,
-          status_atual: client.status,
-          status_novo: nextStatus,
-          motivo,
-        });
+        if (isCancel) {
+          const [sales, txs] = await Promise.all([
+            db.select().from(clientSalesTable).where(and(eq(clientSalesTable.workspaceId, wsId), eq(clientSalesTable.clientId, client.id))),
+            db
+              .select()
+              .from(financialTransactionsTable)
+              .where(
+                and(
+                  eq(financialTransactionsTable.workspaceId, wsId),
+                  eq(financialTransactionsTable.clientId, client.id),
+                  eq(financialTransactionsTable.type, "inflow"),
+                  isNull(financialTransactionsTable.deletedAt),
+                ),
+              ),
+          ]);
+          const activeSales = sales.filter((s) => s.status !== "cancelled");
+          const futurePending = txs.filter((t) => t.status === "pending" && !isAbonadoTransaction(t) && (formatDateISO(t.dueDate) ?? "") >= todayISO);
+          const overduePending = txs.filter((t) => t.status === "pending" && !isAbonadoTransaction(t) && (formatDateISO(t.dueDate) ?? "") < todayISO);
+
+          return buildDryRunResponse(
+            "cliente_alterar_status",
+            `Cancelar/desativar cliente "${client.name}" (${activeSales.length} contrato(s), ${futurePending.length} futuro(s)${cancelOverdue ? `, ${overduePending.length} vencido(s)` : ""})`,
+            {
+              cliente_id: client.id,
+              nome: client.name,
+              status_atual: client.status,
+              status_novo: "inactive",
+              cancelar_vencidos: cancelOverdue,
+              contratos_a_cancelar: activeSales.length,
+              lancamentos_futuros_a_cancelar: futurePending.length,
+              lancamentos_vencidos_a_cancelar: cancelOverdue ? overduePending.length : 0,
+              lancamentos_vencidos_preservados: cancelOverdue ? 0 : overduePending.length,
+              regua_whatsapp_pausada: true,
+              motivo,
+            },
+            [
+              "Ao cancelar/desativar o cliente, serão cancelados automaticamente seus contratos ativos (derrubando MRR), lançamentos futuros pendentes, fila WhatsApp e créditos de abono não usados. Lançamentos vencidos só são cancelados com cancelar_vencidos=true.",
+            ],
+          );
+        }
+
+        return buildDryRunResponse(
+          "cliente_alterar_status",
+          `Reativar cliente "${client.name}" (lançamentos cancelados não são ressuscitados)`,
+          {
+            cliente_id: client.id,
+            nome: client.name,
+            status_atual: client.status,
+            status_novo: "active",
+            ressuscita_lancamentos_cancelados: false,
+            motivo,
+          },
+        );
+      }
+
+      if (nextStatus === "inactive") {
+        const cancelResult = await db.transaction((tx) =>
+          cancelClientInTx(tx, {
+            workspaceId: wsId,
+            clientId: client.id,
+            reason: motivo,
+            actor: ctx.actor,
+            cancelOverdue,
+            referenceDateISO: todayISO,
+          }),
+        );
+        return {
+          ok: true,
+          dry_run: false,
+          confirmado: true,
+          cliente: { id: cancelResult.client.id, nome: cancelResult.client.name, status: cancelResult.client.status, autoriza_whatsapp: false },
+          cancelamento: {
+            vendas_canceladas: cancelResult.cancelledSalesCount,
+            contratos_cancelados: cancelResult.cancelledContractsCount,
+            lancamentos_futuros_cancelados: cancelResult.cancelledFutureTransactionsCount,
+            lancamentos_vencidos_cancelados: cancelResult.cancelledOverdueTransactionsCount,
+            lancamentos_vencidos_preservados: cancelResult.preservedOverdueTransactionsCount,
+            creditos_abono_cancelados: cancelResult.cancelledReferrerCreditsCount,
+            indicacoes_como_indicado_canceladas: cancelResult.cancelledReferredIndicationsCount,
+            regua_whatsapp_pausada: true,
+          },
+        };
       }
 
       await db.update(clientsTable).set({ status: nextStatus, updatedAt: new Date() }).where(eq(clientsTable.id, client.id));
@@ -676,11 +781,17 @@ export const FINANCE_EXTRA_TOOLS: McpToolDefinition[] = [
         actor: ctx.actor,
         entityType: "client",
         entityId: client.id,
-        action: nextStatus === "active" ? "reactivated" : "deactivated",
+        action: "reactivated",
         beforeJson: { status: client.status },
-        afterJson: { status: nextStatus, motivo },
+        afterJson: { status: nextStatus, motivo, ressuscita_lancamentos_cancelados: false },
       });
-      return { ok: true, dry_run: false, confirmado: true, cliente: { id: client.id, nome: client.name, status: nextStatus } };
+      return {
+        ok: true,
+        dry_run: false,
+        confirmado: true,
+        cliente: { id: client.id, nome: client.name, status: nextStatus },
+        ressuscita_lancamentos_cancelados: false,
+      };
     },
   },
 

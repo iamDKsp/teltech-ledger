@@ -31,6 +31,7 @@ import { callName, composeDirectPixMessage, composePreview, composeReceipt, stor
 import {
   canonicalBrazilianPhone,
   checkWhatsAppNumber,
+  classifyWhatsAppProviderError,
   connectWhatsApp,
   disconnectWhatsApp,
   getWhatsAppStatus,
@@ -41,6 +42,10 @@ import {
   sendManualMediaMessage,
   sendWhatsAppMessage,
 } from "../services/whatsapp-session";
+import {
+  getDetailedWhatsAppStatus,
+  listBillingMessages,
+} from "../services/whatsapp-billing-monitor";
 import { sendTestMessage, TestSendError } from "../services/whatsapp-test";
 import {
   MAX_TEMPLATE_LENGTH,
@@ -70,6 +75,25 @@ void pool.query(`
   ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS media_duration INTEGER;
   ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS demo_lead_id UUID;
   ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS cadence_step INTEGER;
+  ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS billing_dedupe_key TEXT;
+  ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS template_model TEXT;
+  ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'whatsapp';
+  ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS origin TEXT;
+  ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS block_reason TEXT;
+  ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS max_attempts INTEGER NOT NULL DEFAULT 5;
+  ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMP;
+  ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMP;
+  ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS failed_at TIMESTAMP;
+  ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP;
+  ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS provider_error_code TEXT;
+  ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS provider_error_message TEXT;
+  ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS session_state TEXT NOT NULL DEFAULT 'desconectado';
+  ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS connected_phone TEXT;
+  ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS connected_at TIMESTAMP;
+  ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS disconnected_at TIMESTAMP;
+  ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS disconnect_reason TEXT;
+  ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS disconnect_code TEXT;
+  ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMP;
   CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_media_type ON whatsapp_messages (media_type);
 `).catch((err) => logger.warn({ err: err?.message }, "WhatsApp media columns migration check warning"));
 const ADMIN_ROLES = ["owner", "admin", "ceo", "cto", "cmo", "member"];
@@ -214,7 +238,11 @@ router.post("/connect", async (req, res) => {
 router.post("/disconnect", async (req, res) => {
   const wsId = workspaceId(req);
   try {
-    await disconnectWhatsApp(wsId);
+    const reason =
+      typeof req.body?.reason === "string" && req.body.reason.trim()
+        ? req.body.reason.trim()
+        : "Desconexão manual pela interface";
+    await disconnectWhatsApp(wsId, reason);
     res.json(await getWhatsAppStatus(wsId));
   } catch (error) {
     logger.error({ err: error, workspaceId: wsId }, "WhatsApp disconnect failed");
@@ -658,6 +686,38 @@ router.get("/messages", async (req, res) => {
   const wsId = workspaceId(req);
   const limit = Math.min(100, Math.max(1, Number.parseInt(String(req.query.limit ?? "50"), 10) || 50));
   try {
+    const hasMonitorFilters = Boolean(
+      req.query.status ||
+        req.query.origin ||
+        req.query.origem ||
+        req.query.clientId ||
+        req.query.cliente_id ||
+        req.query.transactionId ||
+        req.query.lancamento_id ||
+        req.query.model ||
+        req.query.modelo ||
+        req.query.de ||
+        req.query.ate ||
+        req.query.periodo_de ||
+        req.query.periodo_ate,
+    );
+    if (hasMonitorFilters) {
+      const monitored = await listBillingMessages(wsId, {
+        periodo_de: (req.query.periodo_de ?? req.query.de) as string | undefined,
+        periodo_ate: (req.query.periodo_ate ?? req.query.ate) as string | undefined,
+        status: req.query.status as string | undefined,
+        cliente_id: (req.query.cliente_id ?? req.query.clientId) as string | undefined,
+        lancamento_id: (req.query.lancamento_id ?? req.query.transactionId) as string | undefined,
+        origem: (req.query.origem ?? req.query.origin) as string | undefined,
+        modelo: (req.query.modelo ?? req.query.model) as string | undefined,
+        motivo: req.query.motivo as string | undefined,
+        pagina: (req.query.pagina ?? req.query.page) as string | undefined,
+        por_pagina: (req.query.por_pagina ?? req.query.perPage ?? String(limit)) as string,
+      });
+      res.json(monitored);
+      return;
+    }
+
     const rows = await db.select({ message: whatsappMessagesTable, clientName: clientsTable.name })
       .from(whatsappMessagesTable)
       .leftJoin(clientsTable, eq(whatsappMessagesTable.clientId, clientsTable.id))
@@ -680,6 +740,16 @@ router.get("/messages", async (req, res) => {
   } catch (error) {
     logger.error({ err: error, workspaceId: wsId }, "WhatsApp message history failed");
     res.status(500).json({ error: "Não foi possível consultar as mensagens" });
+  }
+});
+
+router.get("/status/detailed", async (req, res) => {
+  const wsId = workspaceId(req);
+  try {
+    res.json(await getDetailedWhatsAppStatus(wsId));
+  } catch (error) {
+    logger.error({ err: error, workspaceId: wsId }, "WhatsApp detailed status failed");
+    res.status(500).json({ error: "Não foi possível consultar o status detalhado do WhatsApp" });
   }
 });
 
@@ -706,18 +776,39 @@ router.post("/messages/:id/retry", async (req, res) => {
 
 router.post("/messages/manual-billing", async (req, res) => {
   const wsId = workspaceId(req);
-  const parsed = z.object({ transactionId: z.string().uuid() }).safeParse(req.body);
+  const parsed = z.object({
+    transactionId: z.string().uuid(),
+    templateModel: z.string().trim().max(80).optional(),
+  }).safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: "transactionId inválido" });
     return;
   }
   try {
-    const result = await enqueueManualBilling(wsId, parsed.data.transactionId);
+    const result = await enqueueManualBilling(wsId, parsed.data.transactionId, {
+      origin: "manual_ui",
+      templateModel: parsed.data.templateModel ?? null,
+    });
     if (!result.ok) {
-      res.status(result.reason === "Transação não encontrada" ? 404 : result.conflict ? 409 : 422).json({ error: result.reason });
+      const httpStatus = result.notFound
+        ? 404
+        : result.conflict || result.reasonCode === "duplicada_barrada" || result.reasonCode === "whatsapp_desconectado"
+          ? 409
+          : 422;
+      res.status(httpStatus).json({
+        error: result.reason,
+        reasonCode: result.reasonCode ?? null,
+        errorCode: result.errorCode ?? null,
+        message: result.message ?? null,
+      });
       return;
     }
-    res.status(result.created ? 202 : 200).json({ message: result.message, created: result.created });
+    res.status(result.created ? 202 : 200).json({
+      message: result.message,
+      created: result.created,
+      queued: Boolean(result.queued),
+      reasonCode: result.reasonCode ?? null,
+    });
   } catch (error) {
     logger.error({ err: error, workspaceId: wsId }, "WhatsApp manual billing enqueue failed");
     res.status(500).json({ error: "Não foi possível enfileirar a cobrança" });
@@ -1781,9 +1872,19 @@ router.post("/monitoring/conversations/:target/send-pix", async (req, res) => {
 
   try {
     if (parsed.data.transactionId) {
-      const result = await enqueueManualBilling(wsId, parsed.data.transactionId);
+      const result = await enqueueManualBilling(wsId, parsed.data.transactionId, { origin: "manual_ui" });
       if (!result.ok) {
-        res.status(result.conflict ? 409 : 422).json({ error: result.reason });
+        const httpStatus = result.notFound
+          ? 404
+          : result.conflict || result.reasonCode === "duplicada_barrada" || result.reasonCode === "whatsapp_desconectado"
+            ? 409
+            : 422;
+        res.status(httpStatus).json({
+          error: result.reason,
+          reasonCode: result.reasonCode ?? null,
+          errorCode: result.errorCode ?? null,
+          message: result.message ?? null,
+        });
         return;
       }
       res.json({ ok: true, message: result.message, created: result.created });
@@ -1804,26 +1905,61 @@ router.post("/monitoring/conversations/:target/send-pix", async (req, res) => {
     }
 
     const messageId = randomUUID();
-    const outcome = await sendWhatsAppMessage(wsId, destinationPhone, composed, messageId);
     const body = storedBody(composed);
-    const [created] = await db.insert(whatsappMessagesTable).values({
-      id: messageId,
-      workspaceId: wsId,
-      clientId,
-      transactionId: null,
-      dedupeKey: `outbound:${wsId}:${outcome.waMessageId ?? messageId}`,
-      kind: "manual_billing",
-      recipient: destinationPhone,
-      senderName: settings?.assistantName?.trim() || "Nexus",
-      direction: "outbound",
-      body,
-      status: "sent",
-      isRead: true,
-      sentAt: new Date(),
-      waMessageId: outcome.waMessageId,
-    }).onConflictDoNothing().returning();
+    try {
+      const outcome = await sendWhatsAppMessage(wsId, destinationPhone, composed, messageId);
+      const [created] = await db.insert(whatsappMessagesTable).values({
+        id: messageId,
+        workspaceId: wsId,
+        clientId,
+        transactionId: null,
+        dedupeKey: `outbound:${wsId}:${outcome.waMessageId ?? messageId}`,
+        kind: "manual_billing",
+        templateModel: "direct_pix",
+        channel: "whatsapp",
+        origin: "manual_ui",
+        recipient: destinationPhone,
+        senderName: settings?.assistantName?.trim() || "Nexus",
+        direction: "outbound",
+        body,
+        status: "sent",
+        attempts: 1,
+        isRead: true,
+        sentAt: new Date(),
+        waMessageId: outcome.waMessageId,
+      }).onConflictDoNothing().returning();
 
-    res.json({ ok: true, message: created, pixCode: composed.pix?.code ?? null });
+      res.json({ ok: true, message: created, pixCode: composed.pix?.code ?? null });
+    } catch (sendErr) {
+      const classified = classifyWhatsAppProviderError(sendErr);
+      const now = new Date();
+      await db.insert(whatsappMessagesTable).values({
+        id: messageId,
+        workspaceId: wsId,
+        clientId,
+        transactionId: null,
+        dedupeKey: `outbound_err:${wsId}:${messageId}`,
+        kind: "manual_billing",
+        templateModel: "direct_pix",
+        channel: "whatsapp",
+        origin: "manual_ui",
+        recipient: destinationPhone,
+        senderName: settings?.assistantName?.trim() || "Nexus",
+        direction: "outbound",
+        body,
+        status: classified.isDisconnected ? "not_sent" : "failed",
+        blockReason: classified.isDisconnected ? "whatsapp_desconectado" : null,
+        attempts: 1,
+        failedAt: now,
+        providerErrorCode: classified.code,
+        providerErrorMessage: classified.message,
+        lastError: classified.message,
+      }).onConflictDoNothing();
+      res.status(classified.isDisconnected ? 409 : 500).json({
+        error: classified.message,
+        errorCode: classified.code,
+      });
+    }
   } catch (error) {
     logger.error({ err: error, workspaceId: wsId }, "Monitoring send Pix failed");
     const msg = error instanceof Error ? error.message : "Falha ao enviar Pix para o cliente";

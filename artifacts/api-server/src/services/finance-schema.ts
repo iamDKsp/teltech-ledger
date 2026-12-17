@@ -9,9 +9,18 @@ let schemaPromise: Promise<void> | null = null;
  */
 export function ensureFinanceAndMcpSchema(): Promise<void> {
   if (schemaPromise) return schemaPromise;
-  schemaPromise = pool
-    .query(`
+  schemaPromise = (async () => {
+    // Must execute outside a multi-statement transaction block so PostgreSQL commits the new enum value safely
+    try {
+      await pool.query(`ALTER TYPE transaction_status ADD VALUE IF NOT EXISTS 'abonado';`);
+    } catch (enumErr: any) {
+      logger.warn({ err: enumErr?.message }, "Enum transaction_status check warning");
+    }
+
+    await pool.query(`
       ALTER TABLE clients ADD COLUMN IF NOT EXISTS responsible_user_id UUID REFERENCES users(id) ON DELETE SET NULL;
+      ALTER TABLE clients ADD COLUMN IF NOT EXISTS indicado_por_cliente_id UUID REFERENCES clients(id) ON DELETE SET NULL;
+      CREATE INDEX IF NOT EXISTS idx_clients_ws_indicado_por ON clients (workspace_id, indicado_por_cliente_id) WHERE indicado_por_cliente_id IS NOT NULL;
 
       ALTER TABLE financial_accounts ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE;
       UPDATE financial_accounts fa
@@ -124,13 +133,80 @@ export function ensureFinanceAndMcpSchema(): Promise<void> {
 
       CREATE INDEX IF NOT EXISTS idx_mcp_audit_logs_ws_module_tool
         ON mcp_audit_logs (workspace_id, module, tool_name);
-    `)
-    .then(() => {
-      logger.info("Finance hardening & MCP schema verified");
-    })
-    .catch((err) => {
-      schemaPromise = null;
-      logger.warn({ err: err?.message }, "Finance hardening & MCP schema check warning");
-    });
+
+      CREATE TABLE IF NOT EXISTS indicacoes (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        cliente_indicador_id UUID NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+        cliente_indicado_id UUID NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+        venda_indicado_id UUID REFERENCES client_sales(id) ON DELETE SET NULL,
+        status TEXT NOT NULL DEFAULT 'aguardando_primeiro_pagamento',
+        valor_abono_centavos INTEGER,
+        lancamento_primeiro_pagamento_id UUID REFERENCES financial_transactions(id) ON DELETE SET NULL,
+        lancamento_abonado_id UUID REFERENCES financial_transactions(id) ON DELETE SET NULL,
+        primeiro_pagamento_em TIMESTAMP,
+        abono_aplicado_em TIMESTAMP,
+        motivo_cancelamento TEXT,
+        observacoes TEXT,
+        created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        CONSTRAINT chk_indicacoes_nao_auto_indicacao CHECK (cliente_indicador_id <> cliente_indicado_id),
+        CONSTRAINT chk_indicacoes_status CHECK (status IN ('aguardando_primeiro_pagamento', 'abono_gerado', 'abono_aplicado', 'cancelada'))
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_indicacoes_ws_status ON indicacoes (workspace_id, status);
+      CREATE INDEX IF NOT EXISTS idx_indicacoes_ws_indicador ON indicacoes (workspace_id, cliente_indicador_id);
+      CREATE INDEX IF NOT EXISTS idx_indicacoes_ws_indicado ON indicacoes (workspace_id, cliente_indicado_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_indicacoes_ws_indicado_ativa_uq
+        ON indicacoes (workspace_id, cliente_indicado_id)
+        WHERE status <> 'cancelada';
+
+      ALTER TABLE financial_transactions ADD COLUMN IF NOT EXISTS abonado BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE financial_transactions ADD COLUMN IF NOT EXISTS indicacao_id UUID REFERENCES indicacoes(id) ON DELETE SET NULL;
+      ALTER TABLE financial_transactions ADD COLUMN IF NOT EXISTS motivo_abono TEXT;
+      ALTER TABLE financial_transactions ADD COLUMN IF NOT EXISTS abonado_em TIMESTAMP;
+
+      CREATE INDEX IF NOT EXISTS idx_financial_transactions_ws_indicacao
+        ON financial_transactions (workspace_id, indicacao_id)
+        WHERE indicacao_id IS NOT NULL;
+
+      ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS billing_dedupe_key TEXT;
+      ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS template_model TEXT;
+      ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'whatsapp';
+      ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS origin TEXT;
+      ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS block_reason TEXT;
+      ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS max_attempts INTEGER NOT NULL DEFAULT 5;
+      ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMP;
+      ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMP;
+      ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS failed_at TIMESTAMP;
+      ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP;
+      ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS provider_error_code TEXT;
+      ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS provider_error_message TEXT;
+
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_ws_created ON whatsapp_messages (workspace_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_ws_status ON whatsapp_messages (workspace_id, status);
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_ws_origin ON whatsapp_messages (workspace_id, origin);
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_ws_tx ON whatsapp_messages (workspace_id, transaction_id);
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_ws_model ON whatsapp_messages (workspace_id, template_model);
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_ws_wa_id ON whatsapp_messages (workspace_id, wa_message_id) WHERE wa_message_id IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_whatsapp_messages_active_billing_dedupe_uq
+        ON whatsapp_messages (workspace_id, billing_dedupe_key)
+        WHERE billing_dedupe_key IS NOT NULL
+          AND status IN ('queued', 'retry', 'processing', 'sent', 'delivered', 'read');
+
+      ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS session_state TEXT NOT NULL DEFAULT 'desconectado';
+      ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS connected_phone TEXT;
+      ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS connected_at TIMESTAMP;
+      ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS disconnected_at TIMESTAMP;
+      ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS disconnect_reason TEXT;
+      ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS disconnect_code TEXT;
+      ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMP;
+    `);
+    logger.info("Finance hardening, referrals & MCP schema verified");
+  })().catch((err) => {
+    schemaPromise = null;
+    logger.warn({ err: err?.message }, "Finance hardening & MCP schema check warning");
+  });
   return schemaPromise;
 }

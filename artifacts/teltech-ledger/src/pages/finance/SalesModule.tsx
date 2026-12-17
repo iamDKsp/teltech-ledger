@@ -66,6 +66,8 @@ interface ClientLite {
   name: string;
   projectId?: string;
   status?: string;
+  indicadoPorClienteId?: string | null;
+  indicadoPorNome?: string | null;
 }
 
 interface ProjectLite {
@@ -203,6 +205,7 @@ export function SalesWizardModal({
 
   const [clientId, setClientId] = useState(initialClientId && activeClients.some((c) => c.id === initialClientId) ? initialClientId : "");
   const [projectId, setProjectId] = useState(() => clients.find((c) => c.id === initialClientId)?.projectId ?? "");
+  const [indicadoPorClienteId, setIndicadoPorClienteId] = useState(() => clients.find((c) => c.id === initialClientId)?.indicadoPorClienteId ?? "");
   const [sellerId, setSellerId] = useState("");
   const [hunterId, setHunterId] = useState("");
   const [teamMembers, setTeamMembers] = useState<Array<{ id: string; name: string; role: string; roleTitle: string }>>([]);
@@ -244,6 +247,7 @@ export function SalesWizardModal({
   const [useModules, setUseModules] = useState(true);
   const [selectedModules, setSelectedModules] = useState<Record<string, string>>({});
   const [fixedAmount, setFixedAmount] = useState("");
+  const [firstMonthFree, setFirstMonthFree] = useState(false);
 
   const [preview, setPreview] = useState<PreviewData | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -270,6 +274,7 @@ export function SalesWizardModal({
     setClientId(id);
     const c = clients.find((x) => x.id === id);
     if (c?.projectId && !projectId) setProjectId(c.projectId);
+    setIndicadoPorClienteId(c?.indicadoPorClienteId ?? "");
   };
 
   const toggleModule = (m: SaasModule) => {
@@ -294,6 +299,7 @@ export function SalesWizardModal({
       projectId: projectId || null,
       sellerId: sellerId || null,
       hunterId: hunterId || null,
+      indicadoPorClienteId: indicadoPorClienteId || null,
       notes: notes.trim() || null,
     };
 
@@ -316,6 +322,7 @@ export function SalesWizardModal({
         startMode,
         billingDay: parseInt(billingDay, 10) || 1,
         endDate: endDate || null,
+        firstMonthFree,
       };
       if (useModules) {
         const mods = Object.entries(selectedModules).map(([moduleId, price]) => ({ moduleId, price: parseMoney(price) }));
@@ -333,7 +340,7 @@ export function SalesWizardModal({
       body.subscription = sub;
     }
     return body;
-  }, [clientId, projectId, sellerId, hunterId, notes, sellProject, sellSub, entryMode, entryLabel, entryTotal, entryCount, entryFirstDue, milestones, subLabel, startMode, billingDay, fixedDate, endDate, useModules, selectedModules, fixedAmount]);
+  }, [clientId, projectId, sellerId, hunterId, indicadoPorClienteId, notes, sellProject, sellSub, entryMode, entryLabel, entryTotal, entryCount, entryFirstDue, milestones, subLabel, startMode, billingDay, fixedDate, endDate, firstMonthFree, useModules, selectedModules, fixedAmount]);
 
   // Preview ao vivo (debounce) — o servidor é a única fonte das regras de cronograma.
   useEffect(() => {
@@ -434,6 +441,19 @@ export function SalesWizardModal({
               <option value="">— Sem Hunter —</option>
               {teamMembers.map((m) => (
                 <option key={m.id} value={m.id}>{m.name} ({m.roleTitle})</option>
+              ))}
+            </Select>
+          </div>
+          <div>
+            <label style={labelStyle}>Indicado por (opcional)</label>
+            <Select
+              value={indicadoPorClienteId}
+              onChange={(e) => setIndicadoPorClienteId(e.target.value)}
+              style={{ ...inputStyle, cursor: "pointer" }}
+            >
+              <option value="">— Sem indicação —</option>
+              {activeClients.filter((c) => c.id !== clientId).map((c) => (
+                <option key={c.id} value={c.id}>{c.name}</option>
               ))}
             </Select>
           </div>
@@ -613,6 +633,16 @@ export function SalesWizardModal({
             )}
             <div style={{ marginTop: 8, fontSize: 12, color: "#A78BFA", fontWeight: 700 }}>Mensalidade total: {brl(monthlyTotal)}</div>
           </div>
+
+          <label style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "10px 12px", borderRadius: 10, border: "1px solid rgba(56,189,248,0.22)", background: "rgba(56,189,248,0.06)", cursor: "pointer" }}>
+            <Checkbox checked={firstMonthFree} onChange={(e) => setFirstMonthFree(e.target.checked)} style={{ marginTop: 2, accentColor: "#38BDF8" }} />
+            <span style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+              <span style={{ fontSize: 12, fontWeight: 700, color: "#fafafa" }}>Primeiro mês grátis (cortesia de conversão)</span>
+              <span style={{ fontSize: 11, color: "#94a3b8", lineHeight: 1.45 }}>
+                A 1ª mensalidade é registrada como abonada (sem cobrança) e não dispara abono de indicação até o pagamento da 1ª mensalidade paga.
+              </span>
+            </span>
+          </label>
         </SectionCard>
 
         {/* ── Prévia ── */}

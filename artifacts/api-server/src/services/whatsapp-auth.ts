@@ -177,9 +177,54 @@ export async function useEncryptedDbAuthState(workspaceId: string): Promise<{
   return { state, saveCreds };
 }
 
-export async function clearWhatsAppAuth(workspaceId: string): Promise<void> {
+export async function clearWhatsAppAuth(
+  workspaceId: string,
+  meta?: {
+    sessionState?: string;
+    disconnectedAt?: Date;
+    disconnectReason?: string | null;
+    disconnectCode?: string | null;
+  },
+): Promise<void> {
+  const now = meta?.disconnectedAt ?? new Date();
   await db.transaction(async (tx) => {
     await tx.delete(whatsappAuthKeysTable).where(eq(whatsappAuthKeysTable.workspaceId, workspaceId));
-    await tx.delete(whatsappConnectionsTable).where(eq(whatsappConnectionsTable.workspaceId, workspaceId));
+    if (meta) {
+      await tx
+        .insert(whatsappConnectionsTable)
+        .values({
+          workspaceId,
+          credsCiphertext: null,
+          sessionState: meta.sessionState ?? "desconectado",
+          connectedAt: null,
+          disconnectedAt: now,
+          disconnectReason: meta.disconnectReason ?? null,
+          disconnectCode: meta.disconnectCode ?? null,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: whatsappConnectionsTable.workspaceId,
+          set: {
+            credsCiphertext: null,
+            sessionState: meta.sessionState ?? "desconectado",
+            connectedAt: null,
+            disconnectedAt: now,
+            disconnectReason: meta.disconnectReason ?? null,
+            disconnectCode: meta.disconnectCode ?? null,
+            updatedAt: now,
+          },
+        });
+    } else {
+      await tx
+        .update(whatsappConnectionsTable)
+        .set({
+          credsCiphertext: null,
+          sessionState: "desconectado",
+          connectedAt: null,
+          disconnectedAt: now,
+          updatedAt: now,
+        })
+        .where(eq(whatsappConnectionsTable.workspaceId, workspaceId));
+    }
   });
 }

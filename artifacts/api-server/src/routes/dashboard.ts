@@ -192,6 +192,7 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
             inArray(financialTransactionsTable.workspaceId, workspaceIds),
             eq(financialTransactionsTable.type, "inflow"),
             eq(financialTransactionsTable.status, "pending"),
+            eq(financialTransactionsTable.abonado, false),
             lte(financialTransactionsTable.dueDate, monthEnd),
             isNull(financialTransactionsTable.deletedAt)
           )
@@ -242,6 +243,7 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
               inArray(financialTransactionsTable.workspaceId, workspaceIds),
               eq(financialTransactionsTable.type, "inflow"),
               eq(financialTransactionsTable.status, "pending"),
+              eq(financialTransactionsTable.abonado, false),
               isNull(financialTransactionsTable.deletedAt)
             )
           )

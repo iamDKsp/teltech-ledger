@@ -238,11 +238,19 @@ export function parseMonthParam(mes?: string | null, now: Date = new Date()): {
   };
 }
 
+/** Checks whether a financial transaction is abonado (waived by referral or courtesy). */
+export function isAbonadoTransaction(tx: { status?: string | null; abonado?: boolean | null }): boolean {
+  return tx.status === "abonado" || tx.abonado === true;
+}
+
 /** Computes overdue status & days overdue using America/Sao_Paulo calendar day. */
 export function computeOverdueInfo(
-  tx: { status: string; dueDate: Date | string },
+  tx: { status: string; abonado?: boolean | null; dueDate: Date | string },
   todayISO: string = todaySaoPauloISO(),
-): { atrasado: boolean; dias_atraso: number; computedStatus: "pending" | "paid" | "cancelled" | "overdue" } {
+): { atrasado: boolean; dias_atraso: number; computedStatus: "pending" | "paid" | "cancelled" | "overdue" | "abonado" } {
+  if (isAbonadoTransaction(tx)) {
+    return { atrasado: false, dias_atraso: 0, computedStatus: "abonado" };
+  }
   if (tx.status !== "pending") {
     const s = tx.status === "paid" ? "paid" : tx.status === "cancelled" ? "cancelled" : "pending";
     return { atrasado: false, dias_atraso: 0, computedStatus: s };
@@ -375,7 +383,7 @@ export function txTypeToMcp(dbValue: string): "entrada" | "saida" {
   return dbValue === "inflow" ? "entrada" : "saida";
 }
 
-const TX_STATUS_TO_DB: Record<string, "pending" | "paid" | "cancelled"> = {
+const TX_STATUS_TO_DB: Record<string, "pending" | "paid" | "cancelled" | "abonado"> = {
   pending: "pending",
   pendente: "pending",
   paid: "paid",
@@ -383,17 +391,20 @@ const TX_STATUS_TO_DB: Record<string, "pending" | "paid" | "cancelled"> = {
   pago: "paid",
   cancelled: "cancelled",
   cancelado: "cancelled",
+  abonado: "abonado",
+  abonada: "abonado",
 };
 
-export function normalizeTxStatusToDb(value: string): "pending" | "paid" | "cancelled" {
+export function normalizeTxStatusToDb(value: string): "pending" | "paid" | "cancelled" | "abonado" {
   const mapped = TX_STATUS_TO_DB[value?.trim().toLowerCase()];
   if (!mapped) {
-    throw new FinanceDomainError("validacao", `Status inválido: "${value}". Use "pendente" ou "liquidado".`);
+    throw new FinanceDomainError("validacao", `Status inválido: "${value}". Use "pendente", "liquidado", "cancelado" ou "abonado".`);
   }
   return mapped;
 }
 
-export function txStatusToMcp(dbValue: string): "pendente" | "liquidado" | "cancelado" {
+export function txStatusToMcp(dbValue: string, abonado?: boolean | null): "pendente" | "liquidado" | "cancelado" | "abonado" {
+  if (dbValue === "abonado" || abonado === true) return "abonado";
   if (dbValue === "paid") return "liquidado";
   if (dbValue === "cancelled") return "cancelado";
   return "pendente";
@@ -472,7 +483,9 @@ export function paginateList<T>(
 export interface TxForCalculation {
   id: string;
   type: "inflow" | "outflow";
-  status: "pending" | "paid" | "cancelled";
+  status: "pending" | "paid" | "cancelled" | "abonado";
+  abonado?: boolean | null;
+  indicacaoId?: string | null;
   description: string;
   amount: number;
   dueDate: Date | string;
@@ -484,6 +497,7 @@ export interface TxForCalculation {
   saleId?: string | null;
   saleItemId?: string | null;
   revenueType?: string | null;
+  isRecurring?: boolean | null;
   referenceMonth?: string | null;
   installmentNumber?: number | null;
   installmentsTotal?: number | null;
@@ -531,6 +545,7 @@ export function calculateMonthlyDre(input: {
 
   const activePaid = input.transactions.filter((t) => {
     if (t.deletedAt) return false;
+    if (isAbonadoTransaction(t)) return false;
     if (t.status !== "paid") return false;
     const refDate = regime === "caixa" ? (t.paidAt ?? t.dueDate) : t.dueDate;
     const dateISO = regime === "caixa" && t.paidAt
@@ -641,7 +656,7 @@ export function calculateProductProfitability(input: {
   const clientProjectMap = new Map(input.clients.map((c) => [c.id, c.projectId ?? null]));
 
   const filtered = input.transactions.filter((t) => {
-    if (t.deletedAt || t.status !== "paid") return false;
+    if (t.deletedAt || isAbonadoTransaction(t) || t.status !== "paid") return false;
     if (!isMonthly) return true;
     const refDate = regime === "caixa" ? (t.paidAt ?? t.dueDate) : t.dueDate;
     const dateKey = regime === "caixa" && t.paidAt
@@ -708,7 +723,8 @@ export function detectFinancialInconsistencies(input: {
   todayISO?: string;
 }): DiagnosticIssue[] {
   const todayISO = input.todayISO ?? todaySaoPauloISO();
-  const activeTxs = input.transactions.filter((t) => !t.deletedAt && t.status !== "cancelled");
+  const nonDeletedNonCancelledTxs = input.transactions.filter((t) => !t.deletedAt && t.status !== "cancelled");
+  const activeTxs = nonDeletedNonCancelledTxs.filter((t) => !isAbonadoTransaction(t));
   const activeAccountIds = new Set(input.accounts.filter((a) => a.isActive).map((a) => a.id));
   const clientNameById = new Map(input.clients.map((c) => [c.id, c.name]));
   const issues: DiagnosticIssue[] = [];
@@ -862,7 +878,7 @@ export function detectFinancialInconsistencies(input: {
 
   // 6. Contratos/vendas ativos sem cobranças geradas
   const activeSaleIds = new Set(input.sales.filter((s) => s.status === "active").map((s) => s.id));
-  const txSaleItemIds = new Set(activeTxs.map((t) => t.saleItemId).filter(Boolean) as string[]);
+  const txSaleItemIds = new Set(nonDeletedNonCancelledTxs.map((t) => t.saleItemId).filter(Boolean) as string[]);
   const itemsWithoutCharges = input.saleItems.filter(
     (item) => activeSaleIds.has(item.saleId) && item.status === "active" && !txSaleItemIds.has(item.id),
   );
@@ -938,4 +954,184 @@ export function buildRecurringSaleSchedule(input: {
     });
   }
   return out;
+}
+
+export interface ActiveMrrResult {
+  mrrCents: number;
+  contractedMrrCents: number;
+  grossContractedMrrCents: number;
+  monthMrrCents: number;
+  abonadoMonthCents: number;
+  abonadoMonthCount: number;
+}
+
+/**
+ * Computes active MRR for a target month (`YYYY-MM`), ensuring:
+ * - inactive clients and cancelled sales/items are excluded (churn immediately lowers MRR);
+ * - abonado monthly fees (referral abono or free conversion month) are NEVER counted as MRR/revenue in the abonado month.
+ */
+export function calculateActiveMrr(input: {
+  clients: Array<{ id: string; status: string }>;
+  sales: Array<{ id: string; clientId: string; status: string }>;
+  saleItems: Array<{
+    id: string;
+    saleId: string;
+    kind: string;
+    status: string;
+    fixedAmount?: number | null;
+    billingSource?: string | null;
+  }>;
+  saleModules?: Array<{
+    saleItemId: string;
+    price: number;
+    startDate: Date | string;
+    endDate?: Date | string | null;
+  }>;
+  transactions: TxForCalculation[];
+  periodKey: string;
+  now?: Date;
+}): ActiveMrrResult {
+  const now = input.now ?? new Date();
+  const refMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 12, 0, 0);
+  const saleModules = input.saleModules ?? [];
+
+  const activeClientIds = new Set(input.clients.filter((c) => c.status === "active").map((c) => c.id));
+  const activeSales = input.sales.filter((s) => s.status === "active" && activeClientIds.has(s.clientId));
+  const activeSaleById = new Map(activeSales.map((s) => [s.id, s]));
+  const activeSubs = input.saleItems.filter(
+    (i) => i.kind === "subscription" && activeSaleById.has(i.saleId) && (i.status === "active" || i.status === "awaiting_start"),
+  );
+
+  const txMonthKey = (t: TxForCalculation) => t.referenceMonth ?? formatDateISO(t.dueDate)?.slice(0, 7) ?? "";
+
+  const abonadoRecurringMonthTxs = input.transactions.filter(
+    (t) =>
+      !t.deletedAt &&
+      t.type === "inflow" &&
+      isAbonadoTransaction(t) &&
+      (t.isRecurring || t.revenueType === "recurring") &&
+      txMonthKey(t) === input.periodKey,
+  );
+
+  const abonadoSaleItemIds = new Set(
+    abonadoRecurringMonthTxs.map((t) => t.saleItemId).filter((id): id is string => Boolean(id)),
+  );
+  const abonadoStandaloneByClient = new Map<string, number>();
+  for (const t of abonadoRecurringMonthTxs) {
+    if (!t.saleItemId && t.clientId) {
+      abonadoStandaloneByClient.set(t.clientId, (abonadoStandaloneByClient.get(t.clientId) ?? 0) + t.amount);
+    }
+  }
+  const abonadoMonthCents = abonadoRecurringMonthTxs.reduce((s, t) => s + t.amount, 0);
+
+  let grossContractedMrrCents = 0;
+  let netContractedMrrCents = 0;
+
+  for (const item of activeSubs) {
+    let itemAmount = 0;
+    if (item.billingSource === "external" || (item.fixedAmount && item.fixedAmount > 0)) {
+      itemAmount = item.fixedAmount ?? 0;
+    } else {
+      const itemMods = saleModules.filter((m) => m.saleItemId === item.id);
+      const activeMods = itemMods.filter((m) => {
+        const s = new Date(m.startDate).getTime();
+        const e = m.endDate ? new Date(m.endDate).getTime() : null;
+        return s <= refMs && (e === null || e >= refMs);
+      });
+      itemAmount = (activeMods.length > 0 ? activeMods : itemMods).reduce((sum, m) => sum + m.price, 0);
+    }
+
+    grossContractedMrrCents += itemAmount;
+    if (abonadoSaleItemIds.has(item.id)) {
+      continue;
+    }
+    const sale = activeSaleById.get(item.saleId);
+    const clientCredit = sale ? (abonadoStandaloneByClient.get(sale.clientId) ?? 0) : 0;
+    if (sale && clientCredit > 0) {
+      const deducted = Math.min(itemAmount, clientCredit);
+      abonadoStandaloneByClient.set(sale.clientId, clientCredit - deducted);
+      netContractedMrrCents += Math.max(0, itemAmount - deducted);
+    } else {
+      netContractedMrrCents += itemAmount;
+    }
+  }
+
+  const monthMrrCents = input.transactions
+    .filter(
+      (t) =>
+        !t.deletedAt &&
+        t.type === "inflow" &&
+        (t.isRecurring || t.revenueType === "recurring") &&
+        t.status !== "cancelled" &&
+        !isAbonadoTransaction(t) &&
+        txMonthKey(t) === input.periodKey,
+    )
+    .reduce((s, t) => s + t.amount, 0);
+
+  const mrrCents = activeSubs.length > 0 ? netContractedMrrCents : monthMrrCents;
+
+  return {
+    mrrCents,
+    contractedMrrCents: netContractedMrrCents,
+    grossContractedMrrCents,
+    monthMrrCents,
+    abonadoMonthCents,
+    abonadoMonthCount: abonadoRecurringMonthTxs.length,
+  };
+}
+
+export interface ReceivablesForecastResult {
+  previsaoMesCents: number;
+  previsaoMesCount: number;
+  previsaoMesClientes: number;
+  inadimplenciaCents: number;
+  inadimplenciaCount: number;
+  contratadoFuturoCents: number;
+  contratadoFuturoCount: number;
+  abonadoMesCents: number;
+  abonadoMesCount: number;
+}
+
+/**
+ * Computes monthly receivable forecast, overdue receivables (inadimplência), and future contracted receivables.
+ * Explicitly guarantees that abonado transactions are NEVER counted as pending forecast or overdue.
+ */
+export function calculateReceivablesForecast(input: {
+  transactions: TxForCalculation[];
+  periodStartISO: string;
+  periodEndISO: string;
+  todayISO: string;
+}): ReceivablesForecastResult {
+  const validInflows = input.transactions.filter((t) => !t.deletedAt && t.type === "inflow");
+  const pendingInflows = validInflows.filter((t) => t.status === "pending" && !isAbonadoTransaction(t));
+
+  const prevMes = pendingInflows.filter((t) => {
+    const due = formatDateISO(t.dueDate);
+    return Boolean(due && due >= input.periodStartISO && due <= input.periodEndISO);
+  });
+  const overdue = pendingInflows.filter((t) => {
+    const due = formatDateISO(t.dueDate);
+    return Boolean(due && due < input.todayISO);
+  });
+  const future = pendingInflows.filter((t) => {
+    const due = formatDateISO(t.dueDate);
+    return Boolean(due && due > input.periodEndISO);
+  });
+  const abonadoMes = validInflows.filter((t) => {
+    if (!isAbonadoTransaction(t)) return false;
+    const due = formatDateISO(t.dueDate);
+    return Boolean(due && due >= input.periodStartISO && due <= input.periodEndISO);
+  });
+
+  return {
+    previsaoMesCents: prevMes.reduce((s, t) => s + t.amount, 0),
+    previsaoMesCount: prevMes.length,
+    previsaoMesClientes: new Set(prevMes.map((t) => t.clientId).filter(Boolean)).size,
+    inadimplenciaCents: overdue.reduce((s, t) => s + t.amount, 0),
+    inadimplenciaCount: overdue.length,
+    contratadoFuturoCents: future.reduce((s, t) => s + t.amount, 0),
+    contratadoFuturoCount: future.length,
+    abonadoMesCents: abonadoMes.reduce((s, t) => s + t.amount, 0),
+    abonadoMesCount: abonadoMes.length,
+  };
 }

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { Router, type IRouter, type Request, type Response } from "express";
 import { FinanceDomainError } from "../services/finance-format";
 import { dbMcpAuditStore, summarizeAuditResult } from "./audit";
@@ -108,6 +109,48 @@ export function parseModuleFilter(raw: unknown): Set<McpModule> | null {
   return requested.length > 0 ? new Set(requested) : null;
 }
 
+function trimDescription(text: string | undefined, maxLen: number): string | undefined {
+  if (!text) return undefined;
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function compactSchemaProp(prop: any): any {
+  if (!prop || typeof prop !== "object") return prop;
+  const out: Record<string, unknown> = {};
+  if (prop.type !== undefined) out.type = prop.type;
+  if (prop.enum !== undefined) out.enum = prop.enum;
+  if (prop.required !== undefined) out.required = prop.required;
+
+  if (prop.items) {
+    out.items = compactSchemaProp(prop.items);
+  }
+  if (prop.properties && typeof prop.properties === "object") {
+    const nested: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(prop.properties)) {
+      nested[k] = compactSchemaProp(v);
+    }
+    out.properties = nested;
+  }
+  return out;
+}
+
+function compactToolInputSchema(schema: McpToolDefinition["inputSchema"]): Record<string, unknown> {
+  const out: Record<string, unknown> = { type: "object" };
+  if (schema.properties) {
+    const props: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(schema.properties)) {
+      props[k] = compactSchemaProp(v);
+    }
+    out.properties = props;
+  }
+  if (schema.required && schema.required.length > 0) {
+    out.required = schema.required;
+  }
+  return out;
+}
+
 /**
  * Pure JSON-RPC 2.0 MCP message dispatcher (supports Streamable HTTP and direct unit testing).
  */
@@ -173,23 +216,39 @@ export async function dispatchMcpRequest(
 
   // ─── Tools ──────────────────────────────────────────────────────────────────
   if (rpc.method === "tools/list") {
-    const allowedTools = tools
+    const allAllowed = tools
       .filter((t) => hasToolScope(principal, t))
       .filter((t) => !moduleFilter || moduleFilter.has(t.module ?? "financeiro"))
-      .map((t) => ({
-        name: t.name,
-        description: t.description,
-        inputSchema: t.inputSchema,
-        annotations: {
-          readOnlyHint: !t.isWrite,
-          destructiveHint: Boolean(t.destructive),
-          idempotentHint: true,
-        },
-      }));
+      .map((t) => {
+        const entry: Record<string, unknown> = {
+          name: t.name,
+          description: trimDescription(t.description, 72) ?? t.name,
+          inputSchema: compactToolInputSchema(t.inputSchema),
+        };
+        if (!t.isWrite) entry.annotations = { readOnlyHint: true };
+        else if (t.destructive) entry.annotations = { destructiveHint: true };
+        return entry;
+      });
+
+    // Optional MCP cursor pagination when requested; returns all tools by default
+    const rawCursor = rpc.params && typeof rpc.params.cursor === "string" ? parseInt(rpc.params.cursor, 10) : NaN;
+    const rawLimit = rpc.params && typeof rpc.params.limit === "number" ? Math.max(1, Math.min(200, Math.trunc(rpc.params.limit))) : 0;
+    if (rawLimit > 0 || Number.isFinite(rawCursor)) {
+      const start = Number.isFinite(rawCursor) && rawCursor >= 0 ? rawCursor : 0;
+      const size = rawLimit > 0 ? rawLimit : 50;
+      const slice = allAllowed.slice(start, start + size);
+      const nextCursor = start + size < allAllowed.length ? String(start + size) : undefined;
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: nextCursor ? { tools: slice, nextCursor } : { tools: slice },
+      };
+    }
+
     return {
       jsonrpc: "2.0",
       id,
-      result: { tools: allowedTools },
+      result: { tools: allAllowed },
     };
   }
 
@@ -205,7 +264,7 @@ export async function dispatchMcpRequest(
       await auditStore.record({
         workspaceId: principal.workspaceId,
         keyId: principal.keyId,
-        actorLabel: principal.actorLabel,
+        actorLabel: resolvedActorLabel,
         userId: principal.userId,
         module: "sistema",
         toolName,
@@ -237,6 +296,7 @@ export async function dispatchMcpRequest(
         ? "tier1_direct"
         : "tier2_confirmed";
 
+    const resolvedActorLabel = principal.ownerName || principal.actorLabel;
     // Scope enforcement
     if (!hasToolScope(principal, tool)) {
       const needed = tool.requiredScopesAny ? tool.requiredScopesAny.join(" ou ") : tool.requiredScope;
@@ -251,7 +311,7 @@ export async function dispatchMcpRequest(
       await auditStore.record({
         workspaceId: principal.workspaceId,
         keyId: principal.keyId,
-        actorLabel: principal.actorLabel,
+        actorLabel: resolvedActorLabel,
         userId: principal.userId,
         module: toolModule,
         toolName: tool.name,
@@ -304,7 +364,7 @@ export async function dispatchMcpRequest(
           await auditStore.record({
             workspaceId: principal.workspaceId,
             keyId: principal.keyId,
-            actorLabel: principal.actorLabel,
+            actorLabel: resolvedActorLabel,
             userId: principal.userId,
             module: toolModule,
             toolName: tool.name,
@@ -334,7 +394,7 @@ export async function dispatchMcpRequest(
         principal,
         actor: {
           actorType: "mcp",
-          actorLabel: principal.actorLabel,
+          actorLabel: resolvedActorLabel,
           userId: principal.userId,
           toolName: tool.name,
           idempotencyKey,
@@ -353,7 +413,7 @@ export async function dispatchMcpRequest(
       await auditStore.record({
         workspaceId: principal.workspaceId,
         keyId: principal.keyId,
-        actorLabel: principal.actorLabel,
+        actorLabel: resolvedActorLabel,
         userId: principal.userId,
         module: toolModule,
         toolName: tool.name,
@@ -393,7 +453,7 @@ export async function dispatchMcpRequest(
       await auditStore.record({
         workspaceId: principal.workspaceId,
         keyId: principal.keyId,
-        actorLabel: principal.actorLabel,
+        actorLabel: resolvedActorLabel,
         userId: principal.userId,
         module: toolModule,
         toolName: tool.name,
@@ -504,18 +564,27 @@ function sendMcpJson(
   status: number,
   payload: unknown,
   extraHeaders?: Record<string, string>,
+  req?: Request,
 ): void {
-  const buf = Buffer.from(JSON.stringify(payload), "utf8");
+  const rawBuf = Buffer.from(JSON.stringify(payload), "utf8");
+  const acceptEncoding = req ? String(req.headers["accept-encoding"] ?? "").toLowerCase() : "";
+  const useGzip = acceptEncoding.includes("gzip") && rawBuf.length >= 1024;
+  const outBuf = useGzip ? gzipSync(rawBuf, { level: 6 }) : rawBuf;
+
   res.status(status);
   res.setHeader("Content-Type", "application/json; charset=utf-8");
-  res.setHeader("Content-Length", String(buf.length));
+  res.setHeader("Vary", "Accept-Encoding");
+  if (useGzip) {
+    res.setHeader("Content-Encoding", "gzip");
+  }
+  res.setHeader("Content-Length", String(outBuf.length));
   res.setHeader("Cache-Control", "no-store");
   if (extraHeaders) {
     for (const [k, v] of Object.entries(extraHeaders)) {
       res.setHeader(k, v);
     }
   }
-  res.end(buf);
+  res.end(outBuf);
 }
 
 function sendMcpResponse(
@@ -546,7 +615,7 @@ function sendMcpResponse(
     return;
   }
 
-  sendMcpJson(res, 200, payload, extraHeaders);
+  sendMcpJson(res, 200, payload, extraHeaders, req);
 }
 
 /**

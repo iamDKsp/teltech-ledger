@@ -2,12 +2,17 @@ export type ConnectionStatus = "disconnected" | "connecting" | "qr" | "connected
 
 export interface WhatsAppStatus {
   status: ConnectionStatus;
+  connected?: boolean;
   qr?: string | null;
   phone?: string | null;
   configured?: boolean;
   paired?: boolean;
   connectedAt?: string | null;
   lastError?: string | null;
+  sessionState?: "conectado" | "desconectado" | "aguardando_qr" | "sessao_expirada" | "restrito" | "banido";
+  disconnectedAt?: string | null;
+  disconnectReason?: string | null;
+  lastActivityAt?: string | null;
 }
 
 export type PixKeyTypeSetting = "auto" | "cpf" | "cnpj" | "phone" | "email" | "random";
@@ -67,14 +72,27 @@ export const emptySettings: WhatsAppSettings = {
 export interface WhatsAppMessage {
   id?: string;
   kind?: string;
+  templateModel?: string | null;
+  channel?: string | null;
+  origin?: "regua_automatica" | "manual_ui" | "mcp" | null;
   status?: string;
+  blockReason?: string | null;
+  billingDedupeKey?: string | null;
   clientName?: string | null;
   recipient?: string;
   body?: string;
   attempts?: number;
+  maxAttempts?: number;
+  waMessageId?: string | null;
+  providerErrorCode?: string | null;
+  providerErrorMessage?: string | null;
   lastError?: string | null;
   createdAt?: string;
   sentAt?: string | null;
+  deliveredAt?: string | null;
+  readAt?: string | null;
+  failedAt?: string | null;
+  cancelledAt?: string | null;
 }
 
 export interface WhatsAppContact {

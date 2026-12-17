@@ -16,6 +16,7 @@ import { and, eq, gte, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm"
 import { logger } from "../lib/logger";
 import {
   canonicalBrazilianPhone,
+  classifyWhatsAppProviderError,
   normalizeWhatsAppPhone,
   phonesMatch,
   restoreWhatsAppSessions,
@@ -23,6 +24,16 @@ import {
   stopWhatsAppSessions,
   type OutboundMessage,
 } from "./whatsapp-session";
+import {
+  ACTIVE_BILLING_DB_STATUSES,
+  SENT_DB_STATUSES,
+  deliverBillingMessage,
+  dispatchBillingMessage,
+  isBillingMessageRow,
+  runDailyBillingRule,
+  type BillingBlockReason,
+  type BillingOrigin,
+} from "./whatsapp-billing-monitor";
 import {
   composeBilling,
   composeExpensePaid,
@@ -132,105 +143,77 @@ export async function internalRecipients(
   return recipients;
 }
 
-export async function enqueueManualBilling(workspaceId: string, transactionId: string): Promise<{
+export async function enqueueManualBilling(
+  workspaceId: string,
+  transactionId: string,
+  options?: {
+    origin?: BillingOrigin;
+    templateModel?: string | null;
+    customBody?: string | null;
+    senderName?: string | null;
+    processImmediately?: boolean;
+    disconnectPolicy?: "auto" | "queue" | "not_sent";
+  },
+): Promise<{
   ok: boolean;
-  reason?: string;
+  notFound?: boolean;
+  blocked?: boolean;
   conflict?: boolean;
+  queued?: boolean;
+  providerError?: boolean;
+  reason?: string;
+  reasonCode?: BillingBlockReason;
+  errorCode?: string;
   message?: typeof whatsappMessagesTable.$inferSelect;
   created?: boolean;
 }> {
-  const record = await loadBillingData(workspaceId, transactionId);
-  if (!record) return { ok: false, reason: "Transação não encontrada" };
-  const { transaction, client } = record;
-  if (transaction.deletedAt) {
-    return { ok: false, reason: "Transação excluída não pode ser cobrada" };
-  }
-  if (transaction.type !== "inflow" || transaction.status !== "pending") {
-    return { ok: false, reason: "Somente parcelas a receber e pendentes podem ser cobradas" };
-  }
-  if (!client || client.workspaceId !== workspaceId || client.status !== "active" || !client.whatsappOptIn) {
-    return { ok: false, reason: "Cliente sem consentimento ativo para WhatsApp" };
-  }
-  const recipientRaw = normalizeWhatsAppPhone(client.phone);
-  const recipient = recipientRaw ? (canonicalBrazilianPhone(recipientRaw) || recipientRaw) : null;
-  if (!recipient) return { ok: false, reason: "Telefone do cliente inválido" };
-  const settings = await loadSettings(db, workspaceId);
-  if (!settings?.pixKey?.trim()) return { ok: false, reason: "Configure a chave Pix antes de enviar cobranças" };
-
-  // Verifica se já existe uma cobrança manual em fila/processamento/retry para esta parcela
-  const [inFlight] = await db.select().from(whatsappMessagesTable)
-    .where(and(
-      eq(whatsappMessagesTable.workspaceId, workspaceId),
-      eq(whatsappMessagesTable.transactionId, transactionId),
-      eq(whatsappMessagesTable.kind, "manual_billing"),
-      inArray(whatsappMessagesTable.status, ["queued", "processing", "retry"]),
-    ))
-    .limit(1);
-
-  if (inFlight) {
-    await processNextMessage().catch((error) => logger.error({ err: error }, "WhatsApp immediate outbox worker failed"));
-    const [updated] = await db.select().from(whatsappMessagesTable)
-      .where(eq(whatsappMessagesTable.id, inFlight.id)).limit(1);
-    return { ok: true, message: updated ?? inFlight, created: false };
-  }
-
-  // Proteção anti-duplicação contra clique duplo: se já foi cobrada nos últimos 45 segundos, não reenviar
-  const [recentlySent] = await db.select().from(whatsappMessagesTable)
-    .where(and(
-      eq(whatsappMessagesTable.workspaceId, workspaceId),
-      eq(whatsappMessagesTable.transactionId, transactionId),
-      eq(whatsappMessagesTable.kind, "manual_billing"),
-      eq(whatsappMessagesTable.status, "sent"),
-      gte(whatsappMessagesTable.sentAt, new Date(Date.now() - 45_000)),
-    ))
-    .limit(1);
-
-  if (recentlySent) {
-    return { ok: true, message: recentlySent, created: false };
-  }
-
-  // Bucket de 45 segundos impede corrida de requisições simultâneas no banco
-  const dedupeBucket = Math.floor(Date.now() / 45_000);
-  const dedupeKey = `${workspaceId}:manual:${transactionId}:${dedupeBucket}`;
-  const [inserted] = await db.insert(whatsappMessagesTable).values({
+  return dispatchBillingMessage({
     workspaceId,
     transactionId,
-    clientId: client.id,
-    dedupeKey,
+    origin: options?.origin ?? "manual_ui",
     kind: "manual_billing",
-    recipient,
-    body: storedBody(composeBilling("manual_billing", transaction, client, settings)),
-  }).onConflictDoNothing().returning();
-
-  if (inserted) {
-    await processNextMessage().catch((error) => logger.error({ err: error }, "WhatsApp immediate outbox worker failed"));
-    const [updated] = await db.select().from(whatsappMessagesTable)
-      .where(eq(whatsappMessagesTable.id, inserted.id)).limit(1);
-    return { ok: true, message: updated ?? inserted, created: true };
-  }
-
-  const [existing] = await db.select().from(whatsappMessagesTable)
-    .where(eq(whatsappMessagesTable.dedupeKey, dedupeKey)).limit(1);
-  if (existing) {
-    return { ok: true, message: existing, created: false };
-  }
-
-  return { ok: false, reason: "Não foi possível registrar a cobrança manual" };
+    templateModel: options?.templateModel ?? null,
+    customBody: options?.customBody ?? null,
+    senderName: options?.senderName ?? null,
+    processImmediately: options?.processImmediately ?? true,
+    disconnectPolicy: options?.disconnectPolicy ?? "auto",
+  });
 }
 
-/** Puts a failed or skipped message back in the outbox (it is revalidated before sending). */
+/** Puts a failed, not_sent, cancelled, or skipped message back in the outbox (it is revalidated before sending). */
 export async function requeueMessage(workspaceId: string, messageId: string): Promise<{ ok: boolean; reason?: string }> {
   const [message] = await db.select().from(whatsappMessagesTable)
     .where(and(eq(whatsappMessagesTable.id, messageId), eq(whatsappMessagesTable.workspaceId, workspaceId))).limit(1);
   if (!message) return { ok: false, reason: "Mensagem não encontrada" };
-  if (!["failed", "skipped"].includes(message.status)) {
-    return { ok: false, reason: "Somente mensagens com falha ou ignoradas podem ser reenviadas" };
+  if (!["failed", "skipped", "not_sent", "cancelled"].includes(message.status)) {
+    return { ok: false, reason: "Somente mensagens com falha, canceladas ou não enviadas podem ser reenviadas" };
+  }
+  if (message.billingDedupeKey) {
+    const [activeDup] = await db.select({ id: whatsappMessagesTable.id })
+      .from(whatsappMessagesTable)
+      .where(and(
+        eq(whatsappMessagesTable.workspaceId, workspaceId),
+        eq(whatsappMessagesTable.billingDedupeKey, message.billingDedupeKey),
+        inArray(whatsappMessagesTable.status, [...ACTIVE_BILLING_DB_STATUSES]),
+      ))
+      .limit(1);
+    if (activeDup) {
+      return {
+        ok: false,
+        reason: "Já existe uma mensagem enviada ou na fila com a mesma chave de deduplicação hoje",
+      };
+    }
   }
   await db.update(whatsappMessagesTable).set({
     status: "queued",
+    blockReason: null,
     attempts: 0,
     nextAttemptAt: new Date(),
+    providerErrorCode: null,
+    providerErrorMessage: null,
     lastError: null,
+    failedAt: null,
+    cancelledAt: null,
     updatedAt: new Date(),
   }).where(eq(whatsappMessagesTable.id, message.id));
   return { ok: true };
@@ -507,52 +490,12 @@ export async function enqueueMovementAlert(
   }
 }
 
-async function enqueueDailyBilling(): Promise<void> {
-  const { date: today, hour } = saoPauloNow();
-  const settingsRows = await db.select().from(whatsappSettingsTable)
-    .where(eq(whatsappSettingsTable.autoBillingEnabled, true));
-  for (const settings of settingsRows) {
-    if (hour < settings.dailySendHour) continue;
-    const earliestDue = new Date(`${today}T00:00:00Z`);
-    earliestDue.setUTCDate(earliestDue.getUTCDate() - settings.daysAfterDue);
-    const latestDue = new Date(`${today}T00:00:00Z`);
-    latestDue.setUTCDate(latestDue.getUTCDate() + settings.daysBeforeDue + 1);
-    const rows = await db.select({ transaction: financialTransactionsTable, client: clientsTable })
-      .from(financialTransactionsTable)
-      .innerJoin(clientsTable, eq(financialTransactionsTable.clientId, clientsTable.id))
-      .where(and(
-        eq(financialTransactionsTable.workspaceId, settings.workspaceId),
-        eq(financialTransactionsTable.type, "inflow"),
-        eq(financialTransactionsTable.status, "pending"),
-        eq(financialTransactionsTable.pauseBilling, false),
-        isNull(financialTransactionsTable.deletedAt),
-        gte(financialTransactionsTable.dueDate, earliestDue),
-        lte(financialTransactionsTable.dueDate, latestDue),
-        eq(clientsTable.workspaceId, settings.workspaceId),
-        eq(clientsTable.status, "active"),
-        eq(clientsTable.whatsappOptIn, true),
-      ));
-    for (const { transaction, client } of rows) {
-      const recipient = normalizeWhatsAppPhone(client.phone);
-      if (!recipient) continue;
-      const due = dueDay(transaction.dueDate);
-      const daysUntilDue = dayDifference(due, today);
-      let kind: BillingKind | null = null;
-      if (settings.daysBeforeDue > 0 && daysUntilDue === settings.daysBeforeDue) kind = "billing_before";
-      else if (settings.sendOnDueDate && daysUntilDue === 0) kind = "billing_due";
-      else if (settings.daysAfterDue > 0 && daysUntilDue === -settings.daysAfterDue) kind = "billing_overdue";
-      if (!kind) continue;
-      await db.insert(whatsappMessagesTable).values({
-        workspaceId: settings.workspaceId,
-        transactionId: transaction.id,
-        clientId: client.id,
-        dedupeKey: `${settings.workspaceId}:${kind}:${transaction.id}:${due}`,
-        kind,
-        recipient,
-        body: storedBody(composeBilling(kind, transaction, client, settings)),
-      }).onConflictDoNothing();
-    }
-  }
+async function enqueueDailyBilling(): Promise<number> {
+  const results = await runDailyBillingRule({
+    schedulerMode: true,
+    processImmediately: false,
+  });
+  return results.filter((r) => r.queued).length;
 }
 
 async function claimNextMessage(): Promise<typeof whatsappMessagesTable.$inferSelect | null> {
@@ -694,7 +637,9 @@ async function revalidate(message: typeof whatsappMessagesTable.$inferSelect): P
   const record = await loadBillingData(message.workspaceId, message.transactionId);
   if (!record) return { skip: "Parcela removida" };
   const { transaction, client } = record;
+  if (transaction.status === "abonado" || transaction.abonado) return { skip: "Mensalidade abonada por indicação" };
   if (transaction.type !== "inflow" || transaction.status !== "pending") return { skip: "Parcela já paga ou cancelada" };
+  if (message.kind !== "manual_billing" && transaction.pauseBilling) return { skip: "Régua de cobrança pausada nesta parcela" };
   if (!client || client.id !== message.clientId || client.workspaceId !== message.workspaceId ||
     client.status !== "active" || !client.whatsappOptIn) {
     return { skip: "Cliente sem consentimento ativo" };
@@ -721,14 +666,25 @@ async function revalidate(message: typeof whatsappMessagesTable.$inferSelect): P
   return { recipient, body: storedBody(composed), message: composed };
 }
 
-async function deferMessage(message: typeof whatsappMessagesTable.$inferSelect, error: string, delayMs: number, countAttempt: boolean): Promise<void> {
+async function deferMessage(
+  message: typeof whatsappMessagesTable.$inferSelect,
+  error: string,
+  delayMs: number,
+  countAttempt: boolean,
+  providerCode?: string | null,
+): Promise<void> {
   const attempts = message.attempts + (countAttempt ? 1 : 0);
+  const maxAttempts = message.maxAttempts ?? MAX_ATTEMPTS;
+  const now = new Date();
   await db.update(whatsappMessagesTable).set({
-    status: attempts >= MAX_ATTEMPTS ? "failed" : "retry",
+    status: attempts >= maxAttempts ? "failed" : "retry",
     attempts,
     nextAttemptAt: new Date(Date.now() + delayMs),
+    providerErrorCode: providerCode ?? message.providerErrorCode ?? null,
+    providerErrorMessage: error.slice(0, 500),
+    failedAt: countAttempt ? now : message.failedAt,
     lastError: error.slice(0, 500),
-    updatedAt: new Date(),
+    updatedAt: now,
   }).where(eq(whatsappMessagesTable.id, message.id));
 }
 
@@ -750,6 +706,17 @@ async function processNextMessage(): Promise<void> {
       const message = await claimNextMessage();
       if (!message) break;
 
+      if (isBillingMessageRow(message)) {
+        const outcome = await deliverBillingMessage(message, { skipClaimUpdate: true });
+        if (outcome?.blockReason === "whatsapp_desconectado") {
+          break;
+        }
+        if (outcome?.status === "sent" && processed + 1 < MAX_BATCH_PER_TICK) {
+          await new Promise((r) => setTimeout(r, INTER_MESSAGE_DELAY_MS));
+        }
+        continue;
+      }
+
       const valid = await revalidate(message);
       if ("skip" in valid) {
         await markSkipped(message.id, valid.skip);
@@ -759,8 +726,11 @@ async function processNextMessage(): Promise<void> {
       const dailyLimit = workspaceSettings?.dailyMessageLimit ?? MAX_DAILY_MESSAGES_PER_WORKSPACE;
       const [daily] = await db.select({ total: sql<number>`count(*)::int` })
         .from(whatsappMessagesTable)
-        .where(and(eq(whatsappMessagesTable.workspaceId, message.workspaceId), eq(whatsappMessagesTable.status, "sent"),
-          gte(whatsappMessagesTable.sentAt, new Date(Date.now() - 24 * 60 * 60_000))));
+        .where(and(
+          eq(whatsappMessagesTable.workspaceId, message.workspaceId),
+          inArray(whatsappMessagesTable.status, [...SENT_DB_STATUSES]),
+          gte(whatsappMessagesTable.sentAt, new Date(Date.now() - 24 * 60 * 60_000)),
+        ));
       if ((daily?.total ?? 0) >= dailyLimit) {
         await deferMessage(message, "Limite diário de mensagens atingido", 60 * 60_000, false);
         continue;
@@ -781,6 +751,8 @@ async function processNextMessage(): Promise<void> {
           attempts: message.attempts + 1,
           sentAt: new Date(),
           waMessageId: outcome.waMessageId,
+          providerErrorCode: null,
+          providerErrorMessage: null,
           lastError: outcome.fallbackReason ? `Botão de Pix indisponível; enviado como texto (${outcome.fallbackReason})`.slice(0, 500) : null,
           updatedAt: new Date(),
         }).where(eq(whatsappMessagesTable.id, message.id));
@@ -794,12 +766,20 @@ async function processNextMessage(): Promise<void> {
           await new Promise((r) => setTimeout(r, INTER_MESSAGE_DELAY_MS));
         }
       } catch (error) {
-        const reason = error instanceof Error ? error.message : "Falha desconhecida";
-        const disconnected = reason === "WhatsApp não conectado";
-        const backoff = disconnected ? 60_000 : Math.min(60 * 60_000, 60_000 * 2 ** message.attempts);
-        await deferMessage(message, reason, backoff, !disconnected);
-        logger.warn({ workspaceId: message.workspaceId, messageId: message.id, reason }, "WhatsApp send deferred");
-        if (disconnected) break;
+        const classified = classifyWhatsAppProviderError(error);
+        const backoff = classified.isDisconnected ? 60_000 : Math.min(60 * 60_000, 60_000 * 2 ** message.attempts);
+        await deferMessage(
+          message,
+          classified.message,
+          backoff,
+          !classified.isDisconnected || !classified.retryable,
+          classified.code,
+        );
+        logger.warn(
+          { workspaceId: message.workspaceId, messageId: message.id, code: classified.code, reason: classified.message },
+          "WhatsApp send deferred",
+        );
+        if (classified.isDisconnected) break;
       }
     }
   } finally {
@@ -815,9 +795,9 @@ async function scheduleTick(): Promise<void> {
   if (schedulerBusy) return;
   schedulerBusy = true;
   try {
-    await enqueueDailyBilling();
+    const enqueuedBilling = await enqueueDailyBilling();
     const enqueuedLeads = await enqueueDueLeadCadenceMessages();
-    if (enqueuedLeads > 0) {
+    if (enqueuedBilling > 0 || enqueuedLeads > 0) {
       triggerImmediateWorker();
     }
   } finally {

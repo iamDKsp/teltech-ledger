@@ -16,13 +16,17 @@ import {
   usersTable,
   workspaceMembersTable,
   teamMembersTable,
+  indicacoesTable,
 } from "@workspace/db";
-import { and, desc, eq, gte, inArray, isNull, lte } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lte, or } from "drizzle-orm";
 import {
   FinanceDomainError,
+  calculateActiveMrr,
+  calculateReceivablesForecast,
   computeOverdueInfo,
   formatDateISO,
   formatTimestampSaoPaulo,
+  isAbonadoTransaction,
   moneyFields,
   normalizeTxStatusToDb,
   normalizeTxTypeToDb,
@@ -30,6 +34,7 @@ import {
   parseMonthParam,
   todaySaoPauloISO,
 } from "../services/finance-format";
+import { INDICACAO_STATUSES } from "../services/referrals-logic";
 import {
   getMonthlyDre,
   getProductProfitability,
@@ -82,6 +87,8 @@ async function loadFilteredTransactions(workspaceId: string, args: Record<string
     const rawStatus = String(args.status).trim().toLowerCase();
     if (rawStatus === "atrasado" || rawStatus === "overdue") {
       filtered = filtered.filter((r) => computeOverdueInfo(r.transaction, todayISO).atrasado);
+    } else if (rawStatus === "abonado" || rawStatus === "abonada") {
+      filtered = filtered.filter((r) => isAbonadoTransaction(r.transaction));
     } else {
       const dbStatus = normalizeTxStatusToDb(rawStatus);
       filtered = filtered.filter((r) => r.transaction.status === dbStatus);
@@ -144,6 +151,44 @@ async function loadFilteredTransactions(workspaceId: string, args: Record<string
   return { rows: filtered, todayISO };
 }
 
+function formatAuditOrigin(actorType: string | null | undefined): string {
+  switch ((actorType ?? "").toLowerCase()) {
+    case "mcp":
+      return "via Muse";
+    case "ui":
+      return "interface";
+    case "webhook":
+      return "webhook";
+    default:
+      return "sistema";
+  }
+}
+
+function formatAuditEntryMcp(
+  log: typeof financialAuditLogsTable.$inferSelect,
+  userName?: string | null,
+) {
+  const origem = formatAuditOrigin(log.actorType);
+  const ator = userName || (log.actorLabel && log.actorLabel !== "muse" ? log.actorLabel : null) || log.actorLabel || "sistema";
+  return {
+    id: log.id,
+    quando: formatTimestampSaoPaulo(log.createdAt),
+    ator,
+    usuario_id: log.userId ?? null,
+    ator_tipo: log.actorType,
+    origem,
+    ator_exibicao: `${ator} (${origem})`,
+    ferramenta: log.toolName ?? null,
+    acao: log.action,
+    entidade_tipo: log.entityType,
+    entidade_id: log.entityId ?? log.transactionId ?? null,
+    idempotency_key: log.idempotencyKey ?? null,
+    parametros: log.paramsJson ?? null,
+    antes: log.beforeJson ?? null,
+    depois: log.afterJson ?? null,
+  };
+}
+
 export const READ_TOOLS: McpToolDefinition[] = [
   // 1. financeiro_resumo_mes
   {
@@ -190,17 +235,12 @@ export const READ_TOOLS: McpToolDefinition[] = [
         return Boolean(d && d >= period.startDateISO && d <= period.endDateISO);
       });
 
-      const prevRecebimentosTxs = monthTxs.filter((t) => t.type === "inflow" && t.status === "pending");
-      const prevRecebimentosCents = prevRecebimentosTxs.reduce((s, t) => s + t.amount, 0);
-      const prevRecebimentosClientes = new Set(prevRecebimentosTxs.map((t) => t.clientId).filter(Boolean)).size;
-
-      // Overdue RECEIVABLES ONLY
-      const overdueRecTxs = transactions.filter((t) => {
-        if (t.type !== "inflow" || t.status !== "pending") return false;
-        const d = formatDateISO(t.dueDate);
-        return Boolean(d && d < todayISO);
+      const forecast = calculateReceivablesForecast({
+        transactions,
+        periodStartISO: period.startDateISO,
+        periodEndISO: period.endDateISO,
+        todayISO,
       });
-      const overdueRecCents = overdueRecTxs.reduce((s, t) => s + t.amount, 0);
 
       // Overdue payables (separate)
       const overduePayTxs = transactions.filter((t) => {
@@ -213,41 +253,20 @@ export const READ_TOOLS: McpToolDefinition[] = [
       const contasPagarMesTxs = monthTxs.filter((t) => t.type === "outflow" && t.status === "pending");
       const contasPagarMesCents = contasPagarMesTxs.reduce((s, t) => s + t.amount, 0);
 
-      // Contracted MRR
+      // Active MRR (excludes cancelled/inactive clients AND abonado monthly fees in the selected month)
       const activeClients = clients.filter((c) => c.status === "active");
-      const activeClientIds = new Set(activeClients.map((c) => c.id));
-      const activeSaleIds = new Set(sales.filter((s) => s.status === "active" && activeClientIds.has(s.clientId)).map((s) => s.id));
-      const activeSubs = saleItems.filter((i) => activeSaleIds.has(i.saleId) && (i.status === "active" || i.status === "awaiting_start"));
-
       const now = new Date();
-      let contractedMrrCents = 0;
-      for (const item of activeSubs) {
-        if (item.fixedAmount && item.fixedAmount > 0) {
-          contractedMrrCents += item.fixedAmount;
-        } else {
-          const mods = saleModules.filter((m) => m.saleItemId === item.id);
-          const windows = mods.map((m) => ({
-            price: m.price,
-            startDate: new Date(m.startDate),
-            endDate: m.endDate ? new Date(m.endDate) : null,
-          }));
-          contractedMrrCents += subscriptionAmountAt(todayNoonUTC(now), windows, item.fixedAmount);
-        }
-      }
-
-      const monthMrrCents = monthTxs
-        .filter((t) => t.type === "inflow" && (t.isRecurring || t.revenueType === "recurring") && t.status !== "cancelled")
-        .reduce((s, t) => s + t.amount, 0);
-      const mrrCents = contractedMrrCents > 0 ? contractedMrrCents : monthMrrCents;
+      const mrrCalc = calculateActiveMrr({
+        clients,
+        sales,
+        saleItems,
+        saleModules,
+        transactions,
+        periodKey: period.key,
+        now,
+      });
+      const mrrCents = mrrCalc.mrrCents;
       const ticketMedioCents = activeClients.length > 0 ? Math.round(mrrCents / activeClients.length) : 0;
-
-      const contratadoFuturoCents = transactions
-        .filter((t) => {
-          if (t.type !== "inflow" || t.status !== "pending") return false;
-          const d = formatDateISO(t.dueDate);
-          return Boolean(d && d > period.endDateISO);
-        })
-        .reduce((s, t) => s + t.amount, 0);
 
       return {
         mes: period.key,
@@ -271,13 +290,13 @@ export const READ_TOOLS: McpToolDefinition[] = [
           margem_liquida_percentual: dre.netMarginPercent,
         },
         previsao_recebimentos_mes: {
-          ...moneyFields(prevRecebimentosCents),
-          quantidade_faturas: prevRecebimentosTxs.length,
-          quantidade_clientes: prevRecebimentosClientes,
+          ...moneyFields(forecast.previsaoMesCents),
+          quantidade_faturas: forecast.previsaoMesCount,
+          quantidade_clientes: forecast.previsaoMesClientes,
         },
         contas_em_atraso_receber: {
-          ...moneyFields(overdueRecCents),
-          quantidade_faturas: overdueRecTxs.length,
+          ...moneyFields(forecast.inadimplenciaCents),
+          quantidade_faturas: forecast.inadimplenciaCount,
         },
         contas_em_atraso_pagar: {
           ...moneyFields(overduePayCents),
@@ -288,9 +307,13 @@ export const READ_TOOLS: McpToolDefinition[] = [
           quantidade_titulos: contasPagarMesTxs.length,
         },
         mrr: moneyFields(mrrCents),
+        abonos_mes: {
+          ...moneyFields(forecast.abonadoMesCents),
+          quantidade_faturas: forecast.abonadoMesCount,
+        },
         clientes_ativos: activeClients.length,
         ticket_medio: moneyFields(ticketMedioCents),
-        contratado_futuro: moneyFields(contratadoFuturoCents),
+        contratado_futuro: moneyFields(forecast.contratadoFuturoCents),
         das_estimado: {
           aliquota_percentual: Number((settings.taxRatePercent / 100).toFixed(2)),
           ...moneyFields(dre.taxDeductions),
@@ -310,7 +333,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
       type: "object",
       properties: {
         tipo: { type: "string", enum: ["entrada", "saida"] },
-        status: { type: "string", enum: ["pendente", "liquidado", "cancelado", "atrasado"] },
+        status: { type: "string", enum: ["pendente", "liquidado", "cancelado", "atrasado", "abonado"] },
         atrasados: { type: "boolean" },
         vencimento_de: { type: "string", description: "YYYY-MM-DD" },
         vencimento_ate: { type: "string", description: "YYYY-MM-DD" },
@@ -330,13 +353,20 @@ export const READ_TOOLS: McpToolDefinition[] = [
       const { rows, todayISO } = await loadFilteredTransactions(ctx.principal.workspaceId, args);
       const formatted = rows.map((r) => formatTransactionMcp(r, todayISO));
 
-      const entradasCents = rows.filter((r) => r.transaction.type === "inflow").reduce((s, r) => s + r.transaction.amount, 0);
-      const saidasCents = rows.filter((r) => r.transaction.type === "outflow").reduce((s, r) => s + r.transaction.amount, 0);
+      const entradasCents = rows
+        .filter((r) => r.transaction.type === "inflow" && r.transaction.status !== "cancelled" && !isAbonadoTransaction(r.transaction))
+        .reduce((s, r) => s + r.transaction.amount, 0);
+      const saidasCents = rows
+        .filter((r) => r.transaction.type === "outflow" && r.transaction.status !== "cancelled")
+        .reduce((s, r) => s + r.transaction.amount, 0);
       const entradasPagasCents = rows
-        .filter((r) => r.transaction.type === "inflow" && r.transaction.status === "paid")
+        .filter((r) => r.transaction.type === "inflow" && r.transaction.status === "paid" && !isAbonadoTransaction(r.transaction))
         .reduce((s, r) => s + r.transaction.amount, 0);
       const saidasPagasCents = rows
         .filter((r) => r.transaction.type === "outflow" && r.transaction.status === "paid")
+        .reduce((s, r) => s + r.transaction.amount, 0);
+      const abonadasCents = rows
+        .filter((r) => r.transaction.type === "inflow" && isAbonadoTransaction(r.transaction))
         .reduce((s, r) => s + r.transaction.amount, 0);
 
       const page = paginateList(formatted, args.pagina as number | undefined, args.por_pagina as number | undefined);
@@ -350,6 +380,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
           realizado_entradas: moneyFields(entradasPagasCents),
           realizado_saidas: moneyFields(saidasPagasCents),
           realizado_saldo: moneyFields(entradasPagasCents - saidasPagasCents),
+          abonadas: moneyFields(abonadasCents),
         },
       };
     },
@@ -406,17 +437,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
 
       return {
         lancamento: formatTransactionMcp(row, todaySaoPauloISO()),
-        auditoria: logs.map(({ log, userName }) => ({
-          id: log.id,
-          acao: log.action,
-          ator_tipo: log.actorType,
-          ator: log.actorLabel ?? userName ?? "sistema",
-          ferramenta: log.toolName ?? null,
-          parametros: log.paramsJson ?? null,
-          antes: log.beforeJson ?? null,
-          depois: log.afterJson ?? null,
-          quando: formatTimestampSaoPaulo(log.createdAt),
-        })),
+        auditoria: logs.map(({ log, userName }) => formatAuditEntryMcp(log, userName)),
       };
     },
   },
@@ -621,6 +642,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
       ]);
 
       const projMap = new Map(projects.map((p) => [p.id, p]));
+      const clientById = new Map(clients.map((c) => [c.id, c]));
       let filtered = clients;
 
       if (args.status) {
@@ -641,8 +663,8 @@ export const READ_TOOLS: McpToolDefinition[] = [
 
       const items = filtered.map((c) => {
         const cTxs = txs.filter((t) => t.clientId === c.id);
-        const faturadoCents = cTxs.filter((t) => t.status === "paid").reduce((s, t) => s + t.amount, 0);
-        const pending = cTxs.filter((t) => t.status === "pending");
+        const faturadoCents = cTxs.filter((t) => t.status === "paid" && !isAbonadoTransaction(t)).reduce((s, t) => s + t.amount, 0);
+        const pending = cTxs.filter((t) => t.status === "pending" && !isAbonadoTransaction(t));
         const vencidoCents = pending
           .filter((t) => (formatDateISO(t.dueDate) ?? "") < todayISO)
           .reduce((s, t) => s + t.amount, 0);
@@ -653,7 +675,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
           .filter((t) => (formatDateISO(t.dueDate) ?? "") >= todayISO)
           .sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime())[0];
 
-        const cSales = sales.filter((s) => s.clientId === c.id && s.status === "active");
+        const cSales = c.status === "active" ? sales.filter((s) => s.clientId === c.id && s.status === "active") : [];
         const cSaleIds = new Set(cSales.map((s) => s.id));
         const cSubs = saleItems.filter((i) => cSaleIds.has(i.saleId) && i.kind === "subscription" && i.status === "active");
         let mrrCents = 0;
@@ -665,6 +687,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
         }
 
         const proj = c.projectId ? projMap.get(c.projectId) : null;
+        const referrer = c.indicadoPorClienteId ? clientById.get(c.indicadoPorClienteId) : null;
         return {
           id: c.id,
           nome: c.name,
@@ -673,6 +696,8 @@ export const READ_TOOLS: McpToolDefinition[] = [
           whatsapp: c.phone ?? null,
           status: c.status,
           autoriza_whatsapp: Boolean(c.whatsappOptIn),
+          indicado_por_cliente_id: c.indicadoPorClienteId ?? null,
+          indicado_por: referrer ? { id: referrer.id, nome: referrer.name } : null,
           produto: proj ? { id: proj.id, nome: proj.name, slug: normalizeSlug(proj.name) } : null,
           mrr: moneyFields(mrrCents),
           total_faturado: moneyFields(faturadoCents),
@@ -690,7 +715,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
   {
     name: "cliente_obter",
     description:
-      "Retorna a ficha completa de um cliente com contratos, MRR, total faturado, em aberto VENCIDO e FUTURO separados, próximo vencimento e histórico de pagamentos.",
+      "Retorna a ficha completa de um cliente com contratos, MRR, total faturado, em aberto VENCIDO e FUTURO separados, próximo vencimento, histórico de pagamentos e programa de indicações (quem indicou, clientes indicados e abonos pendentes/aplicados).",
     requiredScope: "financeiro:ler",
     isWrite: false,
     inputSchema: {
@@ -705,7 +730,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
       const client = await verifyClientExists(wsId, String(args.id ?? ""));
       const todayISO = todaySaoPauloISO();
 
-      const [txs, sales, legacyContracts, projects, users] = await Promise.all([
+      const [txs, sales, legacyContracts, projects, users, relatedIndicacoes, allClients] = await Promise.all([
         db
           .select()
           .from(financialTransactionsTable)
@@ -722,12 +747,47 @@ export const READ_TOOLS: McpToolDefinition[] = [
         db.select().from(clientContractsTable).where(and(eq(clientContractsTable.workspaceId, wsId), eq(clientContractsTable.clientId, client.id))),
         db.select().from(projectsTable).where(eq(projectsTable.workspaceId, wsId)),
         db.select({ id: usersTable.id, name: usersTable.name }).from(usersTable),
+        db
+          .select()
+          .from(indicacoesTable)
+          .where(
+            and(
+              eq(indicacoesTable.workspaceId, wsId),
+              or(
+                eq(indicacoesTable.clienteIndicadorId, client.id),
+                eq(indicacoesTable.clienteIndicadoId, client.id),
+              ),
+            ),
+          )
+          .orderBy(desc(indicacoesTable.createdAt)),
+        db
+          .select({ id: clientsTable.id, name: clientsTable.name, status: clientsTable.status })
+          .from(clientsTable)
+          .where(eq(clientsTable.workspaceId, wsId)),
       ]);
 
       const saleIds = sales.map((s) => s.id);
       const saleItems = saleIds.length
         ? await db.select().from(saleItemsTable).where(inArray(saleItemsTable.saleId, saleIds))
         : [];
+      const entityAuditIds = Array.from(
+        new Set([client.id, ...saleIds, ...saleItems.map((si) => si.id), ...legacyContracts.map((lc) => lc.id)]),
+      );
+      const clientAuditLogs = await db
+        .select({
+          log: financialAuditLogsTable,
+          userName: usersTable.name,
+        })
+        .from(financialAuditLogsTable)
+        .leftJoin(usersTable, eq(financialAuditLogsTable.userId, usersTable.id))
+        .where(
+          and(
+            eq(financialAuditLogsTable.workspaceId, wsId),
+            inArray(financialAuditLogsTable.entityId, entityAuditIds),
+          ),
+        )
+        .orderBy(desc(financialAuditLogsTable.createdAt))
+        .limit(50);
       const saleModules = saleIds.length
         ? await db
             .select({
@@ -741,9 +801,12 @@ export const READ_TOOLS: McpToolDefinition[] = [
 
       const proj = client.projectId ? projects.find((p) => p.id === client.projectId) : null;
       const resp = client.responsibleUserId ? users.find((u) => u.id === client.responsibleUserId) : null;
+      const clientMap = new Map(allClients.map((c) => [c.id, c]));
+      const txMap = new Map(txs.map((t) => [t.id, t]));
 
-      const paidTxs = txs.filter((t) => t.status === "paid");
-      const pendingTxs = txs.filter((t) => t.status === "pending");
+      const paidTxs = txs.filter((t) => t.status === "paid" && !isAbonadoTransaction(t));
+      const pendingTxs = txs.filter((t) => t.status === "pending" && !isAbonadoTransaction(t));
+      const abonadoTxs = txs.filter((t) => isAbonadoTransaction(t));
       const overdueTxs = pendingTxs.filter((t) => (formatDateISO(t.dueDate) ?? "") < todayISO);
       const futureTxs = pendingTxs.filter((t) => (formatDateISO(t.dueDate) ?? "") >= todayISO);
       const nextDue = [...futureTxs].sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime())[0];
@@ -758,7 +821,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
             endDate: m.row.endDate ? new Date(m.row.endDate) : null,
           }));
           const monthly = item.kind === "subscription" ? subscriptionAmountAt(todayNoonUTC(), windows, item.fixedAmount) : 0;
-          if (sale.status === "active" && item.status === "active") mrrCents += monthly;
+          if (client.status === "active" && sale.status === "active" && item.status === "active") mrrCents += monthly;
           return {
             id: item.id,
             tipo: item.kind,
@@ -782,7 +845,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
       });
 
       for (const lc of legacyContracts) {
-        if (lc.status === "active" && mrrCents === 0) mrrCents += lc.monthlyAmount;
+        if (client.status === "active" && lc.status === "active" && mrrCents === 0) mrrCents += lc.monthlyAmount;
         contratos.push({
           id: lc.id,
           origem: "contrato_legado",
@@ -805,6 +868,50 @@ export const READ_TOOLS: McpToolDefinition[] = [
         });
       }
 
+      // Build referral view: who referred this client, who they referred, and pending/applied abonos
+      const receivedInd =
+        relatedIndicacoes.find((i) => i.clienteIndicadoId === client.id && i.status !== "cancelada") ??
+        relatedIndicacoes.find((i) => i.clienteIndicadoId === client.id) ??
+        null;
+      const referrerId = receivedInd?.clienteIndicadorId ?? client.indicadoPorClienteId ?? null;
+      const referrerObj = referrerId ? clientMap.get(referrerId) ?? null : null;
+
+      const madeInds = relatedIndicacoes.filter((i) => i.clienteIndicadorId === client.id);
+      const formatMade = (ind: typeof indicacoesTable.$inferSelect) => {
+        const indicated = clientMap.get(ind.clienteIndicadoId);
+        const abTx = ind.lancamentoAbonadoId ? txMap.get(ind.lancamentoAbonadoId) ?? null : null;
+        return {
+          indicacao_id: ind.id,
+          cliente_indicado: indicated
+            ? { id: indicated.id, nome: indicated.name, status: indicated.status }
+            : { id: ind.clienteIndicadoId, nome: null, status: null },
+          venda_indicado_id: ind.vendaIndicadoId ?? null,
+          status: ind.status,
+          valor_abono: ind.valorAbonoCentavos != null ? moneyFields(ind.valorAbonoCentavos) : null,
+          valor_abono_centavos: ind.valorAbonoCentavos ?? null,
+          primeiro_pagamento_em: formatTimestampSaoPaulo(ind.primeiroPagamentoEm),
+          abono_aplicado_em: formatTimestampSaoPaulo(ind.abonoAplicadoEm),
+          mensalidade_abonada: abTx
+            ? {
+                id: abTx.id,
+                descricao: abTx.description,
+                vencimento: formatDateISO(abTx.dueDate),
+                competencia: abTx.referenceMonth ?? null,
+                ...moneyFields(abTx.amount),
+                status: "abonado",
+                motivo_abono: abTx.motivoAbono ?? null,
+                regua_whatsapp_pausada: Boolean(abTx.pauseBilling),
+              }
+            : null,
+          motivo_cancelamento: ind.motivoCancelamento ?? null,
+          criado_em: formatTimestampSaoPaulo(ind.createdAt),
+        };
+      };
+
+      const clientesIndicados = madeInds.map(formatMade);
+      const abonosPendentes = clientesIndicados.filter((i) => i.status === "abono_gerado");
+      const abonosAplicados = clientesIndicados.filter((i) => i.status === "abono_aplicado");
+
       return {
         ficha: {
           id: client.id,
@@ -816,7 +923,33 @@ export const READ_TOOLS: McpToolDefinition[] = [
           produto: proj ? { id: proj.id, nome: proj.name, slug: normalizeSlug(proj.name) } : null,
           status: client.status,
           autoriza_whatsapp: Boolean(client.whatsappOptIn),
+          indicado_por_cliente_id: referrerId,
+          indicado_por: referrerObj ? { id: referrerObj.id, nome: referrerObj.name, status: referrerObj.status } : null,
           observacoes: client.notes ?? null,
+        },
+        indicacoes: {
+          indicado_por: referrerObj
+            ? {
+                id: referrerObj.id,
+                nome: referrerObj.name,
+                status_cliente: referrerObj.status,
+                indicacao_id: receivedInd?.id ?? null,
+                status_indicacao: receivedInd?.status ?? null,
+                primeiro_pagamento_em: formatTimestampSaoPaulo(receivedInd?.primeiroPagamentoEm),
+              }
+            : null,
+          clientes_indicados: clientesIndicados,
+          abonos_pendentes: abonosPendentes,
+          abonos_aplicados: abonosAplicados,
+          resumo: {
+            total_indicacoes_feitas: clientesIndicados.length,
+            aguardando_primeiro_pagamento: clientesIndicados.filter((i) => i.status === "aguardando_primeiro_pagamento").length,
+            abonos_pendentes_quantidade: abonosPendentes.length,
+            abonos_pendentes_valor: moneyFields(abonosPendentes.reduce((s, i) => s + (i.valor_abono_centavos ?? 0), 0)),
+            abonos_aplicados_quantidade: abonosAplicados.length,
+            abonos_aplicados_valor: moneyFields(abonosAplicados.reduce((s, i) => s + (i.valor_abono_centavos ?? 0), 0)),
+            canceladas: clientesIndicados.filter((i) => i.status === "cancelada").length,
+          },
         },
         contratos,
         mrr: moneyFields(mrrCents),
@@ -832,6 +965,17 @@ export const READ_TOOLS: McpToolDefinition[] = [
         proximo_vencimento: nextDue
           ? { id: nextDue.id, data: formatDateISO(nextDue.dueDate), ...moneyFields(nextDue.amount), descricao: nextDue.description }
           : null,
+        mensalidades_abonadas: abonadoTxs.map((t) => ({
+          id: t.id,
+          descricao: t.description,
+          ...moneyFields(t.amount),
+          vencimento: formatDateISO(t.dueDate),
+          competencia: t.referenceMonth ?? null,
+          indicacao_id: t.indicacaoId ?? null,
+          motivo_abono: t.motivoAbono ?? null,
+          abonado_em: formatTimestampSaoPaulo(t.abonadoEm),
+          regua_whatsapp_pausada: Boolean(t.pauseBilling),
+        })),
         historico_pagamentos: paidTxs.slice(0, 15).map((t) => ({
           id: t.id,
           descricao: t.description,
@@ -839,6 +983,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
           vencimento: formatDateISO(t.dueDate),
           pago_em: formatTimestampSaoPaulo(t.paidAt),
         })),
+        historico_alteracoes: clientAuditLogs.map(({ log, userName }) => formatAuditEntryMcp(log, userName)),
       };
     },
   },
@@ -865,7 +1010,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
       const todayISO = todaySaoPauloISO();
       const resolvedProj = args.produto ? await resolveProjectId(wsId, args.produto) : null;
 
-      const [sales, items, mods, txs, clients, projects] = await Promise.all([
+      const [sales, items, mods, txs, clients, projects, contractAuditRows] = await Promise.all([
         db.select().from(clientSalesTable).where(eq(clientSalesTable.workspaceId, wsId)).orderBy(desc(clientSalesTable.createdAt)),
         db.select().from(saleItemsTable).where(eq(saleItemsTable.workspaceId, wsId)),
         db.select().from(saleModulesTable).where(eq(saleModulesTable.workspaceId, wsId)),
@@ -875,6 +1020,21 @@ export const READ_TOOLS: McpToolDefinition[] = [
           .where(and(eq(financialTransactionsTable.workspaceId, wsId), isNull(financialTransactionsTable.deletedAt))),
         db.select().from(clientsTable).where(eq(clientsTable.workspaceId, wsId)),
         db.select().from(projectsTable).where(eq(projectsTable.workspaceId, wsId)),
+        db
+          .select({
+            log: financialAuditLogsTable,
+            userName: usersTable.name,
+          })
+          .from(financialAuditLogsTable)
+          .leftJoin(usersTable, eq(financialAuditLogsTable.userId, usersTable.id))
+          .where(
+            and(
+              eq(financialAuditLogsTable.workspaceId, wsId),
+              inArray(financialAuditLogsTable.entityType, ["sale", "sale_item", "client_contract"]),
+            ),
+          )
+          .orderBy(desc(financialAuditLogsTable.createdAt))
+          .limit(300),
       ]);
 
       const clientMap = new Map(clients.map((c) => [c.id, c]));
@@ -897,8 +1057,9 @@ export const READ_TOOLS: McpToolDefinition[] = [
         const monthlyCents = subItem ? subscriptionAmountAt(todayNoonUTC(), subMods, subItem.fixedAmount) : 0;
 
         const saleTxs = txs.filter((t) => t.saleId === sale.id);
-        const pagas = saleTxs.filter((t) => t.status === "paid");
-        const pendentes = saleTxs.filter((t) => t.status === "pending");
+        const pagas = saleTxs.filter((t) => t.status === "paid" && !isAbonadoTransaction(t));
+        const pendentes = saleTxs.filter((t) => t.status === "pending" && !isAbonadoTransaction(t));
+        const abonadas = saleTxs.filter((t) => isAbonadoTransaction(t));
         const vencidas = pendentes.filter((t) => (formatDateISO(t.dueDate) ?? "") < todayISO);
 
         const client = clientMap.get(sale.clientId);
@@ -921,10 +1082,16 @@ export const READ_TOOLS: McpToolDefinition[] = [
             pagas: pagas.length,
             pendentes: pendentes.length,
             vencidas: vencidas.length,
+            abonadas: abonadas.length,
             valor_pago: moneyFields(pagas.reduce((s, t) => s + t.amount, 0)),
             valor_pendente: moneyFields(pendentes.reduce((s, t) => s + t.amount, 0)),
             valor_vencido: moneyFields(vencidas.reduce((s, t) => s + t.amount, 0)),
+            valor_abonado: moneyFields(abonadas.reduce((s, t) => s + t.amount, 0)),
           },
+          historico_alteracoes: contractAuditRows
+            .filter(({ log }) => log.entityId === sale.id || sItems.some((si) => si.id === log.entityId))
+            .slice(0, 10)
+            .map(({ log, userName }) => formatAuditEntryMcp(log, userName)),
         };
       });
 
@@ -955,7 +1122,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
       ]);
 
       const activeIds = new Set(accounts.map((a) => a.id));
-      const orphans = txs.filter((t) => t.status !== "cancelled" && (!t.accountId || !activeIds.has(t.accountId)));
+      const orphans = txs.filter((t) => t.status !== "cancelled" && t.status !== "abonado" && (!t.accountId || !activeIds.has(t.accountId)));
       const orphansPaid = orphans.filter((t) => t.status === "paid");
 
       return {
@@ -1071,7 +1238,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
         let saiPrev = 0;
 
         for (const t of txs) {
-          if (t.status === "cancelled") continue;
+          if (t.status === "cancelled" || isAbonadoTransaction(t)) continue;
           if (t.status === "paid") {
             const paidKey = t.paidAt ? formatTimestampSaoPaulo(t.paidAt)?.slice(0, 7) : formatDateISO(t.dueDate)?.slice(0, 7);
             if (paidKey === key) {
@@ -1448,7 +1615,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
       type: "object",
       properties: {
         tipo: { type: "string", enum: ["entrada", "saida"] },
-        status: { type: "string", enum: ["pendente", "liquidado", "cancelado", "atrasado"] },
+        status: { type: "string", enum: ["pendente", "liquidado", "cancelado", "atrasado", "abonado"] },
         atrasados: { type: "boolean" },
         vencimento_de: { type: "string" },
         vencimento_ate: { type: "string" },
@@ -1558,33 +1725,20 @@ export const READ_TOOLS: McpToolDefinition[] = [
         filtered = filtered.filter((r) => (r.log.toolName ?? "").toLowerCase().includes(f) || r.log.action.toLowerCase().includes(f));
       }
       if (args.ator) {
-        const a = String(args.ator).toLowerCase();
-        filtered = filtered.filter(
-          (r) =>
-            (r.log.actorLabel ?? "").toLowerCase().includes(a) ||
-            (r.userName ?? "").toLowerCase().includes(a) ||
-            r.log.actorType.toLowerCase().includes(a),
-        );
+        const a = String(args.ator).trim().toLowerCase();
+        const aSlug = normalizeSlug(a);
+        filtered = filtered.filter((r) => {
+          const origem = formatAuditOrigin(r.log.actorType).toLowerCase();
+          const fields = [r.userName ?? "", r.log.actorLabel ?? "", r.log.actorType ?? "", origem];
+          return fields.some((f) => f.toLowerCase().includes(a) || (aSlug && normalizeSlug(f).includes(aSlug)));
+        });
       }
       if (args.entidade_id) {
         const eid = String(args.entidade_id);
         filtered = filtered.filter((r) => r.log.entityId === eid || r.log.transactionId === eid);
       }
 
-      const items = filtered.map(({ log, userName }) => ({
-        id: log.id,
-        quando: formatTimestampSaoPaulo(log.createdAt),
-        ator_tipo: log.actorType,
-        ator: log.actorLabel ?? userName ?? "sistema",
-        ferramenta: log.toolName ?? null,
-        acao: log.action,
-        entidade_tipo: log.entityType,
-        entidade_id: log.entityId ?? log.transactionId ?? null,
-        idempotency_key: log.idempotencyKey ?? null,
-        parametros: log.paramsJson ?? null,
-        antes: log.beforeJson ?? null,
-        depois: log.afterJson ?? null,
-      }));
+      const items = filtered.map(({ log, userName }) => formatAuditEntryMcp(log, userName));
 
       return paginateList(items, args.pagina as number | undefined, args.por_pagina as number | undefined);
     },
@@ -1687,6 +1841,159 @@ export const READ_TOOLS: McpToolDefinition[] = [
         mes: period.key,
         total: socios.length,
         socios,
+      };
+    },
+  },
+
+  // 21. indicacoes_listar
+  {
+    name: "indicacoes_listar",
+    description:
+      "Lista indicações de clientes com filtro por status, indicador e indicado, mostrando valor do abono, status, datas e dados da mensalidade abonada.",
+    requiredScope: "financeiro:ler",
+    isWrite: false,
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: {
+          type: "string",
+          enum: [...INDICACAO_STATUSES],
+          description: "Filtra por status: aguardando_primeiro_pagamento, abono_gerado, abono_aplicado ou cancelada.",
+        },
+        indicador: {
+          type: "string",
+          description: "UUID ou nome (parcial) do cliente indicador.",
+        },
+        indicador_id: {
+          type: "string",
+          description: "UUID exato do cliente indicador (alias de indicador).",
+        },
+        indicado: {
+          type: "string",
+          description: "UUID ou nome (parcial) do cliente indicado.",
+        },
+        indicado_id: {
+          type: "string",
+          description: "UUID exato do cliente indicado (alias de indicado).",
+        },
+        pagina: { type: "integer", minimum: 1, default: 1 },
+        por_pagina: { type: "integer", minimum: 1, maximum: 100, default: 20 },
+      },
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+
+      if (args.status !== undefined && args.status !== null && String(args.status).trim() !== "") {
+        const s = String(args.status).trim();
+        if (!(INDICACAO_STATUSES as readonly string[]).includes(s)) {
+          throw new FinanceDomainError("validacao", `status inválido: "${s}".`, {
+            permitidos: INDICACAO_STATUSES,
+          });
+        }
+      }
+
+      const [rows, clients, txs] = await Promise.all([
+        db
+          .select()
+          .from(indicacoesTable)
+          .where(eq(indicacoesTable.workspaceId, wsId))
+          .orderBy(desc(indicacoesTable.createdAt)),
+        db
+          .select({ id: clientsTable.id, name: clientsTable.name, status: clientsTable.status })
+          .from(clientsTable)
+          .where(eq(clientsTable.workspaceId, wsId)),
+        db
+          .select()
+          .from(financialTransactionsTable)
+          .where(and(eq(financialTransactionsTable.workspaceId, wsId), isNull(financialTransactionsTable.deletedAt))),
+      ]);
+
+      const clientMap = new Map(clients.map((c) => [c.id, c]));
+      const txMap = new Map(txs.map((t) => [t.id, t]));
+
+      const filterStatus = typeof args.status === "string" && args.status.trim() ? args.status.trim() : null;
+      const filterIndicador = String(args.indicador_id ?? args.indicador ?? "").trim();
+      const filterIndicado = String(args.indicado_id ?? args.indicado ?? "").trim();
+
+      let filtered = rows;
+      if (filterStatus) {
+        filtered = filtered.filter((r) => r.status === filterStatus);
+      }
+      if (filterIndicador) {
+        if (isUuid(filterIndicador)) {
+          filtered = filtered.filter((r) => r.clienteIndicadorId === filterIndicador);
+        } else {
+          const q = filterIndicador.toLowerCase();
+          filtered = filtered.filter((r) => (clientMap.get(r.clienteIndicadorId)?.name ?? "").toLowerCase().includes(q));
+        }
+      }
+      if (filterIndicado) {
+        if (isUuid(filterIndicado)) {
+          filtered = filtered.filter((r) => r.clienteIndicadoId === filterIndicado);
+        } else {
+          const q = filterIndicado.toLowerCase();
+          filtered = filtered.filter((r) => (clientMap.get(r.clienteIndicadoId)?.name ?? "").toLowerCase().includes(q));
+        }
+      }
+
+      const formatted = filtered.map((r) => {
+        const indicador = clientMap.get(r.clienteIndicadorId);
+        const indicado = clientMap.get(r.clienteIndicadoId);
+        const abonadoTx = r.lancamentoAbonadoId ? txMap.get(r.lancamentoAbonadoId) ?? null : null;
+        return {
+          id: r.id,
+          status: r.status,
+          indicador: indicador
+            ? { id: indicador.id, nome: indicador.name, status: indicador.status }
+            : { id: r.clienteIndicadorId, nome: null, status: null },
+          indicado: indicado
+            ? { id: indicado.id, nome: indicado.name, status: indicado.status }
+            : { id: r.clienteIndicadoId, nome: null, status: null },
+          venda_indicado_id: r.vendaIndicadoId ?? null,
+          valor_abono: r.valorAbonoCentavos != null ? moneyFields(r.valorAbonoCentavos) : null,
+          valor_abono_centavos: r.valorAbonoCentavos ?? null,
+          lancamento_primeiro_pagamento_id: r.lancamentoPrimeiroPagamentoId ?? null,
+          primeiro_pagamento_em: formatTimestampSaoPaulo(r.primeiroPagamentoEm),
+          abono_aplicado_em: formatTimestampSaoPaulo(r.abonoAplicadoEm),
+          mensalidade_abonada: abonadoTx
+            ? {
+                id: abonadoTx.id,
+                descricao: abonadoTx.description,
+                vencimento: formatDateISO(abonadoTx.dueDate),
+                competencia: abonadoTx.referenceMonth ?? null,
+                ...moneyFields(abonadoTx.amount),
+                status: "abonado",
+                motivo_abono: abonadoTx.motivoAbono ?? null,
+                regua_whatsapp_pausada: Boolean(abonadoTx.pauseBilling),
+              }
+            : null,
+          motivo_cancelamento: r.motivoCancelamento ?? null,
+          observacoes: r.observacoes ?? null,
+          criado_em: formatTimestampSaoPaulo(r.createdAt),
+          atualizado_em: formatTimestampSaoPaulo(r.updatedAt),
+        };
+      });
+
+      const page = paginateList(formatted, args.pagina as number | undefined, args.por_pagina as number | undefined);
+      const abonosPendentesCents = filtered
+        .filter((r) => r.status === "abono_gerado")
+        .reduce((s, r) => s + (r.valorAbonoCentavos ?? 0), 0);
+      const abonosAplicadosCents = filtered
+        .filter((r) => r.status === "abono_aplicado")
+        .reduce((s, r) => s + (r.valorAbonoCentavos ?? 0), 0);
+
+      return {
+        itens: page.itens,
+        paginacao: page.paginacao,
+        resumo: {
+          total: filtered.length,
+          aguardando_primeiro_pagamento: filtered.filter((r) => r.status === "aguardando_primeiro_pagamento").length,
+          abono_gerado: filtered.filter((r) => r.status === "abono_gerado").length,
+          abono_aplicado: filtered.filter((r) => r.status === "abono_aplicado").length,
+          cancelada: filtered.filter((r) => r.status === "cancelada").length,
+          valor_abonos_pendentes: moneyFields(abonosPendentesCents),
+          valor_abonos_aplicados: moneyFields(abonosAplicadosCents),
+        },
       };
     },
   },

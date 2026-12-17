@@ -4,6 +4,11 @@ import {
 } from "@workspace/db";
 import { and, eq, gte, isNull, sql } from "drizzle-orm";
 import { enqueuePaymentReceipt, triggerImmediateWorker } from "./whatsapp-automation";
+import {
+  applyPendingReferralCreditsForClientInTx,
+  processReferralOnPaymentInTx,
+  revertReferralOnPaymentReversalInTx,
+} from "./referrals-domain";
 import { enqueueDueLeadCadenceMessages, markMatchingLeadsConverted, upsertDemoLeadFromWebhook } from "./lead-cadence";
 import { parseDay } from "./sales-schedule";
 import { ClientPhotoFiles, validatePhotoUrl, type PhotoStorageOptions } from "./client-photo";
@@ -334,7 +339,34 @@ class WebhookSync {
       version: data.version, beforeStatus: existing?.status ?? null, status: record.status,
       beforeAmount: existing?.amount ?? null, amount: record.amount, paidBalanceDelta: paidBalanceDelta(existing, record),
     });
-    if (existing?.status !== "paid" && record.status === "paid") await enqueuePaymentReceipt(this.tx, this.config.workspaceId, record);
+    const webhookActor = {
+      actorType: "webhook" as const,
+      actorLabel: this.config.source,
+      userId: null,
+      toolName: "webhook_invoice_upsert",
+    };
+    if (existing?.status !== "paid" && record.status === "paid") {
+      await processReferralOnPaymentInTx(this.tx, {
+        workspaceId: this.config.workspaceId,
+        transaction: record,
+        isPartial: false,
+        actor: webhookActor,
+      });
+      await enqueuePaymentReceipt(this.tx, this.config.workspaceId, record);
+    } else if (existing?.status === "paid" && record.status !== "paid") {
+      await revertReferralOnPaymentReversalInTx(this.tx, {
+        workspaceId: this.config.workspaceId,
+        transaction: existing,
+        reason: `Estorno/alteração de status via webhook (${this.config.source})`,
+        actor: webhookActor,
+      });
+    } else if (!existing && record.status === "pending" && record.clientId) {
+      await applyPendingReferralCreditsForClientInTx(this.tx, {
+        workspaceId: this.config.workspaceId,
+        referrerClientId: record.clientId,
+        actor: webhookActor,
+      });
+    }
     return { id: record.id, outcome: "applied" as const };
   }
 }

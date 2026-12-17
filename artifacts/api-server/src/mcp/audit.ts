@@ -1,7 +1,8 @@
-import { db, mcpAuditLogsTable } from "@workspace/db";
-import { and, desc, eq, gte, lte, sql } from "drizzle-orm";
-import { formatTimestampSaoPaulo, parsePagination } from "../services/finance-format";
+import { db, mcpAuditLogsTable, usersTable } from "@workspace/db";
+import { and, desc, eq, gte, lte } from "drizzle-orm";
+import { formatTimestampSaoPaulo, paginateList } from "../services/finance-format";
 import { logger } from "../lib/logger";
+import { normalizeSlug } from "./helpers";
 import type { McpAuditEntry, McpAuditStore } from "./types";
 
 const SENSITIVE_KEY_RE =
@@ -123,42 +124,47 @@ export async function listMcpAuditLogs(
     por_pagina?: unknown;
   } = {},
 ) {
-  const { page, perPage, offset } = parsePagination(filters.pagina, filters.por_pagina);
   const conds = [eq(mcpAuditLogsTable.workspaceId, workspaceId)];
   if (filters.module) conds.push(eq(mcpAuditLogsTable.module, filters.module));
   if (filters.toolName) conds.push(eq(mcpAuditLogsTable.toolName, filters.toolName));
-  if (filters.actorLabel) conds.push(eq(mcpAuditLogsTable.actorLabel, filters.actorLabel));
   if (filters.status) conds.push(eq(mcpAuditLogsTable.status, filters.status));
   if (filters.from) conds.push(gte(mcpAuditLogsTable.createdAt, filters.from));
   if (filters.to) conds.push(lte(mcpAuditLogsTable.createdAt, filters.to));
 
-  const whereClause = and(...conds);
-  const [countRow] = await db
-    .select({ count: sql<number>`count(*)::int` })
-    .from(mcpAuditLogsTable)
-    .where(whereClause);
-
   const rows = await db
-    .select()
+    .select({
+      log: mcpAuditLogsTable,
+      userName: usersTable.name,
+      userEmail: usersTable.email,
+    })
     .from(mcpAuditLogsTable)
-    .where(whereClause)
+    .leftJoin(usersTable, eq(mcpAuditLogsTable.userId, usersTable.id))
+    .where(and(...conds))
     .orderBy(desc(mcpAuditLogsTable.createdAt))
-    .limit(perPage)
-    .offset(offset);
+    .limit(500);
 
-  const total = countRow?.count ?? 0;
-  return {
-    paginacao: {
-      pagina: page,
-      por_pagina: perPage,
-      total,
-      total_paginas: Math.max(1, Math.ceil(total / perPage)),
-    },
-    registros: rows.map((r) => ({
+  let filtered = rows;
+  if (filters.actorLabel && filters.actorLabel.trim()) {
+    const targetSlug = normalizeSlug(filters.actorLabel.trim());
+    const targetLower = filters.actorLabel.trim().toLowerCase();
+    filtered = filtered.filter((r) => {
+      const candidates = [r.userName ?? "", r.userEmail ?? "", r.log.actorLabel ?? ""];
+      return candidates.some(
+        (c) => c.toLowerCase().includes(targetLower) || (targetSlug && normalizeSlug(c).includes(targetSlug)),
+      );
+    });
+  }
+
+  const mapped = filtered.map(({ log: r, userName, userEmail }) => {
+    const atorNome = userName ?? r.actorLabel ?? "muse";
+    return {
       id: r.id,
       modulo: r.module,
       ferramenta: r.toolName,
-      ator: r.actorLabel,
+      ator: atorNome,
+      origem: "via Muse",
+      ator_exibicao: `${atorNome} (via Muse)`,
+      usuario_email: userEmail ?? null,
       chave_id: r.keyId,
       usuario_id: r.userId,
       nivel_risco: r.riskTier,
@@ -171,6 +177,12 @@ export async function listMcpAuditLogs(
       parametros: r.paramsJson,
       resumo_resultado: r.resultSummaryJson,
       criado_em: formatTimestampSaoPaulo(r.createdAt),
-    })),
+    };
+  });
+
+  const paged = paginateList(mapped, filters.pagina as number | undefined, filters.por_pagina as number | undefined);
+  return {
+    paginacao: paged.paginacao,
+    registros: paged.itens,
   };
 }

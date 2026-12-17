@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import {
   AlertCircle,
   BellRing,
+  CheckCheck,
   CheckCircle2,
   ChevronDown,
   CircleSlash,
@@ -14,6 +15,7 @@ import {
   RefreshCw,
   RotateCw,
   Send,
+  XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
 import { API } from "@/lib/api";
@@ -33,24 +35,54 @@ const kindInfo: Record<string, { label: string; icon: typeof Send }> = {
   test_message: { label: "Mensagem de teste", icon: FlaskConical },
 };
 
-type StatusKey = "sent" | "queued" | "processing" | "retry" | "failed" | "skipped";
+type StatusKey =
+  | "sent"
+  | "delivered"
+  | "read"
+  | "queued"
+  | "processing"
+  | "retry"
+  | "failed"
+  | "cancelled"
+  | "not_sent"
+  | "skipped";
+
+const originLabel: Record<string, string> = {
+  regua_automatica: "Régua automática",
+  manual_ui: "Interface",
+  mcp: "MCP",
+};
+
+const blockReasonLabel: Record<string, string> = {
+  regua_pausada: "Régua pausada",
+  cliente_sem_autorizacao: "Sem autorização WhatsApp",
+  cliente_inativo: "Cliente inativo",
+  lancamento_liquidado: "Lançamento liquidado",
+  lancamento_abonado: "Lançamento abonado",
+  duplicada_barrada: "Duplicada barrada",
+  whatsapp_desconectado: "WhatsApp desconectado",
+};
 
 const statusInfo: Record<StatusKey, { label: string; tone: "success" | "primary" | "danger" | "muted" | "warning"; icon: typeof Send; tip: string }> = {
-  sent: { label: "Enviada", tone: "success", icon: CheckCircle2, tip: "Entregue ao WhatsApp." },
-  queued: { label: "Na fila", tone: "primary", icon: Hourglass, tip: "Aguardando a vez de ser enviada (menos de 1 minuto)." },
+  sent: { label: "Enviada", tone: "success", icon: CheckCircle2, tip: "Enviada ao WhatsApp." },
+  delivered: { label: "Entregue", tone: "success", icon: CheckCheck, tip: "Entregue no aparelho do cliente." },
+  read: { label: "Lida", tone: "success", icon: CheckCheck, tip: "Lida pelo destinatário." },
+  queued: { label: "Na fila", tone: "primary", icon: Hourglass, tip: "Aguardando a vez de ser enviada." },
   processing: { label: "Enviando", tone: "primary", icon: Loader2, tip: "Sendo enviada agora." },
   retry: { label: "Tentando de novo", tone: "warning", icon: RotateCw, tip: "Houve uma falha temporária; o sistema tenta novamente sozinho." },
-  failed: { label: "Falhou", tone: "danger", icon: AlertCircle, tip: "Todas as tentativas falharam. Veja o motivo e reenvie." },
-  skipped: { label: "Ignorada", tone: "muted", icon: CircleSlash, tip: "Não foi enviada de propósito (ex.: parcela já paga ou cliente sem autorização)." },
+  failed: { label: "Erro", tone: "danger", icon: AlertCircle, tip: "Falha no provedor após as tentativas configuradas. Veja o código e reenvie." },
+  cancelled: { label: "Cancelada", tone: "muted", icon: XCircle, tip: "Cancelada antes do envio (ex.: parcela liquidada ou cliente revogou autorização)." },
+  not_sent: { label: "Não enviada", tone: "muted", icon: CircleSlash, tip: "Barrada pela regra de cobrança (veja o motivo registrado)." },
+  skipped: { label: "Não enviada", tone: "muted", icon: CircleSlash, tip: "Não foi enviada de propósito (ex.: parcela já paga ou cliente sem autorização)." },
 };
 
 type Filter = "all" | "sent" | "pending" | "problem";
 
 const filters: { value: Filter; label: string; match: (status: string) => boolean }[] = [
   { value: "all", label: "Todas", match: () => true },
-  { value: "sent", label: "Enviadas", match: (status) => status === "sent" },
+  { value: "sent", label: "Enviadas", match: (status) => ["sent", "delivered", "read"].includes(status) },
   { value: "pending", label: "Pendentes", match: (status) => ["queued", "processing", "retry"].includes(status) },
-  { value: "problem", label: "Falhas e ignoradas", match: (status) => ["failed", "skipped"].includes(status) },
+  { value: "problem", label: "Erros e barradas", match: (status) => ["failed", "cancelled", "not_sent", "skipped"].includes(status) },
 ];
 
 export function MessageHistory({
@@ -130,21 +162,42 @@ export function MessageHistory({
             const id = message.id ?? `${index}-${message.createdAt ?? ""}`;
             const expanded = openId === id;
             const recipient = message.clientName || formatPhone(message.recipient) || "Destinatário não informado";
-            const canRetry = status === "failed" || status === "skipped";
+            const canRetry =
+              ["failed", "skipped", "not_sent", "cancelled"].includes(status) &&
+              message.blockReason !== "duplicada_barrada";
+            const isSuccessStatus = ["sent", "delivered", "read"].includes(status);
+            const originText = message.origin ? originLabel[message.origin] ?? message.origin : null;
+            const reasonText = message.blockReason ? blockReasonLabel[message.blockReason] ?? message.blockReason : null;
             return (
               <li key={id} className="animate-fade-up overflow-hidden rounded-xl border border-border/80 bg-background/40 transition hover:border-primary/30">
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-2 p-3.5">
-                  <div className={cn("flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border", status === "sent" ? "border-success/25 bg-success/10 text-success" : status === "failed" ? "border-destructive/25 bg-destructive/10 text-destructive" : "border-primary/20 bg-primary/10 text-primary")}>
+                  <div className={cn("flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border", isSuccessStatus ? "border-success/25 bg-success/10 text-success" : status === "failed" ? "border-destructive/25 bg-destructive/10 text-destructive" : "border-primary/20 bg-primary/10 text-primary")}>
                     <KindIcon size={16} />
                   </div>
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm font-semibold text-foreground">{kind.label}</p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="truncate text-sm font-semibold text-foreground">{kind.label}</p>
+                      {originText && (
+                        <span className="rounded-md border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                          {originText}
+                        </span>
+                      )}
+                      {reasonText && (
+                        <span className="rounded-md border border-primary/25 bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                          {reasonText}
+                        </span>
+                      )}
+                    </div>
                     <p className="truncate text-xs text-muted-foreground">
                       {recipient} · {readableDate(message.sentAt ?? message.createdAt)}
+                      {typeof message.attempts === "number" && message.attempts > 0
+                        ? ` · ${message.attempts} tentativa${message.attempts === 1 ? "" : "s"}`
+                        : ""}
                     </p>
-                    {message.lastError && (
-                      <p className={cn("mt-1 text-xs", status === "failed" ? "text-destructive" : status === "sent" ? "text-amber-400" : "text-muted-foreground")}>
-                        {message.lastError}
+                    {(message.providerErrorCode || message.providerErrorMessage || message.lastError) && (
+                      <p className={cn("mt-1 text-xs", status === "failed" ? "text-destructive" : isSuccessStatus ? "text-amber-400" : "text-muted-foreground")}>
+                        {message.providerErrorCode ? `[${message.providerErrorCode}] ` : ""}
+                        {message.providerErrorMessage ?? message.lastError}
                       </p>
                     )}
                   </div>

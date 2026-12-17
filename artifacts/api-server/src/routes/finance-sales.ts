@@ -9,6 +9,7 @@ import {
   projectsTable,
   workspaceMembersTable,
   financialTransactionsTable,
+  indicacoesTable,
 } from "@workspace/db";
 import { and, eq, gte, inArray, desc, isNull } from "drizzle-orm";
 import { requireAuth } from "../middlewares/auth";
@@ -19,6 +20,8 @@ import {
   recalcPendingCharges,
   syncAllSubscriptions,
 } from "../services/sales-billing";
+import { FinanceDomainError } from "../services/finance-format";
+import { cancelReferralsOnSaleCancelledInTx, registerReferralInTx } from "../services/referrals-domain";
 import {
   START_MODES,
   buildEntrySchedule,
@@ -45,6 +48,10 @@ class HttpError extends Error {
 function handleError(res: Response, err: unknown) {
   if (err instanceof HttpError) {
     res.status(err.status).json({ error: err.message });
+    return;
+  }
+  if (err instanceof FinanceDomainError) {
+    res.status(err.httpStatus).json({ error: err.message, ...err.toStructuredError() });
     return;
   }
   console.error(err);
@@ -94,6 +101,7 @@ interface NormalizedSale {
   projectId: string | null;
   sellerId: string | null;
   hunterId: string | null;
+  indicadoPorClienteId: string | null;
   title: string | null;
   notes: string | null;
   entry: null | {
@@ -112,6 +120,7 @@ interface NormalizedSale {
     endDate: Date | null;
     modules: Array<{ moduleId: string; price: number }>;
     fixedAmount: number | null;
+    firstMonthFree: boolean;
   };
 }
 
@@ -215,7 +224,13 @@ function normalizeSaleInput(body: any): NormalizedSale {
       endDate,
       modules,
       fixedAmount: modules.length > 0 ? null : fixedAmount,
+      firstMonthFree: Boolean(s.firstMonthFree ?? s.primeiroMesGratis ?? body.primeiroMesGratis ?? body.primeiro_mes_gratis),
     };
+  }
+
+  const rawReferrer = body.indicadoPorClienteId ?? body.indicado_por_cliente_id ?? null;
+  if (rawReferrer != null && rawReferrer !== "" && !isUuid(rawReferrer)) {
+    throw new HttpError(400, "Cliente indicador inválido");
   }
 
   return {
@@ -223,6 +238,7 @@ function normalizeSaleInput(body: any): NormalizedSale {
     projectId: isUuid(body.projectId) ? body.projectId : null,
     sellerId: isUuid(body.sellerId) ? body.sellerId : null,
     hunterId: isUuid(body.hunterId) ? body.hunterId : null,
+    indicadoPorClienteId: isUuid(rawReferrer) ? rawReferrer : null,
     title: typeof body.title === "string" && body.title.trim() ? body.title.trim() : null,
     notes: typeof body.notes === "string" && body.notes.trim() ? body.notes.trim() : null,
     entry,
@@ -501,7 +517,9 @@ router.post("/sales", requireAuth, async (req: Request, res: Response) => {
           );
         }
 
-        createdTx += await generateSubscriptionCharges(tx, subItem, ctx);
+        createdTx += await generateSubscriptionCharges(tx, subItem, ctx, new Date(), {
+          firstMonthFree: n.subscription.firstMonthFree,
+        });
       }
 
       // Garante o vínculo cliente → projeto (mesmo comportamento do contrato legado)
@@ -509,10 +527,52 @@ router.post("/sales", requireAuth, async (req: Request, res: Response) => {
         await tx.update(clientsTable).set({ projectId: n.projectId, updatedAt: new Date() }).where(eq(clientsTable.id, client.id));
       }
 
-      return { sale, createdTx };
+      const saleActor = {
+        actorType: "ui" as const,
+        actorLabel: (req as AuthenticatedRequest).user?.email?.split("@")[0] ?? "usuario",
+        userId: (req as AuthenticatedRequest).user?.userId ?? null,
+        toolName: "POST /finance/sales",
+      };
+
+      let indicacao = null;
+      if (n.indicadoPorClienteId) {
+        const reg = await registerReferralInTx(tx, {
+          workspaceId,
+          clienteIndicadorId: n.indicadoPorClienteId,
+          clienteIndicadoId: client.id,
+          vendaIndicadoId: sale.id,
+          actor: saleActor,
+          allowAttachExistingSameReferrer: true,
+        });
+        indicacao = reg.indicacao;
+      } else {
+        // Se o cliente já possui indicação aguardando pagamento sem venda vinculada, vincula esta venda
+        const [waiting] = await tx
+          .select()
+          .from(indicacoesTable)
+          .where(
+            and(
+              eq(indicacoesTable.workspaceId, workspaceId),
+              eq(indicacoesTable.clienteIndicadoId, client.id),
+              eq(indicacoesTable.status, "aguardando_primeiro_pagamento"),
+              isNull(indicacoesTable.vendaIndicadoId),
+            ),
+          )
+          .limit(1);
+        if (waiting) {
+          const [linked] = await tx
+            .update(indicacoesTable)
+            .set({ vendaIndicadoId: sale.id, updatedAt: new Date() })
+            .where(eq(indicacoesTable.id, waiting.id))
+            .returning();
+          indicacao = linked;
+        }
+      }
+
+      return { sale, createdTx, indicacao };
     });
 
-    res.status(201).json({ sale: result.sale, transactionsCreated: result.createdTx });
+    res.status(201).json({ sale: result.sale, transactionsCreated: result.createdTx, indicacao: result.indicacao });
   } catch (err) { handleError(res, err); }
 });
 
@@ -827,6 +887,19 @@ router.put("/sales/:id/status", requireAuth, async (req: Request, res: Response)
           )
           .returning({ id: financialTransactionsTable.id });
         cancelledCharges = cancelled.length;
+
+        // Se o cliente indicado cancelou a venda antes do primeiro pagamento, cancela a indicação pendente
+        await cancelReferralsOnSaleCancelledInTx(tx, {
+          workspaceId,
+          saleId: id,
+          clientId: sale.clientId,
+          actor: {
+            actorType: "ui",
+            actorLabel: (req as AuthenticatedRequest).user?.email?.split("@")[0] ?? "usuario",
+            userId: (req as AuthenticatedRequest).user?.userId ?? null,
+            toolName: "PUT /finance/sales/:id/status",
+          },
+        });
       }
       return cancelledCharges;
     });

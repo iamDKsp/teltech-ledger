@@ -2,7 +2,6 @@ import {
   db,
   financialTransactionsTable,
   financialAccountsTable,
-  financialAuditLogsTable,
   financialSettingsTable,
   financialStrategicPlansTable,
   clientsTable,
@@ -12,16 +11,25 @@ import {
   type FinancialTransaction,
 } from "@workspace/db";
 import { and, eq, isNull, sql } from "drizzle-orm";
+import { recordFinanceAudit, type AuditActor, type DbExecutor } from "./finance-audit";
 import {
   FinanceDomainError,
   calculateMonthlyDre,
   calculateProductProfitability,
   detectFinancialInconsistencies,
   formatDateISO,
+  isAbonadoTransaction,
   normalizePaymentMethodToDb,
   parseIsoDateToNoonUtc,
   todaySaoPauloISO,
 } from "./finance-format";
+import {
+  handleAbonadoTransactionSoftDeleteInTx,
+  processReferralOnPaymentInTx,
+  revertReferralOnPaymentReversalInTx,
+  type ReferralPaymentOutcome,
+  type ReferralReversalOutcome,
+} from "./referrals-domain";
 import {
   enqueueExpenseAlert,
   enqueueMovementAlert,
@@ -30,61 +38,7 @@ import {
   triggerImmediateWorker,
 } from "./whatsapp-automation";
 
-export type DbExecutor = typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0];
-
-export interface AuditActor {
-  actorType: "ui" | "mcp" | "webhook" | "system";
-  actorLabel?: string | null;
-  userId?: string | null;
-  toolName?: string | null;
-  idempotencyKey?: string | null;
-}
-
-export async function recordFinanceAudit(
-  ex: DbExecutor,
-  params: {
-    workspaceId: string;
-    actor: AuditActor;
-    action: string;
-    entityType?: string;
-    entityId?: string | null;
-    transactionId?: string | null;
-    paramsJson?: Record<string, unknown> | null;
-    beforeJson?: Record<string, unknown> | null;
-    afterJson?: Record<string, unknown> | null;
-    details?: unknown;
-  },
-): Promise<void> {
-  const detailsText =
-    params.details !== undefined
-      ? typeof params.details === "string"
-        ? params.details
-        : JSON.stringify(params.details)
-      : JSON.stringify({
-          actorType: params.actor.actorType,
-          actorLabel: params.actor.actorLabel ?? null,
-          toolName: params.actor.toolName ?? null,
-          before: params.beforeJson ?? null,
-          after: params.afterJson ?? null,
-        });
-
-  await ex.insert(financialAuditLogsTable).values({
-    workspaceId: params.workspaceId,
-    transactionId: params.transactionId ?? (params.entityType === "transaction" ? params.entityId ?? null : null),
-    userId: params.actor.userId ?? null,
-    actorType: params.actor.actorType,
-    actorLabel: params.actor.actorLabel ?? null,
-    toolName: params.actor.toolName ?? null,
-    entityType: params.entityType ?? "transaction",
-    entityId: params.entityId ?? params.transactionId ?? null,
-    action: params.action,
-    details: detailsText,
-    paramsJson: params.paramsJson ?? null,
-    beforeJson: params.beforeJson ?? null,
-    afterJson: params.afterJson ?? null,
-    idempotencyKey: params.actor.idempotencyKey ?? null,
-  });
-}
+export { recordFinanceAudit, type AuditActor, type DbExecutor };
 
 export async function updateAccountBalance(ex: DbExecutor, accountId: string | null | undefined, deltaCents: number): Promise<void> {
   if (!accountId || deltaCents === 0) return;
@@ -130,6 +84,7 @@ export interface SettleTransactionResult {
   remainderTransaction: FinancialTransaction | null;
   partial: boolean;
   accountIdUsed: string | null;
+  referralOutcome: ReferralPaymentOutcome | null;
 }
 
 export async function settleTransactionInTx(
@@ -162,6 +117,18 @@ export async function settleTransactionInTx(
       id: existing.id,
       status: existing.status,
     });
+  }
+  if (isAbonadoTransaction(existing)) {
+    throw new FinanceDomainError(
+      "conflito_estado",
+      "Esta mensalidade está abonada (não gera cobrança nem receita) e não pode ser liquidada.",
+      {
+        id: existing.id,
+        status: existing.status,
+        indicacao_id: existing.indicacaoId ?? null,
+        motivo_abono: existing.motivoAbono ?? null,
+      },
+    );
   }
   if (existing.approvalStatus === "pending_approval") {
     throw new FinanceDomainError(
@@ -304,6 +271,14 @@ export async function settleTransactionInTx(
     } as unknown as Record<string, unknown>,
   });
 
+  // Trigger referral abono if this is the referred client's first actually paid recurring monthly fee
+  const referralOutcome = await processReferralOnPaymentInTx(tx, {
+    workspaceId: input.workspaceId,
+    transaction: updated,
+    isPartial,
+    actor: input.actor,
+  });
+
   // Trigger WhatsApp notifications inside the same transaction
   if (updated.type === "outflow") {
     if (updated.costType === "partner_withdrawal") {
@@ -324,6 +299,7 @@ export async function settleTransactionInTx(
     remainderTransaction,
     partial: isPartial,
     accountIdUsed: targetAccountId,
+    referralOutcome,
   };
 }
 
@@ -346,6 +322,7 @@ export interface RevertSettlementResult {
   transaction: FinancialTransaction;
   revertedAmountCents: number;
   removedRemainderIds: string[];
+  referralReversal: ReferralReversalOutcome | null;
 }
 
 export async function revertTransactionSettlementInTx(
@@ -449,10 +426,19 @@ export async function revertTransactionSettlementInTx(
     afterJson: reverted as unknown as Record<string, unknown>,
   });
 
+  // Undo any unconsumed referral abono generated by this payment (idempotent!)
+  const referralReversal = await revertReferralOnPaymentReversalInTx(tx, {
+    workspaceId: input.workspaceId,
+    transaction: existing,
+    reason,
+    actor: input.actor,
+  });
+
   return {
     transaction: reverted,
     revertedAmountCents: existing.amount,
     removedRemainderIds,
+    referralReversal,
   };
 }
 
@@ -519,6 +505,22 @@ export async function softDeleteTransactionInTx(
     beforeJson: existing as unknown as Record<string, unknown>,
     afterJson: deleted as unknown as Record<string, unknown>,
   });
+
+  if (existing.status === "paid" && existing.type === "inflow") {
+    await revertReferralOnPaymentReversalInTx(tx, {
+      workspaceId: input.workspaceId,
+      transaction: existing,
+      reason: input.reason?.trim() || "Lançamento excluído (soft delete)",
+      actor: input.actor,
+    });
+  } else if (isAbonadoTransaction(existing)) {
+    await handleAbonadoTransactionSoftDeleteInTx(tx, {
+      workspaceId: input.workspaceId,
+      transaction: existing,
+      reason: input.reason,
+      actor: input.actor,
+    });
+  }
 
   return deleted;
 }

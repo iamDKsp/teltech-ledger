@@ -103,6 +103,8 @@ export interface McpPrincipal {
   workspaceId: string;
   userId: string | null;
   userRole: string | null;
+  ownerName?: string | null;
+  ownerEmail?: string | null;
   scopes: Set<McpScope>;
 }
 

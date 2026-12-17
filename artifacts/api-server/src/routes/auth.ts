@@ -1,6 +1,6 @@
 import { Router, type IRouter } from "express";
 import { db, usersTable, workspacesTable, workspaceMembersTable } from "@workspace/db";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { hashPassword, verifyPassword, signToken } from "../lib/auth";
 import { requireAuth, type AuthenticatedRequest } from "../middlewares/auth";
 import { z } from "zod";
@@ -8,10 +8,34 @@ import { z } from "zod";
 const router: IRouter = Router();
 
 // ─── Public ───────────────────────────────────────────────────────────────────
-router.get("/public/users", async (req, res) => {
-  const users = await db
-    .select({ email: usersTable.email, avatarUrl: usersTable.avatarUrl })
-    .from(usersTable);
+router.get("/public/users", async (_req, res) => {
+  const rows = await db
+    .select({
+      id: usersTable.id,
+      name: usersTable.name,
+      email: usersTable.email,
+      avatarUrl: usersTable.avatarUrl,
+      role: workspaceMembersTable.role,
+    })
+    .from(usersTable)
+    .leftJoin(workspaceMembersTable, eq(workspaceMembersTable.userId, usersTable.id));
+
+  const roleOrder: Record<string, number> = { ceo: 0, cto: 1, owner: 2, cmo: 3, admin: 4, member: 5, viewer: 6 };
+  const dedup = new Map<string, { id: string; name: string; email: string; avatarUrl: string | null; role: string }>();
+  for (const r of rows) {
+    if (!dedup.has(r.id)) {
+      dedup.set(r.id, {
+        id: r.id,
+        name: r.name,
+        email: r.email,
+        avatarUrl: r.avatarUrl ?? null,
+        role: r.role ?? "member",
+      });
+    }
+  }
+  const users = Array.from(dedup.values()).sort(
+    (a, b) => (roleOrder[a.role] ?? 99) - (roleOrder[b.role] ?? 99) || a.name.localeCompare(b.name),
+  );
   res.json({ users });
 });
 
@@ -75,12 +99,13 @@ router.post("/login", async (req, res) => {
     return;
   }
 
-  const { email, password } = parsed.data;
+  const emailNormalized = parsed.data.email.trim().toLowerCase();
+  const { password } = parsed.data;
 
   const [user] = await db
     .select()
     .from(usersTable)
-    .where(eq(usersTable.email, email))
+    .where(sql`lower(${usersTable.email}) = ${emailNormalized}`)
     .limit(1);
 
   if (!user) {
@@ -94,11 +119,25 @@ router.post("/login", async (req, res) => {
     return;
   }
 
+  const [membership] = await db
+    .select({ workspaceId: workspaceMembersTable.workspaceId, role: workspaceMembersTable.role })
+    .from(workspaceMembersTable)
+    .where(eq(workspaceMembersTable.userId, user.id))
+    .limit(1);
+
   const token = signToken({ userId: user.id, email: user.email });
 
   res.json({
     token,
-    user: { id: user.id, name: user.name, email: user.email, avatarUrl: user.avatarUrl },
+    user: {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      avatarUrl: user.avatarUrl,
+      role: membership?.role ?? "member",
+      workspaceId: membership?.workspaceId ?? null,
+      mustChangePassword: Boolean(user.mustChangePassword),
+    },
   });
 });
 
@@ -120,12 +159,12 @@ router.get("/me", requireAuth, async (req, res) => {
 
   // Return first workspace the user belongs to
   const [membership] = await db
-    .select({ workspaceId: workspaceMembersTable.workspaceId })
+    .select({ workspaceId: workspaceMembersTable.workspaceId, role: workspaceMembersTable.role })
     .from(workspaceMembersTable)
     .where(eq(workspaceMembersTable.userId, userId))
     .limit(1);
 
-  res.json({ user: { ...user, workspaceId: membership?.workspaceId ?? null } });
+  res.json({ user: { ...user, role: membership?.role ?? "member", workspaceId: membership?.workspaceId ?? null } });
 });
 
 export default router;

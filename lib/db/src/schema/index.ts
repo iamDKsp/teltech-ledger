@@ -1,4 +1,4 @@
-import { pgTable, text, serial, timestamp, integer, boolean, pgEnum, uuid, uniqueIndex, jsonb } from "drizzle-orm/pg-core";
+import { pgTable, text, serial, timestamp, integer, boolean, pgEnum, uuid, uniqueIndex, jsonb, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 import { relations } from "drizzle-orm";
@@ -419,6 +419,8 @@ export const clientsTable = pgTable("clients", {
   projectId: uuid("project_id").references(() => projectsTable.id, { onDelete: "set null" }),
   // Responsável comercial pelo cliente
   responsibleUserId: uuid("responsible_user_id").references(() => usersTable.id, { onDelete: "set null" }),
+  // Indicação comercial (cliente que indicou este cliente)
+  indicadoPorClienteId: uuid("indicado_por_cliente_id").references((): AnyPgColumn => clientsTable.id, { onDelete: "set null" }),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
@@ -642,7 +644,7 @@ export type FinancialSettings = typeof financialSettingsTable.$inferSelect;
 // ─── Financial Transactions ───────────────────────────────────────────────────
 
 export const transactionTypeEnum = pgEnum("transaction_type", ["inflow", "outflow"]);
-export const transactionStatusEnum = pgEnum("transaction_status", ["pending", "paid", "cancelled"]);
+export const transactionStatusEnum = pgEnum("transaction_status", ["pending", "paid", "cancelled", "abonado"]);
 export const paymentMethodEnum = pgEnum("payment_method", ["pix", "boleto", "credit_card", "bank_transfer", "cash"]);
 
 export const financialTransactionsTable = pgTable("financial_transactions", {
@@ -707,6 +709,12 @@ export const financialTransactionsTable = pgTable("financial_transactions", {
   // Vínculo com membro de equipe / colaborador
   teamMemberId: uuid("team_member_id").references(() => teamMembersTable.id, { onDelete: "set null" }),
 
+  // Abono de mensalidade (indicação ou cortesia — não é receita, não é inadimplência, fora da régua WhatsApp)
+  abonado: boolean("abonado").notNull().default(false),
+  indicacaoId: uuid("indicacao_id").references((): AnyPgColumn => indicacoesTable.id, { onDelete: "set null" }),
+  motivoAbono: text("motivo_abono"),
+  abonadoEm: timestamp("abonado_em"),
+
   // Soft delete (nunca apagar fisicamente lançamentos financeiros)
   deletedAt: timestamp("deleted_at"),
   deletedBy: uuid("deleted_by").references(() => usersTable.id, { onDelete: "set null" }),
@@ -719,6 +727,32 @@ export const financialTransactionsTable = pgTable("financial_transactions", {
 export const insertFinancialTransactionSchema = createInsertSchema(financialTransactionsTable).omit({ id: true, createdAt: true, updatedAt: true });
 export type InsertFinancialTransaction = z.infer<typeof insertFinancialTransactionSchema>;
 export type FinancialTransaction = typeof financialTransactionsTable.$inferSelect;
+
+// ─── Indicações de Clientes (Abono de Mensalidade) ───────────────────────────
+
+export const indicacoesTable = pgTable("indicacoes", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  workspaceId: uuid("workspace_id").notNull().references(() => workspacesTable.id, { onDelete: "cascade" }),
+  clienteIndicadorId: uuid("cliente_indicador_id").notNull().references(() => clientsTable.id, { onDelete: "cascade" }),
+  clienteIndicadoId: uuid("cliente_indicado_id").notNull().references(() => clientsTable.id, { onDelete: "cascade" }),
+  vendaIndicadoId: uuid("venda_indicado_id").references(() => clientSalesTable.id, { onDelete: "set null" }),
+  // 'aguardando_primeiro_pagamento' | 'abono_gerado' | 'abono_aplicado' | 'cancelada'
+  status: text("status").notNull().default("aguardando_primeiro_pagamento"),
+  valorAbonoCentavos: integer("valor_abono_centavos"),
+  lancamentoPrimeiroPagamentoId: uuid("lancamento_primeiro_pagamento_id").references(() => financialTransactionsTable.id, { onDelete: "set null" }),
+  lancamentoAbonadoId: uuid("lancamento_abonado_id").references(() => financialTransactionsTable.id, { onDelete: "set null" }),
+  primeiroPagamentoEm: timestamp("primeiro_pagamento_em"),
+  abonoAplicadoEm: timestamp("abono_aplicado_em"),
+  motivoCancelamento: text("motivo_cancelamento"),
+  observacoes: text("observacoes"),
+  createdBy: uuid("created_by").references(() => usersTable.id, { onDelete: "set null" }),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+export const insertIndicacaoSchema = createInsertSchema(indicacoesTable).omit({ id: true, createdAt: true, updatedAt: true });
+export type InsertIndicacao = z.infer<typeof insertIndicacaoSchema>;
+export type Indicacao = typeof indicacoesTable.$inferSelect;
 
 // ─── Team Commissions & Target Bonuses ───────────────────────────────────────
 
@@ -875,6 +909,13 @@ export const inboundWebhookEventsTable = pgTable("inbound_webhook_events", {
 export const whatsappConnectionsTable = pgTable("whatsapp_connections", {
   workspaceId: uuid("workspace_id").primaryKey().references(() => workspacesTable.id, { onDelete: "cascade" }),
   credsCiphertext: text("creds_ciphertext"),
+  sessionState: text("session_state").notNull().default("desconectado"), // 'conectado' | 'desconectado' | 'aguardando_qr' | 'sessao_expirada' | 'restrito' | 'banido'
+  connectedPhone: text("connected_phone"),
+  connectedAt: timestamp("connected_at"),
+  disconnectedAt: timestamp("disconnected_at"),
+  disconnectReason: text("disconnect_reason"),
+  disconnectCode: text("disconnect_code"),
+  lastActivityAt: timestamp("last_activity_at"),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
 
@@ -1033,18 +1074,30 @@ export const whatsappMessagesTable = pgTable("whatsapp_messages", {
   demoLeadId: uuid("demo_lead_id").references(() => demoLeadsTable.id, { onDelete: "set null" }),
   cadenceStep: integer("cadence_step"),
   dedupeKey: text("dedupe_key").notNull().unique(),
+  billingDedupeKey: text("billing_dedupe_key"),
   kind: text("kind").notNull(),
+  templateModel: text("template_model"),
+  channel: text("channel").notNull().default("whatsapp"),
+  origin: text("origin"), // 'regua_automatica' | 'manual_ui' | 'mcp'
   recipient: text("recipient").notNull(),
   senderPhone: text("sender_phone"),
   senderName: text("sender_name"),
   direction: text("direction").notNull().default("outbound"), // 'outbound' | 'inbound'
   body: text("body").notNull(),
-  status: text("status").notNull().default("queued"),
+  status: text("status").notNull().default("queued"), // 'queued' | 'retry' | 'processing' | 'sent' | 'delivered' | 'read' | 'failed' | 'cancelled' | 'not_sent' | 'skipped' | 'received'
+  blockReason: text("block_reason"), // 'regua_pausada' | 'cliente_sem_autorizacao' | 'cliente_inativo' | 'lancamento_liquidado' | 'lancamento_abonado' | 'duplicada_barrada' | 'whatsapp_desconectado'
   isRead: boolean("is_read").notNull().default(false),
   attempts: integer("attempts").notNull().default(0),
+  maxAttempts: integer("max_attempts").notNull().default(5),
   nextAttemptAt: timestamp("next_attempt_at").notNull().defaultNow(),
   sentAt: timestamp("sent_at"),
+  deliveredAt: timestamp("delivered_at"),
+  readAt: timestamp("read_at"),
+  failedAt: timestamp("failed_at"),
+  cancelledAt: timestamp("cancelled_at"),
   waMessageId: text("wa_message_id"),
+  providerErrorCode: text("provider_error_code"),
+  providerErrorMessage: text("provider_error_message"),
   lastError: text("last_error"),
   // Media support: image, audio, video, document/pdf
   mediaType: text("media_type"), // 'image' | 'audio' | 'video' | 'document'
@@ -1077,9 +1130,23 @@ export const financialCategoriesRelations = relations(financialCategoriesTable, 
 export const clientsRelations = relations(clientsTable, ({ one, many }) => ({
   workspace: one(workspacesTable, { fields: [clientsTable.workspaceId], references: [workspacesTable.id] }),
   project: one(projectsTable, { fields: [clientsTable.projectId], references: [projectsTable.id] }),
+  indicadoPor: one(clientsTable, { fields: [clientsTable.indicadoPorClienteId], references: [clientsTable.id], relationName: "client_referrer" }),
+  clientesIndicados: many(clientsTable, { relationName: "client_referrer" }),
+  indicacoesFeitas: many(indicacoesTable, { relationName: "indicacoes_indicador" }),
+  indicacoesRecebidas: many(indicacoesTable, { relationName: "indicacoes_indicado" }),
   transactions: many(financialTransactionsTable),
   contracts: many(clientContractsTable),
   tasks: many(tasksTable),
+}));
+
+export const indicacoesRelations = relations(indicacoesTable, ({ one }) => ({
+  workspace: one(workspacesTable, { fields: [indicacoesTable.workspaceId], references: [workspacesTable.id] }),
+  indicador: one(clientsTable, { fields: [indicacoesTable.clienteIndicadorId], references: [clientsTable.id], relationName: "indicacoes_indicador" }),
+  indicado: one(clientsTable, { fields: [indicacoesTable.clienteIndicadoId], references: [clientsTable.id], relationName: "indicacoes_indicado" }),
+  vendaIndicado: one(clientSalesTable, { fields: [indicacoesTable.vendaIndicadoId], references: [clientSalesTable.id] }),
+  lancamentoPrimeiroPagamento: one(financialTransactionsTable, { fields: [indicacoesTable.lancamentoPrimeiroPagamentoId], references: [financialTransactionsTable.id], relationName: "indicacao_primeiro_pagamento" }),
+  lancamentoAbonado: one(financialTransactionsTable, { fields: [indicacoesTable.lancamentoAbonadoId], references: [financialTransactionsTable.id], relationName: "indicacao_lancamento_abonado" }),
+  criadoPor: one(usersTable, { fields: [indicacoesTable.createdBy], references: [usersTable.id] }),
 }));
 
 export const clientContractsRelations = relations(clientContractsTable, ({ one }) => ({

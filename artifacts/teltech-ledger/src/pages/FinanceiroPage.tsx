@@ -77,7 +77,7 @@ import {
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 type TxType = "inflow" | "outflow";
-type TxStatus = "pending" | "paid" | "cancelled" | "overdue";
+type TxStatus = "pending" | "paid" | "cancelled" | "overdue" | "abonado";
 type CostType = "direct_cogs" | "fixed_operating" | "marketing" | "partner_withdrawal" | "tax" | "investment";
 type ApprovalStatus = "not_required" | "pending_approval" | "approved" | "rejected";
 
@@ -86,6 +86,10 @@ interface Transaction {
   type: TxType;
   status: TxStatus;
   computedStatus: TxStatus;
+  abonado?: boolean;
+  indicacaoId?: string | null;
+  motivoAbono?: string | null;
+  abonadoEm?: string | null;
   description: string;
   amount: number;
   originalAmount?: number | null;
@@ -153,6 +157,11 @@ interface Client {
   projectId?: string;
   projectName?: string;
   projectColor?: string;
+  indicadoPorClienteId?: string | null;
+  indicadoPorNome?: string | null;
+  indicacoesFeitasCount?: number;
+  abonosPendentesCount?: number;
+  abonosAplicadosCount?: number;
 }
 
 interface ClientContract {
@@ -438,6 +447,7 @@ const STATUS_CONFIG: Record<string, { label: string; color: string; bg: string; 
   paid:              { label: "Liquidado / Pago", color: "#10B981", bg: "rgba(16,185,129,0.12)",  border: "rgba(16,185,129,0.3)"  },
   pending:           { label: "Pendente",         color: "#F59E0B", bg: "rgba(245,158,11,0.12)",  border: "rgba(245,158,11,0.3)"  },
   overdue:           { label: "Atrasado",         color: "#EF4444", bg: "rgba(239,68,68,0.15)",   border: "rgba(239,68,68,0.4)"   },
+  abonado:           { label: "Abonado",          color: "#38BDF8", bg: "rgba(56,189,248,0.12)",  border: "rgba(56,189,248,0.35)" },
   cancelled:         { label: "Cancelado",        color: "#9CA3AF", bg: "rgba(156,163,175,0.12)", border: "rgba(156,163,175,0.25)" },
   pending_approval:  { label: "Aguardando Alçada", color: "#8B5CF6", bg: "rgba(139,92,246,0.15)",  border: "rgba(139,92,246,0.35)" },
   rejected:          { label: "Reprovado",        color: "#EF4444", bg: "rgba(239,68,68,0.15)",   border: "rgba(239,68,68,0.35)" },
@@ -3569,6 +3579,7 @@ export function FinanceiroPage() {
       {showClientModal && (
         <ClientModal
           client={editingClient}
+          clients={clients}
           initialProjectId={initialClientProjectId}
           onClose={() => { setShowClientModal(false); setEditingClient(null); setInitialClientProjectId(""); }}
           onSaved={() => {
@@ -5893,12 +5904,13 @@ function TransactionsLedgerView({
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             {filtered.map((tx) => {
               const isInflow = tx.type === "inflow";
+              const isAbonado = tx.status === "abonado" || tx.abonado === true;
               return (
                 <div
                   key={tx.id}
                   style={{
                     background: "#18181c",
-                    border: "1px solid rgba(255,255,255,0.08)",
+                    border: `1px solid ${isAbonado ? "rgba(56,189,248,0.25)" : "rgba(255,255,255,0.08)"}`,
                     borderRadius: 12,
                     padding: 14,
                     display: "flex",
@@ -5913,17 +5925,23 @@ function TransactionsLedgerView({
                         Venc: {formatDate(tx.dueDate)}
                         {tx.paidAt && <span style={{ color: "#10B981", marginLeft: 6 }}>• Pago {formatDate(tx.paidAt)}</span>}
                       </div>
+                      {isAbonado && tx.motivoAbono && (
+                        <div style={{ fontSize: 11, color: "#38BDF8", marginTop: 4, lineHeight: 1.4 }}>
+                          {tx.motivoAbono}
+                        </div>
+                      )}
                     </div>
                     <div style={{ textAlign: "right", flexShrink: 0 }}>
                       <div style={{
                         fontSize: 15,
                         fontWeight: 800,
-                        color: isInflow ? "#10B981" : "#fafafa",
+                        color: isAbonado ? "#38BDF8" : isInflow ? "#10B981" : "#fafafa",
+                        textDecoration: isAbonado ? "line-through" : "none",
                       }}>
                         {isInflow ? "+" : "-"} {formatBRL(tx.amount)}
                       </div>
                       <div style={{ marginTop: 4 }}>
-                        <StatusBadge status={tx.status} approvalStatus={tx.approvalStatus} />
+                        <StatusBadge status={isAbonado ? "abonado" : tx.computedStatus || tx.status} approvalStatus={tx.approvalStatus} />
                       </div>
                     </div>
                   </div>
@@ -5978,7 +5996,7 @@ function TransactionsLedgerView({
                       </button>
                     ) : (
                       <>
-                        {tx.status !== "paid" ? (
+                        {!isAbonado && tx.status === "pending" ? (
                           <button
                             onClick={() => onMarkPaid(tx)}
                             style={{
@@ -5994,7 +6012,7 @@ function TransactionsLedgerView({
                           >
                             Baixar
                           </button>
-                        ) : (
+                        ) : tx.status === "paid" ? (
                           <button
                             onClick={() => onRevertSettlement(tx)}
                             style={{
@@ -6128,6 +6146,11 @@ function TransactionsLedgerView({
                               </span>
                             )}
                           </div>
+                          {(tx.status === "abonado" || tx.abonado) && tx.motivoAbono && (
+                            <div style={{ fontSize: 11, color: "#38BDF8", marginTop: 4, lineHeight: 1.35 }}>
+                              {tx.motivoAbono}
+                            </div>
+                          )}
                         </td>
 
                         {/* Projeto */}
@@ -6165,12 +6188,19 @@ function TransactionsLedgerView({
 
                         {/* Status */}
                         <td style={{ padding: "14px 16px", whiteSpace: "nowrap" }}>
-                          <StatusBadge status={tx.computedStatus || tx.status} approvalStatus={tx.approvalStatus} />
+                          <StatusBadge status={tx.abonado ? "abonado" : tx.computedStatus || tx.status} approvalStatus={tx.approvalStatus} />
                         </td>
 
                         {/* Valor */}
                         <td style={{ padding: "14px 16px", textAlign: "right", whiteSpace: "nowrap" }}>
-                          <span style={{ fontSize: 14, fontWeight: 800, color: isInflow ? "#10B981" : "#fafafa" }}>
+                          <span
+                            style={{
+                              fontSize: 14,
+                              fontWeight: 800,
+                              color: tx.status === "abonado" || tx.abonado ? "#38BDF8" : isInflow ? "#10B981" : "#fafafa",
+                              textDecoration: tx.status === "abonado" || tx.abonado ? "line-through" : "none",
+                            }}
+                          >
                             {isInflow ? "+" : "-"} {formatBRL(tx.amount)}
                           </span>
                         </td>
@@ -6200,7 +6230,7 @@ function TransactionsLedgerView({
                               </button>
                             ) : (
                               <>
-                                {tx.status !== "paid" ? (
+                                {!(tx.status === "abonado" || tx.abonado) && tx.status === "pending" ? (
                                   <button
                                     onClick={() => onMarkPaid(tx)}
                                     title="Dar baixa / Marcar como pago (abre confirmação)"
@@ -6217,7 +6247,7 @@ function TransactionsLedgerView({
                                   >
                                     Baixar
                                   </button>
-                                ) : (
+                                ) : tx.status === "paid" ? (
                                   <button
                                     onClick={() => onRevertSettlement(tx)}
                                     title="Estornar / Reverter baixa"
@@ -6514,8 +6544,8 @@ function ClientsView({
           {filteredClients.map((client) => {
             const isInactive = client.status === "inactive";
             const clientTxs = transactions.filter(t => t.clientId === client.id && t.type === "inflow");
-            const totalBilled = clientTxs.filter(t => t.status === "paid").reduce((s, t) => s + t.amount, 0);
-            const pendingTxs = clientTxs.filter(t => t.status === "pending").sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime());
+            const totalBilled = clientTxs.filter(t => t.status === "paid" && !t.abonado).reduce((s, t) => s + t.amount, 0);
+            const pendingTxs = clientTxs.filter(t => t.status === "pending" && !t.abonado).sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime());
             const todayIso = new Date().toISOString().slice(0, 10);
             const overdueTxs = pendingTxs.filter(t => t.computedStatus === "overdue" || t.dueDate.slice(0, 10) < todayIso);
             const futureTxs = pendingTxs.filter(t => t.computedStatus !== "overdue" && t.dueDate.slice(0, 10) >= todayIso);
@@ -6565,6 +6595,25 @@ function ClientsView({
                           />
                           {client.projectName}
                         </span>
+                      </div>
+                    )}
+                    {(client.indicadoPorNome || (client.indicacoesFeitasCount ?? 0) > 0 || (client.abonosPendentesCount ?? 0) > 0) && (
+                      <div style={{ display: "flex", gap: 5, flexWrap: "wrap", marginTop: 6 }}>
+                        {client.indicadoPorNome && (
+                          <span style={{ fontSize: 10, fontWeight: 600, padding: "2px 7px", borderRadius: 10, background: "rgba(56,189,248,0.12)", border: "1px solid rgba(56,189,248,0.28)", color: "#38BDF8" }}>
+                            Indicado por {client.indicadoPorNome}
+                          </span>
+                        )}
+                        {(client.abonosPendentesCount ?? 0) > 0 && (
+                          <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 7px", borderRadius: 10, background: "rgba(139,92,246,0.15)", border: "1px solid rgba(139,92,246,0.35)", color: "#A78BFA" }}>
+                            {client.abonosPendentesCount} abono(s) pendente(s)
+                          </span>
+                        )}
+                        {(client.indicacoesFeitasCount ?? 0) > 0 && (
+                          <span style={{ fontSize: 10, fontWeight: 600, padding: "2px 7px", borderRadius: 10, background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.12)", color: "#d4d4d8" }}>
+                            {client.indicacoesFeitasCount} indicação(ões)
+                          </span>
+                        )}
                       </div>
                     )}
                   </div>
@@ -8506,6 +8555,7 @@ function BudgetModal({
 
 function ClientModal({
   client,
+  clients = [],
   initialProjectId,
   onClose,
   onSaved,
@@ -8513,6 +8563,7 @@ function ClientModal({
   onReactivate,
 }: {
   client?: Client | null;
+  clients?: Client[];
   initialProjectId?: string;
   onClose: () => void;
   onSaved: () => void;
@@ -8527,6 +8578,11 @@ function ClientModal({
   const [notes, setNotes] = useState(client?.notes ?? "");
   const [whatsappOptIn, setWhatsappOptIn] = useState(client?.whatsappOptIn === true);
   const [projectId, setProjectId] = useState(client?.projectId || initialProjectId || "");
+  const [indicadoPorClienteId, setIndicadoPorClienteId] = useState(client?.indicadoPorClienteId ?? "");
+  const eligibleReferrers = useMemo(
+    () => clients.filter((c) => c.status !== "inactive" && c.id !== client?.id),
+    [clients, client?.id],
+  );
 
   useEffect(() => {
     if (initialProjectId && !client?.projectId) {
@@ -8625,6 +8681,7 @@ function ClientModal({
         notes: notes.trim() || null,
         whatsappOptIn,
         projectId: projectId || null,
+        indicadoPorClienteId: indicadoPorClienteId || null,
       };
       if (client?.id) {
         await API.put(`/finance/clients/${client.id}`, payload);
@@ -8791,6 +8848,27 @@ function ClientModal({
           <div>
             <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: "#888", marginBottom: 4 }}>E-mail Financeiro</label>
             <input type="email" placeholder="financeiro@empresa.com" value={email} onChange={(e) => setEmail(e.target.value)} style={inputStyle} />
+          </div>
+
+          {/* Indicação */}
+          <div>
+            <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: "#888", marginBottom: 4 }}>
+              Indicado por (opcional)
+            </label>
+            <Select
+              value={indicadoPorClienteId}
+              onChange={(e) => setIndicadoPorClienteId(e.target.value)}
+              disabled={Boolean(client?.indicadoPorClienteId)}
+              style={{ ...inputStyle, appearance: "none", cursor: client?.indicadoPorClienteId ? "not-allowed" : "pointer", opacity: client?.indicadoPorClienteId ? 0.75 : 1 }}
+            >
+              <option value="">— Sem indicação —</option>
+              {eligibleReferrers.map((c) => (
+                <option key={c.id} value={c.id}>{c.name}</option>
+              ))}
+            </Select>
+            <span style={{ display: "block", fontSize: 11, color: "hsl(240 5% 65%)", marginTop: 4 }}>
+              Quem indicou recebe 1 mensalidade abonada automaticamente após o 1º pagamento efetivo deste cliente.
+            </span>
           </div>
 
           {/* WhatsApp opt-in */}

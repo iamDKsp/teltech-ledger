@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { db, mcpApiKeysTable, workspaceMembersTable } from "@workspace/db";
+import { db, mcpApiKeysTable, usersTable, workspaceMembersTable } from "@workspace/db";
 import { and, eq } from "drizzle-orm";
 import { ALL_MCP_SCOPES, type McpPrincipal, type McpScope, type McpToolDefinition } from "./types";
 import { logger } from "../lib/logger";
@@ -19,6 +19,8 @@ interface EnvMcpKeyConfig {
   token: string;
   name?: string;
   actorLabel?: string;
+  ownerName?: string | null;
+  ownerEmail?: string | null;
   workspaceId: string;
   userId?: string | null;
   userRole?: string | null;
@@ -75,13 +77,17 @@ export async function authenticateMcpBearer(authHeader: string | undefined): Pro
   for (const envKey of loadEnvMcpKeys()) {
     if (safeEqualHex(hashApiKey(envKey.token), incomingHash)) {
       const scopes = filterValidScopes(envKey.scopes ?? ["financeiro:ler"]);
+      const resolvedOwnerName = envKey.ownerName?.trim() || null;
+      const resolvedActor = resolvedOwnerName || envKey.actorLabel?.trim() || "muse";
       return {
-        keyId: `env:${envKey.actorLabel ?? "muse"}`,
+        keyId: `env:${resolvedActor.toLowerCase()}`,
         name: envKey.name ?? "MCP Env Key",
-        actorLabel: envKey.actorLabel ?? "muse",
+        actorLabel: resolvedActor,
         workspaceId: envKey.workspaceId,
         userId: envKey.userId ?? null,
         userRole: envKey.userRole ?? null,
+        ownerName: resolvedOwnerName,
+        ownerEmail: envKey.ownerEmail ?? null,
         scopes,
       };
     }
@@ -97,15 +103,27 @@ export async function authenticateMcpBearer(authHeader: string | undefined): Pro
   if (!row || !row.isActive || row.revokedAt) return null;
   if (row.expiresAt && new Date(row.expiresAt).getTime() < Date.now()) return null;
 
-  // Resolve workspace role if linked to a user
+  // Resolve owner user (name, email, workspace role) so every audit entry identifies Tarcísio or Lucas
   let userRole: string | null = null;
+  let ownerName: string | null = null;
+  let ownerEmail: string | null = null;
   if (row.userId) {
-    const [member] = await db
-      .select({ role: workspaceMembersTable.role })
-      .from(workspaceMembersTable)
-      .where(and(eq(workspaceMembersTable.workspaceId, row.workspaceId), eq(workspaceMembersTable.userId, row.userId)))
+    const [ownerRow] = await db
+      .select({
+        name: usersTable.name,
+        email: usersTable.email,
+        role: workspaceMembersTable.role,
+      })
+      .from(usersTable)
+      .leftJoin(
+        workspaceMembersTable,
+        and(eq(workspaceMembersTable.userId, usersTable.id), eq(workspaceMembersTable.workspaceId, row.workspaceId)),
+      )
+      .where(eq(usersTable.id, row.userId))
       .limit(1);
-    userRole = member?.role ?? null;
+    ownerName = ownerRow?.name ?? null;
+    ownerEmail = ownerRow?.email ?? null;
+    userRole = ownerRow?.role ?? null;
   }
 
   // Non-blocking touch of lastUsedAt
@@ -115,13 +133,17 @@ export async function authenticateMcpBearer(authHeader: string | undefined): Pro
     .where(eq(mcpApiKeysTable.id, row.id))
     .catch(() => {});
 
+  const resolvedActorLabel = ownerName || (row.actorLabel && row.actorLabel !== "muse" ? row.actorLabel : "muse");
+
   return {
     keyId: row.id,
     name: row.name,
-    actorLabel: row.actorLabel || "muse",
+    actorLabel: resolvedActorLabel,
     workspaceId: row.workspaceId,
     userId: row.userId ?? null,
     userRole,
+    ownerName,
+    ownerEmail,
     scopes: filterValidScopes(row.scopes),
   };
 }

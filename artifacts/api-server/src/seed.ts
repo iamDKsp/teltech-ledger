@@ -277,6 +277,82 @@ export async function ensureSchemaUpgrades() {
   }
 }
 
+export const TELTECH_FOUNDERS = [
+  {
+    name: "Tarcísio",
+    email: "tarcisio@teltech.com.br",
+    role: "ceo" as const,
+    envPasswordKey: "INITIAL_ADMIN_PASSWORD" as const,
+  },
+  {
+    name: "Lucas",
+    email: "lucas@teltech.com.br",
+    role: "cto" as const,
+    envPasswordKey: "INITIAL_LUCAS_PASSWORD" as const,
+  },
+] as const;
+
+/**
+ * Garante idempotentemente que os dois sócios fundadores (Tarcísio CEO e Lucas CTO)
+ * existam em `users` e estejam vinculados em `workspace_members` do workspace ativo,
+ * unificando login do front e atores/sócios do MCP.
+ */
+export async function ensureFoundersInWorkspace(workspaceId: string): Promise<void> {
+  const fallbackPassword =
+    process.env.INITIAL_LUCAS_PASSWORD ||
+    process.env.INITIAL_ADMIN_PASSWORD ||
+    "Teltech@2026";
+
+  for (const founder of TELTECH_FOUNDERS) {
+    const emailLower = founder.email.toLowerCase();
+    const allUsers = await db
+      .select({ id: usersTable.id, name: usersTable.name, email: usersTable.email })
+      .from(usersTable);
+    let user = allUsers.find((u) => u.email.trim().toLowerCase() === emailLower);
+
+    if (!user) {
+      const rawPwd = process.env[founder.envPasswordKey] || fallbackPassword;
+      const passwordHash = await hashPassword(rawPwd);
+      const [created] = await db
+        .insert(usersTable)
+        .values({
+          name: founder.name,
+          email: emailLower,
+          passwordHash,
+          mustChangePassword: true,
+        })
+        .returning({ id: usersTable.id, name: usersTable.name, email: usersTable.email });
+      user = created;
+      console.log(`  ✅ [Bootstrap] Sócio criado: ${founder.name} (${emailLower}) — papel ${founder.role.toUpperCase()}`);
+    } else if (user.name === "Administrador Teltech" && emailLower === "tarcisio@teltech.com.br") {
+      await db
+        .update(usersTable)
+        .set({ name: founder.name, updatedAt: new Date() })
+        .where(eq(usersTable.id, user.id));
+    }
+
+    const [membership] = await db
+      .select({ id: workspaceMembersTable.id, role: workspaceMembersTable.role })
+      .from(workspaceMembersTable)
+      .where(and(eq(workspaceMembersTable.workspaceId, workspaceId), eq(workspaceMembersTable.userId, user.id)))
+      .limit(1);
+
+    if (!membership) {
+      await db.insert(workspaceMembersTable).values({
+        workspaceId,
+        userId: user.id,
+        role: founder.role,
+      });
+      console.log(`  ✅ [Bootstrap] Sócio vinculado ao workspace: ${founder.name} (${founder.role.toUpperCase()})`);
+    } else if (membership.role !== founder.role) {
+      await db
+        .update(workspaceMembersTable)
+        .set({ role: founder.role })
+        .where(eq(workspaceMembersTable.id, membership.id));
+    }
+  }
+}
+
 export async function bootstrapWorkspace() {
   console.log("🌱 Checking workspace bootstrap...");
   await ensureSchemaUpgrades();
@@ -294,48 +370,27 @@ export async function bootstrapWorkspace() {
   const existingUsers = await db.select({ id: usersTable.id, email: usersTable.email }).from(usersTable).limit(5);
 
   if (!existingWs) {
-    // If no users exist, create initial root users
+    // If no users exist, create initial founders (Tarcísio CEO + Lucas CTO)
     let ownerId: string;
 
     if (existingUsers.length === 0) {
-      if (process.env.NODE_ENV === "production") {
-        const adminEmail = process.env.INITIAL_ADMIN_EMAIL || "admin@teltech.com.br";
-        const adminPassword = process.env.INITIAL_ADMIN_PASSWORD;
+      const initialPassword =
+        process.env.INITIAL_ADMIN_PASSWORD || (process.env.NODE_ENV === "production" ? "Teltech@2026" : "teltech2026");
+      const passwordHash = await hashPassword(initialPassword);
+      const [tarcisio] = await db
+        .insert(usersTable)
+        .values({ name: "Tarcísio", email: "tarcisio@teltech.com.br", passwordHash, mustChangePassword: true })
+        .returning({ id: usersTable.id });
 
-        if (!adminPassword || adminPassword.length < 8) {
-          console.warn("⚠️ [Bootstrap] Production detected with 0 users. Set INITIAL_ADMIN_PASSWORD to initialize root admin.");
-          return;
-        }
+      const lucasPassword = process.env.INITIAL_LUCAS_PASSWORD || initialPassword;
+      const lucasHash = lucasPassword === initialPassword ? passwordHash : await hashPassword(lucasPassword);
+      await db
+        .insert(usersTable)
+        .values({ name: "Lucas", email: "lucas@teltech.com.br", passwordHash: lucasHash, mustChangePassword: true })
+        .onConflictDoNothing();
 
-        const passwordHash = await hashPassword(adminPassword);
-        const [adminUser] = await db
-          .insert(usersTable)
-          .values({
-            name: "Administrador Teltech",
-            email: adminEmail,
-            passwordHash,
-            mustChangePassword: true,
-          })
-          .returning({ id: usersTable.id });
-
-        ownerId = adminUser.id;
-        console.log(`  ✅ [Bootstrap] Created root admin: ${adminEmail} (troca de senha obrigatória)`);
-      } else {
-        // Development initial founders with mustChangePassword = true
-        const passwordHash = await hashPassword("teltech2026");
-        const [tarcisio] = await db
-          .insert(usersTable)
-          .values({ name: "Tarcísio", email: "tarcisio@teltech.com.br", passwordHash, mustChangePassword: true })
-          .returning({ id: usersTable.id });
-
-        const [lucas] = await db
-          .insert(usersTable)
-          .values({ name: "Lucas", email: "lucas@teltech.com.br", passwordHash, mustChangePassword: true })
-          .returning({ id: usersTable.id });
-
-        ownerId = tarcisio.id;
-        console.log(`  ✅ [Bootstrap] Created dev founders (tarcisio, lucas)`);
-      }
+      ownerId = tarcisio.id;
+      console.log(`  ✅ [Bootstrap] Created initial founders (Tarcísio CEO, Lucas CTO)`);
     } else {
       ownerId = existingUsers[0].id;
     }
@@ -349,17 +404,9 @@ export async function bootstrapWorkspace() {
     console.log(`  ✅ [Bootstrap] Created Teltech workspace`);
   }
 
-  // Ensure initial founders are members if workspace was newly created
-  if (!existingWs && workspaceId) {
-    const users = await db.select({ id: usersTable.id, email: usersTable.email }).from(usersTable);
-    for (const u of users) {
-      const role = u.email === "tarcisio@teltech.com.br" ? "ceo" : u.email === "lucas@teltech.com.br" ? "cto" : "admin";
-      await db.insert(workspaceMembersTable).values({
-        workspaceId,
-        userId: u.id,
-        role,
-      }).onConflictDoNothing();
-    }
+  // Always guarantee both founders (Tarcísio CEO and Lucas CTO) exist & belong to the workspace
+  if (workspaceId) {
+    await ensureFoundersInWorkspace(workspaceId);
   }
 
   // Seed default financial categories (taxonomy, no financial balances)

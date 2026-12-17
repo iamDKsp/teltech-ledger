@@ -20,10 +20,21 @@ import { API } from "../lib/api";
 import { confirmDialog } from "./finance-ui";
 import { McpApiLibraryPanel } from "./McpApiLibraryPanel";
 
+interface McpWorkspaceMember {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+}
+
 interface McpApiKeyRow {
   id: string;
   name: string;
   actorLabel: string;
+  userId?: string | null;
+  ownerName?: string | null;
+  ownerEmail?: string | null;
+  ownerRole?: string | null;
   keyPrefix: string;
   scopes: string[];
   isActive: boolean;
@@ -37,6 +48,9 @@ interface McpAuditRow {
   modulo: string;
   ferramenta: string;
   ator: string;
+  origem?: string;
+  ator_exibicao?: string;
+  usuario_id?: string | null;
   nivel_risco: "read" | "tier1_direct" | "tier2_confirmed";
   confirmado: boolean;
   dry_run: boolean;
@@ -200,7 +214,8 @@ const MODULE_OPTIONS = [
 export function McpSettingsPanel() {
   const [activeTab, setActiveTab] = useState<"keys" | "audit" | "docs">("keys");
   const [keys, setKeys] = useState<McpApiKeyRow[]>([]);
-  const [totalTools, setTotalTools] = useState<number>(96);
+  const [members, setMembers] = useState<McpWorkspaceMember[]>([]);
+  const [totalTools, setTotalTools] = useState<number>(99);
   const [toolsByScope, setToolsByScope] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -211,11 +226,12 @@ export function McpSettingsPanel() {
   const [auditLoading, setAuditLoading] = useState(false);
   const [auditModule, setAuditModule] = useState("todos");
   const [auditStatus, setAuditStatus] = useState("todos");
+  const [auditActor, setAuditActor] = useState("todos");
   const [expandedAuditId, setExpandedAuditId] = useState<string | null>(null);
 
-  // Form state (default safe read-only total)
+  // Form state (key strictly bound to a real workspace owner: Tarcísio or Lucas)
+  const [ownerUserId, setOwnerUserId] = useState<string>("");
   const [name, setName] = useState("Muse — Tarcísio (Super Muse)");
-  const [actorLabel, setActorLabel] = useState("muse");
   const [selectedScopes, setSelectedScopes] = useState<string[]>(PRESETS[0].scopes);
   const [newlyCreatedToken, setNewlyCreatedToken] = useState<string | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
@@ -232,10 +248,15 @@ export function McpSettingsPanel() {
     try {
       const res = await API.get<{
         keys: McpApiKeyRow[];
+        members?: McpWorkspaceMember[];
         totalTools?: number;
         toolsByScope?: Record<string, number>;
       }>("/finance/mcp-keys");
       setKeys(res?.keys ?? []);
+      if (Array.isArray(res?.members) && res.members.length > 0) {
+        setMembers(res.members);
+        setOwnerUserId((prev) => prev || res.members![0].id);
+      }
       if (res?.totalTools) setTotalTools(res.totalTools);
       if (res?.toolsByScope) setToolsByScope(res.toolsByScope);
     } catch (err: any) {
@@ -251,6 +272,7 @@ export function McpSettingsPanel() {
       const qs = new URLSearchParams();
       if (auditModule !== "todos") qs.set("modulo", auditModule);
       if (auditStatus !== "todos") qs.set("status", auditStatus);
+      if (auditActor !== "todos") qs.set("ator", auditActor);
       qs.set("por_pagina", "40");
       const res = await API.get<{ registros: McpAuditRow[] }>(`/finance/mcp-audit?${qs.toString()}`);
       setAuditRows(res?.registros ?? []);
@@ -259,7 +281,7 @@ export function McpSettingsPanel() {
     } finally {
       setAuditLoading(false);
     }
-  }, [auditModule, auditStatus]);
+  }, [auditModule, auditStatus, auditActor]);
 
   useEffect(() => {
     void loadKeys();
@@ -291,7 +313,7 @@ export function McpSettingsPanel() {
       setCreating(true);
       const res = await API.post<{ key: McpApiKeyRow; token: string }>("/finance/mcp-keys", {
         name: name.trim(),
-        actorLabel: actorLabel.trim() || "muse",
+        userId: ownerUserId || undefined,
         scopes: selectedScopes,
       });
       setNewlyCreatedToken(res.token);
@@ -670,12 +692,17 @@ export function McpSettingsPanel() {
                 />
               </div>
               <div>
-                <label style={{ display: "block", fontSize: 11, color: "hsl(240 5% 65%)", marginBottom: 4 }}>Ator na auditoria</label>
-                <input
-                  type="text"
-                  value={actorLabel}
-                  onChange={(e) => setActorLabel(e.target.value)}
-                  placeholder="muse"
+                <label style={{ display: "block", fontSize: 11, color: "hsl(240 5% 65%)", marginBottom: 4 }}>
+                  Usuário dono da chave (ator na auditoria)
+                </label>
+                <select
+                  value={ownerUserId}
+                  onChange={(e) => {
+                    const uid = e.target.value;
+                    setOwnerUserId(uid);
+                    const picked = members.find((m) => m.id === uid);
+                    if (picked) setName(`Muse — ${picked.name}`);
+                  }}
                   style={{
                     width: "100%",
                     background: "#111113",
@@ -686,7 +713,13 @@ export function McpSettingsPanel() {
                     fontSize: 13,
                     boxSizing: "border-box",
                   }}
-                />
+                >
+                  {members.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} ({m.role.toUpperCase()})
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
 
@@ -800,10 +833,24 @@ export function McpSettingsPanel() {
                     <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                       <Shield size={16} style={{ color: k.isActive ? "hsl(152 65% 45%)" : "#71717a" }} />
                       <div>
-                        <div style={{ fontSize: 14, fontWeight: 700, color: "#fafafa" }}>
-                          {k.name}{" "}
-                          <span style={{ fontSize: 11, fontWeight: 600, color: "hsl(240 5% 65%)", marginLeft: 6 }}>
-                            ator: {k.actorLabel} · {k.scopes.length} escopos
+                        <div style={{ fontSize: 14, fontWeight: 700, color: "#fafafa", display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span>{k.name}</span>
+                          <span
+                            style={{
+                              fontSize: 10,
+                              fontWeight: 700,
+                              padding: "2px 8px",
+                              borderRadius: 12,
+                              background: "hsl(265 85% 62% / 0.16)",
+                              border: "1px solid hsl(265 85% 62% / 0.4)",
+                              color: "#e9d5ff",
+                            }}
+                          >
+                            Dono: {k.ownerName || k.actorLabel}
+                            {k.ownerRole ? ` (${k.ownerRole.toUpperCase()})` : ""}
+                          </span>
+                          <span style={{ fontSize: 11, fontWeight: 600, color: "hsl(240 5% 65%)" }}>
+                            {k.scopes.length} escopos
                           </span>
                         </div>
                         <div style={{ fontSize: 11, color: "hsl(240 5% 65%)", marginTop: 2 }}>
@@ -926,6 +973,25 @@ export function McpSettingsPanel() {
               <option value="denied">Negado</option>
               <option value="error">Erro</option>
             </select>
+            <select
+              value={auditActor}
+              onChange={(e) => setAuditActor(e.target.value)}
+              style={{
+                background: "#111113",
+                border: "1px solid hsl(240 4% 20%)",
+                borderRadius: 8,
+                padding: "7px 10px",
+                color: "#fafafa",
+                fontSize: 12,
+              }}
+            >
+              <option value="todos">Ator: todos</option>
+              {members.map((m) => (
+                <option key={m.id} value={m.name}>
+                  {m.name} ({m.role.toUpperCase()})
+                </option>
+              ))}
+            </select>
             <span style={{ fontSize: 11, color: "hsl(240 5% 65%)", marginLeft: "auto" }}>
               Exibindo {auditRows.length} registros recentes (parâmetros sensíveis mascarados)
             </span>
@@ -991,7 +1057,7 @@ export function McpSettingsPanel() {
                       <span style={{ fontSize: 11, fontWeight: 700, color: "hsl(265 85% 74%)" }}>{row.modulo}</span>
                       <code style={{ fontSize: 12, color: "#fafafa", fontWeight: 600 }}>{row.ferramenta}</code>
                       <span style={{ fontSize: 11, color: "hsl(240 5% 65%)" }}>
-                        ator: {row.ator} · {row.duracao_ms}ms
+                        {row.ator_exibicao || `${row.ator} (via Muse)`} · {row.duracao_ms}ms
                       </span>
                       <span style={{ fontSize: 11, color: "hsl(240 5% 58%)", marginLeft: "auto" }}>
                         {row.criado_em ?? ""}

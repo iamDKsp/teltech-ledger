@@ -23,9 +23,26 @@ type Profile = {
 };
 
 const BASE_PROFILES: Profile[] = [
-  { name: "Tarcísio", email: "tarcisio@teltech.com.br", role: "Sócio Co-Founder", tagline: "Estratégia, Finanças & Inteligência Técnica", initials: "TS", color: "hsl(265 85% 62%)", avatarUrl: null },
-  { name: "Lucas",    email: "lucas@teltech.com.br",    role: "Sócio Co-Founder", tagline: "Arquitetura Arcana, Engenharia & Inovação",    initials: "LM", color: "hsl(152 65% 45%)", avatarUrl: null },
+  { name: "Tarcísio", email: "tarcisio@teltech.com.br", role: "CEO · Sócio Co-Founder", tagline: "Estratégia, Finanças & Inteligência Técnica", initials: "TS", color: "hsl(265 85% 62%)", avatarUrl: null },
+  { name: "Lucas",    email: "lucas@teltech.com.br",    role: "CTO · Sócio Co-Founder", tagline: "Arquitetura Arcana, Engenharia & Inovação",    initials: "LM", color: "hsl(152 65% 45%)", avatarUrl: null },
 ];
+
+function roleLabelForLogin(role?: string | null): string {
+  switch ((role ?? "").toLowerCase()) {
+    case "ceo": return "CEO · Sócio Co-Founder";
+    case "cto": return "CTO · Sócio Co-Founder";
+    case "cmo": return "CMO · Sócio";
+    case "owner": return "Sócio Proprietário";
+    case "admin": return "Administrador";
+    default: return "Equipe Teltech";
+  }
+}
+
+function initialsFromName(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+  return name.slice(0, 2).toUpperCase() || "TT";
+}
 
 // ─── Login Page ───────────────────────────────────────────────────────────────
 
@@ -68,18 +85,28 @@ export function LoginPage({ onFaceIdSuccess }: { onFaceIdSuccess?: () => void } 
     } catch {}
   }, [profiles]);
 
-  // Fetch real avatars from API
+  // Fetch real users & avatars from the exact same database table used by MCP
   useEffect(() => {
     fetch(`${API_BASE}/api/auth/public/users`)
       .then(r => r.json())
       .then(data => {
-        if (data.users) {
-          setProfiles(prev =>
-            prev.map(p => {
-              const dbUser = data.users.find((u: any) => u.email === p.email);
-              return { ...p, avatarUrl: dbUser?.avatarUrl || null };
-            })
-          );
+        if (Array.isArray(data.users) && data.users.length > 0) {
+          const palette = ["hsl(265 85% 62%)", "hsl(152 65% 45%)", "hsl(210 85% 60%)", "hsl(38 92% 55%)"];
+          const hydrated: Profile[] = data.users.map((u: any, idx: number) => {
+            const emailLower = String(u.email ?? "").trim().toLowerCase();
+            const preset = BASE_PROFILES.find(bp => bp.email.toLowerCase() === emailLower);
+            return {
+              name: u.name || preset?.name || emailLower.split("@")[0],
+              email: u.email,
+              role: roleLabelForLogin(u.role) || preset?.role || "Equipe Teltech",
+              tagline: preset?.tagline || "Teltech Ledger Workspace",
+              initials: preset?.initials || initialsFromName(u.name || emailLower),
+              color: preset?.color || palette[idx % palette.length],
+              avatarUrl: u.avatarUrl || null,
+            };
+          });
+          setProfiles(hydrated);
+          setSelected(prev => hydrated.find(h => h.email.toLowerCase() === prev.email.toLowerCase()) ?? hydrated[0]);
         }
       })
       .catch(() => {});

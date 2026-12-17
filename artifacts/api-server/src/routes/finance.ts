@@ -23,6 +23,7 @@ import {
   teamCommissionsTable,
   tasksTable,
   workspacesTable,
+  indicacoesTable,
 } from "@workspace/db";
 import { eq, and, or, lt, desc, sql, inArray, isNotNull, isNull } from "drizzle-orm";
 import { requireAuth, type AuthenticatedRequest } from "../middlewares/auth";
@@ -41,13 +42,22 @@ import { ALL_MCP_SCOPES, MCP_SCOPE_PRESETS } from "../mcp/types";
 import { ALL_MCP_TOOLS } from "../mcp/server";
 import {
   FinanceDomainError,
+  calculateActiveMrr,
   computeOverdueInfo,
   formatDateISO,
+  isAbonadoTransaction,
   normalizeCostTypeToDb,
   normalizePaymentMethodToDb,
   parseIsoDateToNoonUtc,
   todaySaoPauloISO,
 } from "../services/finance-format";
+import {
+  applyPendingReferralCreditsForClientInTx,
+  cancelClientInTx,
+  processReferralOnPaymentInTx,
+  registerReferralInTx,
+  revertReferralOnPaymentReversalInTx,
+} from "../services/referrals-domain";
 import {
   getMonthlyDre,
   getProductProfitability,
@@ -243,42 +253,27 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
     const monthOutflowPending = monthTxs.filter(t => t.type === "outflow" && t.status === "pending").reduce((s, t) => s + t.amount, 0);
     const monthGrossBalance = monthInflow - monthOutflow;
 
-    // ── Contracted MRR: Soma real de todas as mensalidades recorrentes contratadas de clientes ativos
-    const activeClientIds = new Set(clients.filter(c => c.status === "active").map(c => c.id));
-    const activeSaleIds = new Set(sales.filter(s => s.status === "active" && activeClientIds.has(s.clientId)).map(s => s.id));
-    const activeSubs = saleItems.filter(i => activeSaleIds.has(i.saleId) && (i.status === "active" || i.status === "awaiting_start"));
-
-    let contractedMrr = 0;
-    for (const item of activeSubs) {
-      if (item.fixedAmount && item.fixedAmount > 0) {
-        contractedMrr += item.fixedAmount;
-      } else {
-        const itemMods = saleModules.filter(m => m.saleItemId === item.id);
-        const t = now.getTime();
-        const activeMods = itemMods.filter(m => {
-          const s = new Date(m.startDate).getTime();
-          const e = m.endDate ? new Date(m.endDate).getTime() : null;
-          return s <= t && (e === null || e >= t);
-        });
-        const modsTotal = (activeMods.length > 0 ? activeMods : itemMods).reduce((sum, m) => sum + m.price, 0);
-        contractedMrr += modsTotal;
-      }
-    }
-
-    // ── MRR Previsto no Mês: Faturas recorrentes com vencimento especificamente neste mês civil
-    const monthMrr = monthTxs
-      .filter(t => t.type === "inflow" && (t.isRecurring || t.revenueType === "recurring") && t.status !== "cancelled")
-      .reduce((s, t) => s + t.amount, 0);
-
-    // O MRR principal reflete o total contratado da carteira ativa (ou monthMrr como fallback)
-    const mrr = contractedMrr > 0 ? contractedMrr : monthMrr;
+    // ── Contracted MRR & MRR Previsto no Mês (exclui clientes/vendas cancelados e mensalidades abonadas)
+    const selectedPeriodKey = `${reqYear}-${String(reqMonth + 1).padStart(2, "0")}`;
+    const mrrCalc = calculateActiveMrr({
+      clients,
+      sales,
+      saleItems,
+      saleModules,
+      transactions,
+      periodKey: selectedPeriodKey,
+      now,
+    });
+    const contractedMrr = mrrCalc.contractedMrrCents;
+    const monthMrr = mrrCalc.monthMrrCents;
+    const mrr = mrrCalc.mrrCents;
 
     // ── Receita pontual (projetos/entradas) prevista no mês e receita contratada para meses futuros
     const oneTimeContracted = monthTxs
-      .filter(t => t.type === "inflow" && t.revenueType === "one_time" && t.status !== "cancelled")
+      .filter(t => t.type === "inflow" && t.revenueType === "one_time" && t.status !== "cancelled" && !isAbonadoTransaction(t))
       .reduce((s, t) => s + t.amount, 0);
     const contractedReceivable = transactions
-      .filter(t => t.type === "inflow" && t.saleId && t.status === "pending" && new Date(t.dueDate) > endOfMonth)
+      .filter(t => t.type === "inflow" && t.saleId && t.status === "pending" && !isAbonadoTransaction(t) && new Date(t.dueDate) > endOfMonth)
       .reduce((s, t) => s + t.amount, 0);
 
     // ── Fluxo de Caixa Realizado no Mês (agrupado por paidAt com fallback para dueDate)
@@ -319,7 +314,7 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
 
     // ── Orphan Account ("Conta Geral") count
     const activeAccountIds = new Set(accounts.map(a => a.id));
-    const orphanTxs = transactions.filter(t => t.status !== "cancelled" && (!t.accountId || !activeAccountIds.has(t.accountId)));
+    const orphanTxs = transactions.filter(t => t.status !== "cancelled" && !isAbonadoTransaction(t) && (!t.accountId || !activeAccountIds.has(t.accountId)));
     const orphanAccountTransactionsCount = orphanTxs.length;
     const orphanAccountPaidCount = orphanTxs.filter(t => t.status === "paid").length;
 
@@ -672,7 +667,7 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
     const macroGrandTotal = createEmptyAmount();
 
     for (const tx of transactions) {
-      if (tx.type !== "inflow" || tx.status === "cancelled") continue;
+      if (tx.type !== "inflow" || tx.status === "cancelled" || isAbonadoTransaction(tx)) continue;
 
       const txDate = new Date(tx.dueDate);
       const txMonthKey = `${txDate.getFullYear()}-${String(txDate.getMonth() + 1).padStart(2, "0")}`;
@@ -757,8 +752,10 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
     res.json({
       dashboard: {
         mrr,
-        contractedMrr: contractedMrr || mrr,
+        contractedMrr,
         monthMrr,
+        abonadoMonthAmount: mrrCalc.abonadoMonthCents,
+        abonadoMonthCount: mrrCalc.abonadoMonthCount,
         oneTimeContracted,
         contractedReceivable,
         monthInflow, monthInflowPending,
@@ -1077,22 +1074,34 @@ router.get("/clients", requireAuth, async (req: Request, res: Response) => {
     const workspaceId = await getWorkspaceId(req);
     if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
 
-    const rows = await db
-      .select({
-        client: clientsTable,
-        projectName: projectsTable.name,
-        projectColor: projectsTable.color,
-      })
-      .from(clientsTable)
-      .leftJoin(projectsTable, eq(clientsTable.projectId, projectsTable.id))
-      .where(eq(clientsTable.workspaceId, workspaceId))
-      .orderBy(clientsTable.name);
+    const [rows, indicacoes] = await Promise.all([
+      db
+        .select({
+          client: clientsTable,
+          projectName: projectsTable.name,
+          projectColor: projectsTable.color,
+        })
+        .from(clientsTable)
+        .leftJoin(projectsTable, eq(clientsTable.projectId, projectsTable.id))
+        .where(eq(clientsTable.workspaceId, workspaceId))
+        .orderBy(clientsTable.name),
+      db.select().from(indicacoesTable).where(eq(indicacoesTable.workspaceId, workspaceId)),
+    ]);
 
-    const clients = rows.map(r => ({
-      ...r.client,
-      projectName: r.projectName ?? undefined,
-      projectColor: r.projectColor ?? undefined,
-    }));
+    const nameById = new Map(rows.map((r) => [r.client.id, r.client.name]));
+
+    const clients = rows.map(r => {
+      const feitas = indicacoes.filter((i) => i.clienteIndicadorId === r.client.id);
+      return {
+        ...r.client,
+        projectName: r.projectName ?? undefined,
+        projectColor: r.projectColor ?? undefined,
+        indicadoPorNome: r.client.indicadoPorClienteId ? (nameById.get(r.client.indicadoPorClienteId) ?? null) : null,
+        indicacoesFeitasCount: feitas.length,
+        abonosPendentesCount: feitas.filter((i) => i.status === "abono_gerado").length,
+        abonosAplicadosCount: feitas.filter((i) => i.status === "abono_aplicado").length,
+      };
+    });
 
     res.json({ clients });
   } catch (err) {
@@ -1105,28 +1114,50 @@ router.post("/clients", requireAuth, async (req: Request, res: Response) => {
   try {
     const workspaceId = await getWorkspaceId(req);
     if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
 
-    const { name, document, email, phone, notes, whatsappOptIn, projectId, responsibleUserId } = req.body;
+    const {
+      name, document, email, phone, notes, whatsappOptIn, projectId, responsibleUserId,
+      indicadoPorClienteId, indicado_por_cliente_id,
+    } = req.body;
     if (!name) { res.status(400).json({ error: "name is required" }); return; }
     if (whatsappOptIn !== undefined && typeof whatsappOptIn !== "boolean") {
       res.status(400).json({ error: "whatsappOptIn must be a boolean" }); return;
     }
 
-    const [client] = await db
-      .insert(clientsTable)
-      .values({
-        workspaceId, name, document, email, phone, notes,
-        whatsappOptIn: whatsappOptIn === true,
-        whatsappOptInAt: whatsappOptIn === true ? new Date() : null,
-        projectId: projectId || null,
-        responsibleUserId: responsibleUserId || null,
-      })
-      .returning();
+    const referrerId = (indicadoPorClienteId ?? indicado_por_cliente_id ?? null) as string | null;
+    const actor = buildUiActor(req, userInfo, "POST /finance/clients");
 
-    res.status(201).json({ client });
+    const result = await db.transaction(async (tx) => {
+      const [client] = await tx
+        .insert(clientsTable)
+        .values({
+          workspaceId, name, document, email, phone, notes,
+          whatsappOptIn: whatsappOptIn === true,
+          whatsappOptInAt: whatsappOptIn === true ? new Date() : null,
+          projectId: projectId || null,
+          responsibleUserId: responsibleUserId || null,
+          indicadoPorClienteId: referrerId || null,
+        })
+        .returning();
+
+      let indicacao = null;
+      if (referrerId) {
+        const reg = await registerReferralInTx(tx, {
+          workspaceId,
+          clienteIndicadorId: referrerId,
+          clienteIndicadoId: client.id,
+          actor,
+        });
+        indicacao = reg.indicacao;
+      }
+
+      return { client, indicacao };
+    });
+
+    res.status(201).json(result);
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Internal server error" });
+    sendDomainError(res, err);
   }
 });
 
@@ -1134,16 +1165,20 @@ router.put("/clients/:id", requireAuth, async (req: Request, res: Response) => {
   try {
     const workspaceId = await getWorkspaceId(req);
     if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
     const id = req.params.id as string;
 
-    const { name, document, email, phone, notes, status, whatsappOptIn, projectId, responsibleUserId } = req.body;
+    const {
+      name, document, email, phone, notes, status, whatsappOptIn, projectId, responsibleUserId,
+      indicadoPorClienteId, indicado_por_cliente_id, reason, motivo,
+    } = req.body;
     if (whatsappOptIn !== undefined && typeof whatsappOptIn !== "boolean") {
       res.status(400).json({ error: "whatsappOptIn must be a boolean" }); return;
     }
     if (phone !== undefined && phone !== null && typeof phone !== "string") {
       res.status(400).json({ error: "phone must be a string or null" }); return;
     }
-    const [existing] = await db.select({ phone: clientsTable.phone })
+    const [existing] = await db.select()
       .from(clientsTable)
       .where(and(eq(clientsTable.id, id), eq(clientsTable.workspaceId, workspaceId)))
       .limit(1);
@@ -1157,23 +1192,76 @@ router.put("/clients/:id", requireAuth, async (req: Request, res: Response) => {
         whatsappOptIn,
         whatsappOptInAt: whatsappOptIn ? sql`coalesce(${clientsTable.whatsappOptInAt}, now())` : null,
       };
-    const [client] = await db
-      .update(clientsTable)
-      .set({
-        name, document, email, phone, notes, status,
-        projectId: projectId ?? undefined,
-        ...(responsibleUserId !== undefined ? { responsibleUserId: responsibleUserId || null } : {}),
-        ...optInUpdate,
-        updatedAt: new Date(),
-      })
-      .where(and(eq(clientsTable.id, id), eq(clientsTable.workspaceId, workspaceId)))
-      .returning();
+    const referrerInput = indicadoPorClienteId !== undefined ? indicadoPorClienteId : indicado_por_cliente_id;
+    const actor = buildUiActor(req, userInfo, "PUT /finance/clients/:id");
 
-    if (!client) { res.status(404).json({ error: "Client not found" }); return; }
-    res.json({ client });
+    const updated = await db.transaction(async (tx) => {
+      const [client] = await tx
+        .update(clientsTable)
+        .set({
+          name, document, email, phone, notes, status,
+          projectId: projectId ?? undefined,
+          ...(responsibleUserId !== undefined ? { responsibleUserId: responsibleUserId || null } : {}),
+          ...optInUpdate,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(clientsTable.id, id), eq(clientsTable.workspaceId, workspaceId)))
+        .returning();
+
+      if (status === "inactive" && existing.status !== "inactive") {
+        const cancelled = await cancelClientInTx(tx, {
+          workspaceId,
+          clientId: id,
+          reason: typeof reason === "string" ? reason : typeof motivo === "string" ? motivo : null,
+          actor,
+        });
+        return cancelled.client;
+      }
+
+      if (referrerInput && referrerInput !== existing.indicadoPorClienteId) {
+        await registerReferralInTx(tx, {
+          workspaceId,
+          clienteIndicadorId: String(referrerInput),
+          clienteIndicadoId: id,
+          actor,
+          triggerIfAlreadyPaid: true,
+        });
+        const [refreshed] = await tx.select().from(clientsTable).where(eq(clientsTable.id, id)).limit(1);
+        return refreshed ?? client;
+      }
+
+      return client;
+    });
+
+    if (!updated) { res.status(404).json({ error: "Client not found" }); return; }
+    res.json({ client: updated });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Internal server error" });
+    sendDomainError(res, err);
+  }
+});
+
+router.post("/clients/:id/cancel", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
+    const id = req.params.id as string;
+    const reason = typeof req.body?.reason === "string" ? req.body.reason : typeof req.body?.motivo === "string" ? req.body.motivo : null;
+    const cancelOverdue = req.body?.cancelOverdue === true || req.body?.cancelar_vencidos === true;
+
+    const result = await db.transaction((tx) =>
+      cancelClientInTx(tx, {
+        workspaceId,
+        clientId: id,
+        reason,
+        cancelOverdue,
+        actor: buildUiActor(req, userInfo, "POST /finance/clients/:id/cancel"),
+      }),
+    );
+
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    sendDomainError(res, err);
   }
 });
 
@@ -1181,6 +1269,7 @@ router.delete("/clients/:id", requireAuth, async (req: Request, res: Response) =
   try {
     const workspaceId = await getWorkspaceId(req);
     if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
     const id = req.params.id as string;
 
     const [client] = await db
@@ -1191,44 +1280,47 @@ router.delete("/clients/:id", requireAuth, async (req: Request, res: Response) =
 
     if (!client) { res.status(404).json({ error: "Cliente não encontrado" }); return; }
 
-    // Verifica se possui transações vinculadas no Livro Caixa
-    const [txCount] = await db
-      .select({ count: sql<number>`count(*)::int` })
-      .from(financialTransactionsTable)
-      .where(and(eq(financialTransactionsTable.clientId, id), eq(financialTransactionsTable.workspaceId, workspaceId), isNull(financialTransactionsTable.deletedAt)));
+    // Verifica se possui transações, vendas ou indicações vinculadas
+    const [[txCount], [salesCount], [refCount]] = await Promise.all([
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(financialTransactionsTable)
+        .where(and(eq(financialTransactionsTable.clientId, id), eq(financialTransactionsTable.workspaceId, workspaceId), isNull(financialTransactionsTable.deletedAt))),
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(clientSalesTable)
+        .where(and(eq(clientSalesTable.clientId, id), eq(clientSalesTable.workspaceId, workspaceId))),
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(indicacoesTable)
+        .where(and(
+          eq(indicacoesTable.workspaceId, workspaceId),
+          or(eq(indicacoesTable.clienteIndicadorId, id), eq(indicacoesTable.clienteIndicadoId, id)),
+        )),
+    ]);
 
-    const hasTransactions = Boolean(txCount && txCount.count > 0);
+    const hasHistory = Boolean((txCount && txCount.count > 0) || (salesCount && salesCount.count > 0) || (refCount && refCount.count > 0));
 
-    if (hasTransactions) {
-      // Governança Contábil: mantém o histórico fiscal, cancela o contrato e inativa o cliente
-      await db.transaction(async (tx) => {
-        await tx
-          .update(clientsTable)
-          .set({ status: "inactive", whatsappOptIn: false, whatsappOptInAt: null, updatedAt: new Date() })
-          .where(and(eq(clientsTable.id, id), eq(clientsTable.workspaceId, workspaceId)));
-
-        await tx
-          .update(clientContractsTable)
-          .set({ status: "cancelled", updatedAt: new Date() })
-          .where(and(eq(clientContractsTable.clientId, id), eq(clientContractsTable.workspaceId, workspaceId)));
-
-        await tx
-          .update(whatsappMessagesTable)
-          .set({ status: "skipped", lastError: "Contrato cancelado / cliente inativado", updatedAt: new Date() })
-          .where(and(
-            eq(whatsappMessagesTable.workspaceId, workspaceId),
-            eq(whatsappMessagesTable.clientId, id),
-            inArray(whatsappMessagesTable.status, ["queued", "retry"])
-          ));
-      });
+    if (hasHistory) {
+      // Governança Contábil: cancela contrato, vendas, lançamentos futuros pendentes e créditos/indicações em aberto
+      const summary = await db.transaction((tx) =>
+        cancelClientInTx(tx, {
+          workspaceId,
+          clientId: id,
+          reason: typeof req.body?.reason === "string" ? req.body.reason : "Cancelamento de cliente",
+          cancelOverdue: req.body?.cancelOverdue === true || req.body?.cancelar_vencidos === true,
+          actor: buildUiActor(req, userInfo, "DELETE /finance/clients/:id"),
+        }),
+      );
 
       res.json({
         ok: true,
         archived: true,
-        message: `Contrato de "${client.name}" cancelado com sucesso. Histórico financeiro preservado e cobranças suspensas.`,
+        summary,
+        message: `Contrato de "${client.name}" cancelado com sucesso. Histórico financeiro preservado, lançamentos futuros e créditos de indicação não usados cancelados.`,
       });
     } else {
-      // Cliente sem faturas vinculadas: remoção completa e definitiva
+      // Cliente sem histórico vinculado: remoção completa e definitiva
       await db.transaction(async (tx) => {
         await tx
           .delete(clientContractsTable)
@@ -1250,8 +1342,105 @@ router.delete("/clients/:id", requireAuth, async (req: Request, res: Response) =
       });
     }
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Internal server error" });
+    sendDomainError(res, err);
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// INDICAÇÕES DE CLIENTES & ABONOS DE MENSALIDADE
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.get("/indicacoes", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+
+    const [rows, clients, txs] = await Promise.all([
+      db
+        .select()
+        .from(indicacoesTable)
+        .where(eq(indicacoesTable.workspaceId, workspaceId))
+        .orderBy(desc(indicacoesTable.createdAt)),
+      db.select({ id: clientsTable.id, name: clientsTable.name, status: clientsTable.status }).from(clientsTable).where(eq(clientsTable.workspaceId, workspaceId)),
+      db.select().from(financialTransactionsTable).where(and(eq(financialTransactionsTable.workspaceId, workspaceId), isNull(financialTransactionsTable.deletedAt))),
+    ]);
+
+    const clientMap = new Map(clients.map((c) => [c.id, c]));
+    const txMap = new Map(txs.map((t) => [t.id, t]));
+
+    let filtered = rows;
+    if (typeof req.query.status === "string" && req.query.status.trim()) {
+      filtered = filtered.filter((r) => r.status === req.query.status);
+    }
+    if (typeof req.query.indicador_id === "string" && req.query.indicador_id.trim()) {
+      filtered = filtered.filter((r) => r.clienteIndicadorId === req.query.indicador_id);
+    }
+    if (typeof req.query.indicado_id === "string" && req.query.indicado_id.trim()) {
+      filtered = filtered.filter((r) => r.clienteIndicadoId === req.query.indicado_id);
+    }
+
+    const indicacoes = filtered.map((r) => {
+      const indicador = clientMap.get(r.clienteIndicadorId);
+      const indicado = clientMap.get(r.clienteIndicadoId);
+      const abonadoTx = r.lancamentoAbonadoId ? txMap.get(r.lancamentoAbonadoId) ?? null : null;
+      return {
+        ...r,
+        indicadorNome: indicador?.name ?? null,
+        indicadorStatus: indicador?.status ?? null,
+        indicadoNome: indicado?.name ?? null,
+        indicadoStatus: indicado?.status ?? null,
+        mensalidadeAbonada: abonadoTx
+          ? {
+              id: abonadoTx.id,
+              description: abonadoTx.description,
+              amount: abonadoTx.amount,
+              dueDate: abonadoTx.dueDate,
+              referenceMonth: abonadoTx.referenceMonth,
+              status: abonadoTx.status,
+              motivoAbono: abonadoTx.motivoAbono,
+              pauseBilling: abonadoTx.pauseBilling,
+            }
+          : null,
+      };
+    });
+
+    res.json({ indicacoes });
+  } catch (err) {
+    sendDomainError(res, err);
+  }
+});
+
+router.post("/indicacoes", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
+
+    const clienteIndicadorId = req.body?.clienteIndicadorId ?? req.body?.cliente_indicador_id;
+    const clienteIndicadoId = req.body?.clienteIndicadoId ?? req.body?.cliente_indicado_id;
+    const vendaIndicadoId = req.body?.vendaIndicadoId ?? req.body?.venda_indicado_id ?? null;
+    const observacoes = req.body?.observacoes ?? req.body?.notes ?? null;
+
+    if (!clienteIndicadorId || !clienteIndicadoId) {
+      res.status(400).json({ error: "cliente_indicador_id e cliente_indicado_id são obrigatórios" });
+      return;
+    }
+
+    const result = await db.transaction((tx) =>
+      registerReferralInTx(tx, {
+        workspaceId,
+        clienteIndicadorId: String(clienteIndicadorId),
+        clienteIndicadoId: String(clienteIndicadoId),
+        vendaIndicadoId: vendaIndicadoId ? String(vendaIndicadoId) : null,
+        observacoes: typeof observacoes === "string" ? observacoes : null,
+        actor: buildUiActor(req, userInfo, "POST /finance/indicacoes"),
+        triggerIfAlreadyPaid: true,
+      }),
+    );
+
+    res.status(201).json(result);
+  } catch (err) {
+    sendDomainError(res, err);
   }
 });
 
@@ -1269,21 +1458,28 @@ router.post("/clients/:id/reactivate", requireAuth, async (req: Request, res: Re
 
     if (!client) { res.status(404).json({ error: "Cliente não encontrado" }); return; }
 
+    const userInfo = await getUserInfo(req, workspaceId);
+    // Reativar cliente nunca ressuscita lançamentos cancelados nem contratos encerrados
     await db.transaction(async (tx) => {
       await tx
         .update(clientsTable)
         .set({ status: "active", updatedAt: new Date() })
         .where(and(eq(clientsTable.id, id), eq(clientsTable.workspaceId, workspaceId)));
 
-      await tx
-        .update(clientContractsTable)
-        .set({ status: "active", updatedAt: new Date() })
-        .where(and(eq(clientContractsTable.clientId, id), eq(clientContractsTable.workspaceId, workspaceId)));
+      await recordFinanceAudit(tx, {
+        workspaceId,
+        actor: buildUiActor(req, userInfo, "POST /finance/clients/:id/reactivate"),
+        action: "reactivated",
+        entityType: "client",
+        entityId: id,
+        beforeJson: { status: "inactive" },
+        afterJson: { status: "active", ressuscita_lancamentos_cancelados: false },
+      });
     });
 
     res.json({
       ok: true,
-      message: `Cliente "${client.name}" e contrato reativados com sucesso.`,
+      message: `Cliente "${client.name}" reativado com sucesso (lançamentos cancelados preservados).`,
     });
   } catch (err) {
     console.error(err);
@@ -1584,6 +1780,8 @@ router.post("/clients/:id/contract/generate-installments", requireAuth, async (r
           costType: null,
           clientId,
           projectId: contract.projectId,
+          revenueType: contract.totalInstallments === null ? "recurring" : "one_time",
+          referenceMonth: `${dueDate.getUTCFullYear()}-${String(dueDate.getUTCMonth() + 1).padStart(2, "0")}`,
           isRecurring: contract.totalInstallments === null,
           recurringInterval: contract.totalInstallments === null ? "monthly" : null,
           installmentNumber: contract.totalInstallments ? (contract.installmentsPaid + i + 1) : null,
@@ -1593,6 +1791,15 @@ router.post("/clients/:id/contract/generate-installments", requireAuth, async (r
         .returning();
 
       created.push(tx);
+    }
+
+    if (contract.totalInstallments === null && created.length > 0) {
+      await db.transaction((tx) =>
+        applyPendingReferralCreditsForClientInTx(tx, {
+          workspaceId,
+          referrerClientId: clientId,
+        }),
+      );
     }
 
     res.json({ created, count: created.length });
@@ -1905,7 +2112,11 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
         }
       } else if (record.type === "inflow") {
         if (record.status === "paid" && record.clientId) {
+          await processReferralOnPaymentInTx(tx, { workspaceId, transaction: record, isPartial: false, actor });
           await enqueuePaymentReceipt(tx, workspaceId, record);
+        } else if (record.status === "pending" && record.clientId && (record.isRecurring || record.revenueType === "recurring")) {
+          await applyPendingReferralCreditsForClientInTx(tx, { workspaceId, referrerClientId: record.clientId, actor });
+          await enqueueMovementAlert(tx, workspaceId, record, userInfo?.userId ?? null, "registered");
         } else {
           await enqueueMovementAlert(tx, workspaceId, record, userInfo?.userId ?? null, record.status === "paid" ? "paid" : "registered");
         }
@@ -1950,6 +2161,13 @@ router.put("/transactions/:id", requireAuth, async (req: Request, res: Response)
       res.status(400).json({
         error: "Forbidden",
         message: "Esta despesa requer aprovação de alçada formal antes de ser marcada como paga",
+      });
+      return;
+    }
+    if (isAbonadoTransaction(existing) && status === "paid") {
+      res.status(409).json({
+        error: "Conflict",
+        message: "Esta mensalidade está abonada e não pode ser marcada como liquidada.",
       });
       return;
     }
@@ -2056,11 +2274,19 @@ router.put("/transactions/:id", requireAuth, async (req: Request, res: Response)
           }
         } else if (transaction.type === "inflow") {
           if (transaction.clientId) {
+            await processReferralOnPaymentInTx(tx, { workspaceId, transaction, isPartial: false, actor });
             await enqueuePaymentReceipt(tx, workspaceId, transaction);
           } else {
             await enqueueMovementAlert(tx, workspaceId, transaction, userInfo?.userId ?? null, "paid");
           }
         }
+      } else if (existing.status === "paid" && transaction.status !== "paid" && transaction.type === "inflow") {
+        await revertReferralOnPaymentReversalInTx(tx, {
+          workspaceId,
+          transaction: existing,
+          reason: paymentNotes?.trim() || "Status alterado manualmente de liquidado para " + transaction.status,
+          actor,
+        });
       }
 
       return transaction;
@@ -2104,6 +2330,7 @@ router.post("/transactions/:id/settle", requireAuth, async (req: Request, res: R
       remainderTransaction: result.remainderTransaction
         ? { ...result.remainderTransaction, computedStatus: computeStatus(result.remainderTransaction) }
         : null,
+      referralOutcome: result.referralOutcome,
     });
   } catch (err) {
     sendDomainError(res, err);
@@ -2131,6 +2358,7 @@ router.post("/transactions/:id/revert-settlement", requireAuth, async (req: Requ
       transaction: { ...result.transaction, computedStatus: computeStatus(result.transaction) },
       revertedAmountCents: result.revertedAmountCents,
       removedRemainderIds: result.removedRemainderIds,
+      referralReversal: result.referralReversal,
     });
   } catch (err) {
     sendDomainError(res, err);
@@ -2713,23 +2941,51 @@ router.get("/mcp-keys", requireAuth, async (req: Request, res: Response) => {
       return;
     }
 
-    const keys = await db
-      .select({
-        id: mcpApiKeysTable.id,
-        name: mcpApiKeysTable.name,
-        actorLabel: mcpApiKeysTable.actorLabel,
-        userId: mcpApiKeysTable.userId,
-        keyPrefix: mcpApiKeysTable.keyPrefix,
-        scopes: mcpApiKeysTable.scopes,
-        isActive: mcpApiKeysTable.isActive,
-        lastUsedAt: mcpApiKeysTable.lastUsedAt,
-        expiresAt: mcpApiKeysTable.expiresAt,
-        createdAt: mcpApiKeysTable.createdAt,
-        revokedAt: mcpApiKeysTable.revokedAt,
-      })
-      .from(mcpApiKeysTable)
-      .where(eq(mcpApiKeysTable.workspaceId, workspaceId))
-      .orderBy(desc(mcpApiKeysTable.createdAt));
+    const [keys, members] = await Promise.all([
+      db
+        .select({
+          id: mcpApiKeysTable.id,
+          name: mcpApiKeysTable.name,
+          actorLabel: mcpApiKeysTable.actorLabel,
+          userId: mcpApiKeysTable.userId,
+          ownerName: usersTable.name,
+          ownerEmail: usersTable.email,
+          ownerRole: workspaceMembersTable.role,
+          keyPrefix: mcpApiKeysTable.keyPrefix,
+          scopes: mcpApiKeysTable.scopes,
+          isActive: mcpApiKeysTable.isActive,
+          lastUsedAt: mcpApiKeysTable.lastUsedAt,
+          expiresAt: mcpApiKeysTable.expiresAt,
+          createdAt: mcpApiKeysTable.createdAt,
+          revokedAt: mcpApiKeysTable.revokedAt,
+        })
+        .from(mcpApiKeysTable)
+        .leftJoin(usersTable, eq(mcpApiKeysTable.userId, usersTable.id))
+        .leftJoin(
+          workspaceMembersTable,
+          and(
+            eq(workspaceMembersTable.userId, mcpApiKeysTable.userId),
+            eq(workspaceMembersTable.workspaceId, workspaceId),
+          ),
+        )
+        .where(eq(mcpApiKeysTable.workspaceId, workspaceId))
+        .orderBy(desc(mcpApiKeysTable.createdAt)),
+      db
+        .select({
+          id: usersTable.id,
+          name: usersTable.name,
+          email: usersTable.email,
+          role: workspaceMembersTable.role,
+        })
+        .from(workspaceMembersTable)
+        .innerJoin(usersTable, eq(workspaceMembersTable.userId, usersTable.id))
+        .where(eq(workspaceMembersTable.workspaceId, workspaceId)),
+    ]);
+
+    const roleOrder: Record<string, number> = { ceo: 0, cto: 1, owner: 2, cmo: 3, admin: 4, member: 5, viewer: 6 };
+    const sortedMembers = [...members].sort(
+      (a, b) => (roleOrder[a.role] ?? 99) - (roleOrder[b.role] ?? 99) || a.name.localeCompare(b.name),
+    );
 
     const toolsByScope: Record<string, number> = {};
     for (const scope of ALLOWED_MCP_SCOPES) {
@@ -2739,7 +2995,11 @@ router.get("/mcp-keys", requireAuth, async (req: Request, res: Response) => {
     }
 
     res.json({
-      keys,
+      keys: keys.map((k) => ({
+        ...k,
+        actorLabel: k.ownerName ?? k.actorLabel,
+      })),
+      members: sortedMembers,
       availableScopes: ALLOWED_MCP_SCOPES,
       presets: MCP_SCOPE_PRESETS,
       totalTools: ALL_MCP_TOOLS.length,
@@ -2761,7 +3021,28 @@ router.post("/mcp-keys", requireAuth, async (req: Request, res: Response) => {
     }
 
     const name = String(req.body?.name ?? "").trim();
-    const actorLabel = String(req.body?.actorLabel ?? "muse").trim().toLowerCase() || "muse";
+    const targetUserId = typeof req.body?.userId === "string" && req.body.userId.trim() ? req.body.userId.trim() : userInfo.userId;
+
+    // Toda chave MCP DEVE estar vinculada a um usuário real do workspace (ex.: Tarcísio ou Lucas)
+    const [ownerRow] = await db
+      .select({
+        id: usersTable.id,
+        name: usersTable.name,
+        email: usersTable.email,
+        role: workspaceMembersTable.role,
+      })
+      .from(workspaceMembersTable)
+      .innerJoin(usersTable, eq(workspaceMembersTable.userId, usersTable.id))
+      .where(and(eq(workspaceMembersTable.workspaceId, workspaceId), eq(workspaceMembersTable.userId, targetUserId)))
+      .limit(1);
+
+    if (!ownerRow) {
+      res.status(400).json({ error: "Selecione um usuário válido do workspace como dono da chave MCP (ex.: Tarcísio ou Lucas)." });
+      return;
+    }
+
+    // Sempre registrar o nome real do dono como actorLabel (nada de chave compartilhada anônima)
+    const actorLabel = ownerRow.name;
     const requestedScopes: string[] = Array.isArray(req.body?.scopes) && req.body.scopes.length > 0
       ? req.body.scopes
       : ["financeiro:ler"];
@@ -2769,7 +3050,7 @@ router.post("/mcp-keys", requireAuth, async (req: Request, res: Response) => {
       (ALLOWED_MCP_SCOPES as readonly string[]).includes(s),
     );
     if (!name) {
-      res.status(400).json({ error: "Informe um nome para a chave MCP (ex.: Muse - Tarcísio)." });
+      res.status(400).json({ error: `Informe um nome para a chave MCP (ex.: Muse — ${ownerRow.name}).` });
       return;
     }
     if (validScopes.length === 0) {
@@ -2788,7 +3069,7 @@ router.post("/mcp-keys", requireAuth, async (req: Request, res: Response) => {
         workspaceId,
         name,
         actorLabel,
-        userId: req.body?.userId || userInfo.userId,
+        userId: ownerRow.id,
         keyPrefix,
         keyHash,
         scopes: validScopes,
@@ -2814,11 +3095,24 @@ router.post("/mcp-keys", requireAuth, async (req: Request, res: Response) => {
       action: "mcp_key_created",
       entityType: "mcp_api_key",
       entityId: created.id,
-      afterJson: created as unknown as Record<string, unknown>,
+      afterJson: {
+        ...created,
+        ownerName: ownerRow.name,
+        ownerEmail: ownerRow.email,
+        ownerRole: ownerRow.role,
+      } as unknown as Record<string, unknown>,
     });
 
     // Return plaintext token ONCE — never stored or retrievable again!
-    res.status(201).json({ key: created, token: rawSecret });
+    res.status(201).json({
+      key: {
+        ...created,
+        ownerName: ownerRow.name,
+        ownerEmail: ownerRow.email,
+        ownerRole: ownerRow.role,
+      },
+      token: rawSecret,
+    });
   } catch (err) {
     sendDomainError(res, err);
   }
@@ -2991,6 +3285,11 @@ router.post("/reset-all", requireAuth, async (req: Request, res: Response) => {
       await tx
         .delete(financialAuditLogsTable)
         .where(eq(financialAuditLogsTable.workspaceId, workspaceId));
+
+      // 3.5 Limpar indicações de clientes
+      await tx
+        .delete(indicacoesTable)
+        .where(eq(indicacoesTable.workspaceId, workspaceId));
 
       // 4. Limpar transações
       await tx

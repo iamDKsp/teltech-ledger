@@ -9,18 +9,19 @@ import {
   clientsTable,
   clientContractsTable,
   clientSalesTable,
+  indicacoesTable,
   saleItemsTable,
   saasModulesTable,
   teamMembersTable,
-  whatsappSettingsTable,
 } from "@workspace/db";
-import { and, eq, gte, inArray, isNull, lte } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, lte, ne } from "drizzle-orm";
 import {
   FinanceDomainError,
   buildRecurringSaleSchedule,
   formatBRL,
   formatDateISO,
   formatTimestampSaoPaulo,
+  isAbonadoTransaction,
   moneyFields,
   normalizeAccountTypeToDb,
   normalizeCostTypeToDb,
@@ -49,9 +50,27 @@ import {
   updateAccountBalance,
 } from "../services/finance-domain";
 import { addMonthsClamped, buildEntrySchedule, monthKey, splitInstallments } from "../services/sales-schedule";
-import { enqueueManualBilling, enqueueExpenseAlert, enqueueMovementAlert, enqueuePaymentReceipt, enqueueWithdrawalAlert, triggerImmediateWorker } from "../services/whatsapp-automation";
+import {
+  applyPendingReferralCreditsForClientInTx,
+  cancelClientInTx,
+  processReferralOnPaymentInTx,
+  registerReferralInTx,
+  resolveClientMonthlyAmountCents,
+  type ReferralPaymentOutcome,
+} from "../services/referrals-domain";
+import { isQualifyingPaidFirstMonthlyFee } from "../services/referrals-logic";
+import { enqueueExpenseAlert, enqueueMovementAlert, enqueuePaymentReceipt, enqueueWithdrawalAlert, triggerImmediateWorker } from "../services/whatsapp-automation";
+import {
+  buildBillingDedupeKey,
+  createDbBillingMonitorDeps,
+  dbStatusToMcp,
+  dispatchBillingMessage,
+  evaluateBillingEligibility,
+  normalizeTemplateModelKey,
+  type BillingMonitorDeps,
+} from "../services/whatsapp-billing-monitor";
 import { composeBilling } from "../services/whatsapp-compose";
-import { canonicalBrazilianPhone, getWhatsAppStatus, normalizeWhatsAppPhone, sendManualTextMessage } from "../services/whatsapp-session";
+import { canonicalBrazilianPhone, normalizeWhatsAppPhone } from "../services/whatsapp-session";
 import {
   buildDryRunResponse,
   formatAccountMcp,
@@ -90,6 +109,223 @@ function parseOptionalPaymentDate(value: unknown, fieldName = "data_pagamento"):
     throw new FinanceDomainError("validacao", `${fieldName} inválida ("${raw}"). Use YYYY-MM-DD ou ISO-8601.`);
   }
   return parsed;
+}
+
+export function createCobrancaEnviarWhatsAppTool(options?: {
+  deps?: BillingMonitorDeps;
+  recordAudit?: (params: {
+    workspaceId: string;
+    actor: Parameters<typeof recordFinanceAudit>[1]["actor"];
+    transactionId: string;
+    clientId: string | null;
+    afterJson: Record<string, unknown>;
+  }) => Promise<void>;
+  findTransactionByClient?: (workspaceId: string, clientId: string) => Promise<string | null>;
+}): McpToolDefinition {
+  const resolveDeps = () => options?.deps ?? createDbBillingMonitorDeps();
+  const writeAudit =
+    options?.recordAudit ??
+    (async ({ workspaceId, actor, transactionId, clientId, afterJson }) => {
+      await recordFinanceAudit(db, {
+        workspaceId,
+        actor,
+        action: "billing_sent_whatsapp",
+        entityType: "transaction",
+        entityId: transactionId,
+        transactionId,
+        paramsJson: { cliente_id: clientId, lancamento_id: transactionId },
+        afterJson,
+      });
+    });
+
+  const findTxIdByClient =
+    options?.findTransactionByClient ??
+    (async (workspaceId: string, clientId: string) => {
+      await verifyClientExists(workspaceId, clientId);
+      const txs = await db
+        .select()
+        .from(financialTransactionsTable)
+        .where(
+          and(
+            eq(financialTransactionsTable.workspaceId, workspaceId),
+            eq(financialTransactionsTable.clientId, clientId),
+            eq(financialTransactionsTable.type, "inflow"),
+            isNull(financialTransactionsTable.deletedAt),
+          ),
+        );
+      const pending = txs.filter((t) => t.status === "pending" && !isAbonadoTransaction(t));
+      const pool = pending.length > 0 ? pending : txs.filter((t) => !isAbonadoTransaction(t));
+      const chosen = pool.sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime())[0];
+      return chosen?.id ?? null;
+    });
+
+  return {
+    name: "cobranca_enviar_whatsapp",
+    description:
+      "Envia cobrança via WhatsApp oficial (Baileys + Pix) registrando toda tentativa (enviada, na fila, erro ou não enviada com motivo) na tabela de monitoramento com origem 'mcp' e deduplicação diária. Respeita autorização do cliente, régua pausada, cliente ativo e status do lançamento. Exige confirmado=true.",
+    requiredScope: "cobranca:enviar",
+    isWrite: true,
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...WRITE_BASE_PROPS,
+        lancamento_id: { type: "string" },
+        cliente_id: { type: "string" },
+        modelo: { type: "string", description: "Modelo/template opcional (ex.: billing_before, billing_due, billing_overdue)." },
+        mensagem: { type: "string", description: "Mensagem customizada opcional" },
+      },
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      const deps = resolveDeps();
+      let transactionId: string | null = null;
+
+      if (args.lancamento_id) {
+        if (!isUuid(args.lancamento_id)) throw new FinanceDomainError("validacao", "lancamento_id inválido.");
+        transactionId = String(args.lancamento_id);
+      } else if (args.cliente_id) {
+        if (!isUuid(args.cliente_id)) throw new FinanceDomainError("validacao", "cliente_id inválido.");
+        transactionId = await findTxIdByClient(wsId, String(args.cliente_id));
+      } else {
+        throw new FinanceDomainError("validacao", "Informe lancamento_id ou cliente_id.");
+      }
+
+      if (!transactionId) {
+        throw new FinanceDomainError("nao_encontrado", "Nenhuma parcela encontrada para cobrança.");
+      }
+
+      const record = await deps.loadTransactionAndClient(wsId, transactionId);
+      if (!record) {
+        throw new FinanceDomainError("nao_encontrado", `Lançamento não encontrado: ${transactionId}`);
+      }
+      const { transaction: txRow, client } = record;
+      if (txRow.type !== "inflow") {
+        throw new FinanceDomainError("conflito_estado", "Somente lançamentos de entrada (a receber) podem ser cobrados.");
+      }
+
+      const waSettings = await deps.loadWorkspaceSettings(wsId);
+      const now = deps.now();
+      const composed = composeBilling("manual_billing", txRow, client ?? { name: "Cliente" }, waSettings ?? {}, now);
+      const explicitModel =
+        typeof args.modelo === "string" && args.modelo.trim() ? args.modelo.trim() : null;
+      const customMessage =
+        typeof args.mensagem === "string" && args.mensagem.trim() ? args.mensagem.trim() : null;
+      const resolvedModel = normalizeTemplateModelKey(explicitModel ?? composed.templateKind, composed.templateKind);
+      const dayISO = todaySaoPauloISO(now);
+      const dedupeKey = buildBillingDedupeKey({
+        clientId: client?.id ?? txRow.clientId,
+        transactionId: txRow.id,
+        templateModel: resolvedModel,
+        dayISO,
+      });
+
+      const phoneNorm = normalizeWhatsAppPhone(client?.phone);
+      const phoneCanon = phoneNorm ? canonicalBrazilianPhone(phoneNorm) || phoneNorm : null;
+      const previewText = customMessage ?? composed.text;
+      const waLink = phoneCanon
+        ? `https://wa.me/${phoneCanon.replace(/\D/g, "")}?text=${encodeURIComponent(previewText)}`
+        : null;
+
+      if (!ctx.confirmed) {
+        const [hasDup, sessionSnap] = await Promise.all([
+          deps.hasActiveBillingDuplicate(wsId, dedupeKey),
+          deps.getSessionSnapshot(wsId),
+        ]);
+        const eligibility = evaluateBillingEligibility({
+          transaction: txRow,
+          client,
+          workspaceId: wsId,
+          settings: waSettings,
+          origin: "mcp",
+          hasActiveDuplicate: hasDup,
+        });
+        const avisos: string[] = [];
+        if (!eligibility.allowed) {
+          avisos.push(`Ao confirmar, esta cobrança será barrada e registrada como nao_enviada (${eligibility.reason}): ${eligibility.detail}.`);
+        } else if (!phoneCanon) {
+          avisos.push("Cliente sem telefone válido: ao confirmar, será registrada com status erro (INVALID_PHONE_NUMBER).");
+        } else if (!sessionSnap.conectado) {
+          avisos.push(`WhatsApp está desconectado (${sessionSnap.estadoSessao}): não será marcada como enviada (${sessionSnap.motivoDesconexao ?? "sem conexão"}).`);
+        }
+        return buildDryRunResponse(
+          "cobranca_enviar_whatsapp",
+          `Enviar cobrança WhatsApp para ${client?.name ?? "Cliente"} (${phoneCanon ?? "sem telefone válido"}) referente a "${txRow.description}" (${formatBRL(txRow.amount)}).`,
+          {
+            lancamento_id: txRow.id,
+            cliente: client
+              ? {
+                  id: client.id,
+                  nome: client.name,
+                  status: client.status,
+                  whatsapp: phoneCanon,
+                  autoriza_whatsapp: Boolean(client.whatsappOptIn),
+                }
+              : null,
+            modelo: resolvedModel,
+            chave_deduplicacao: dedupeKey,
+            elegivel: eligibility.allowed && Boolean(phoneCanon),
+            motivo_bloqueio: eligibility.allowed ? null : eligibility.reason,
+            whatsapp_conectado: sessionSnap.conectado,
+            estado_sessao: sessionSnap.estadoSessao,
+            valor: moneyFields(txRow.amount),
+            vencimento: formatDateISO(txRow.dueDate),
+            mensagem_previa: previewText,
+            link_wa_me: waLink,
+          },
+          avisos,
+        );
+      }
+
+      const result = await dispatchBillingMessage(
+        {
+          workspaceId: wsId,
+          transactionId: txRow.id,
+          origin: "mcp",
+          kind: "manual_billing",
+          templateModel: resolvedModel,
+          customBody: customMessage,
+          senderName: ctx.principal.actorLabel,
+          processImmediately: true,
+        },
+        deps,
+      );
+
+      const statusMcp = result.message ? dbStatusToMcp(result.message.status) : "nao_enviada";
+      const dispatchPayload: Record<string, unknown> = {
+        canal: "whatsapp",
+        origem: "mcp",
+        enviado: statusMcp === "enviada" || statusMcp === "entregue" || statusMcp === "lida",
+        na_fila: statusMcp === "na_fila",
+        bloqueada: Boolean(result.blocked),
+        mensagem_id: result.message?.id ?? null,
+        message_id: result.message?.id ?? null,
+        wa_message_id: result.message?.waMessageId ?? null,
+        status: statusMcp,
+        motivo: result.reasonCode ?? null,
+        modelo: result.message?.templateModel ?? resolvedModel,
+        chave_deduplicacao: result.message?.billingDedupeKey ?? dedupeKey,
+        tentativas: result.message?.attempts ?? 0,
+        erro_codigo: result.errorCode ?? result.message?.providerErrorCode ?? null,
+        erro_mensagem: result.providerError ? (result.reason ?? result.message?.providerErrorMessage ?? null) : null,
+        detalhe: result.reason ?? null,
+      };
+
+      await writeAudit({
+        workspaceId: wsId,
+        actor: ctx.actor,
+        transactionId: txRow.id,
+        clientId: client?.id ?? txRow.clientId ?? null,
+        afterJson: dispatchPayload,
+      });
+
+      return {
+        dry_run: false,
+        confirmado: true,
+        link_wa_me: waLink,
+        ...dispatchPayload,
+      };
+    },
+  };
 }
 
 export const WRITE_TOOLS: McpToolDefinition[] = [
@@ -337,8 +573,9 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         ? args.competencia.trim()
         : null;
 
-      const created = await db.transaction(async (tx) => {
+      const createdResult = await db.transaction(async (tx) => {
         const list = [];
+        const referralOutcomes: ReferralPaymentOutcome[] = [];
         for (let i = 0; i < planned.length; i++) {
           const item = planned[i];
           const isPaid = item.status_inicial === "liquidado" && !item.exige_alcada;
@@ -393,6 +630,16 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
             afterJson: row as unknown as Record<string, unknown>,
           });
 
+          if (row.type === "inflow" && row.clientId && row.status === "paid") {
+            const outcome = await processReferralOnPaymentInTx(tx, {
+              workspaceId: wsId,
+              transaction: row,
+              isPartial: false,
+              actor: ctx.actor,
+            });
+            if (outcome) referralOutcomes.push(outcome);
+          }
+
           if (!silenciarNotificacoes) {
             if (row.type === "outflow") {
               if (row.costType === "partner_withdrawal" && row.status === "paid") {
@@ -410,8 +657,25 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           }
           list.push(row);
         }
-        return list;
+
+        if (dbType === "inflow" && clientId && revenueType === "recurring" && list.some((r) => r.status === "pending")) {
+          const appliedCredits = await applyPendingReferralCreditsForClientInTx(tx, {
+            workspaceId: wsId,
+            referrerClientId: clientId,
+            actor: ctx.actor,
+          });
+          if (appliedCredits.length > 0) {
+            const updatedById = new Map(appliedCredits.map((a) => [a.abonadoTransaction.id, a.abonadoTransaction]));
+            for (let idx = 0; idx < list.length; idx++) {
+              const repl = updatedById.get(list[idx].id);
+              if (repl) list[idx] = repl;
+            }
+          }
+        }
+
+        return { list, referralOutcomes };
       });
+      const created = createdResult.list;
 
       if (!silenciarNotificacoes) {
         triggerImmediateWorker();
@@ -423,6 +687,12 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         alcada_necessaria: created.some((r) => r.approvalStatus === "pending_approval"),
         total: moneyFields(totalCents),
         lancamentos: created.map((r) => formatTransactionMcp({ transaction: r }, todayISO)),
+        indicacoes_processadas: createdResult.referralOutcomes.map((o) => ({
+          indicacao_id: o.indicacao.id,
+          status: o.indicacao.status,
+          lancamento_abonado_id: o.abonadoTransaction?.id ?? null,
+          credito_aguardando_proxima_mensalidade: o.creditStoredForFutureCharge,
+        })),
       };
     },
   },
@@ -483,6 +753,13 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           "conflito_estado",
           "Em lançamentos já liquidados, apenas campos de classificação (projeto, socio_id, categoria_id, contrato_id, fornecedor, tipo_custo_dre, observacao, etc.) podem ser editados. Para alterar valor, conta ou vencimento, execute lancamento_reverter_baixa antes.",
           { id: existing.id, status: "liquidado" },
+        );
+      }
+      if (isAbonadoTransaction(existing) && (touchesFinancialFields || args.pausar_regua_whatsapp === false)) {
+        throw new FinanceDomainError(
+          "conflito_estado",
+          "Lançamento abonado não pode ter valor, conta, vencimento nem reativação da régua WhatsApp alterados.",
+          { id: existing.id, status: "abonado", motivo_abono: existing.motivoAbono ?? null },
         );
       }
 
@@ -649,6 +926,18 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         .limit(1);
 
       if (!existing) throw new FinanceDomainError("nao_encontrado", `Lançamento não encontrado: ${id}`);
+      if (isAbonadoTransaction(existing)) {
+        throw new FinanceDomainError(
+          "conflito_estado",
+          "Este lançamento está abonado (indicação/cortesia) e não pode ser baixado como receita.",
+          {
+            id: existing.id,
+            status: "abonado",
+            indicacao_id: existing.indicacaoId ?? null,
+            motivo_abono: existing.motivoAbono ?? null,
+          },
+        );
+      }
       if (existing.status === "paid") {
         throw new FinanceDomainError("conflito_estado", "Este lançamento já está liquidado/pago.", {
           id: existing.id,
@@ -731,6 +1020,22 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         saldo_restante_lancamento: result.remainderTransaction
           ? formatTransactionMcp({ transaction: result.remainderTransaction }, todayISO)
           : null,
+        indicacao_abono: result.referralOutcome
+          ? {
+              indicacao_id: result.referralOutcome.indicacao.id,
+              status: result.referralOutcome.indicacao.status,
+              valor_abono:
+                result.referralOutcome.indicacao.valorAbonoCentavos !== null
+                  ? moneyFields(result.referralOutcome.indicacao.valorAbonoCentavos)
+                  : null,
+              credito_aguardando_proxima_mensalidade: result.referralOutcome.creditStoredForFutureCharge,
+              lancamento_abonado_id: result.referralOutcome.abonadoTransaction?.id ?? null,
+              vencimento_abonado: result.referralOutcome.abonadoTransaction
+                ? formatDateISO(result.referralOutcome.abonadoTransaction.dueDate)
+                : null,
+              motivo_abono: result.referralOutcome.abonadoTransaction?.motivoAbono ?? null,
+            }
+          : null,
       };
     },
   },
@@ -801,6 +1106,15 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         valor_estornado: moneyFields(result.revertedAmountCents),
         saldos_parciais_removidos: result.removedRemainderIds,
         lancamento: formatTransactionMcp({ transaction: result.transaction }, todaySaoPauloISO()),
+        indicacao_reversao: result.referralReversal
+          ? {
+              indicacao_id: result.referralReversal.indicacao.id,
+              status_atual: result.referralReversal.indicacao.status,
+              abono_desfeito: result.referralReversal.undone,
+              lancamento_indicador_restaurado_id: result.referralReversal.restoredTransactionId,
+              detalhe: result.referralReversal.reason,
+            }
+          : null,
       };
     },
   },
@@ -924,7 +1238,8 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
   // 7. cliente_criar
   {
     name: "cliente_criar",
-    description: "Cadastra um novo cliente na carteira financeira.",
+    description:
+      "Cadastra um novo cliente na carteira financeira. Aceita indicado_por_cliente_id opcional para registrar indicação com abono de mensalidade.",
     requiredScope: "clientes:escrever",
     isWrite: true,
     inputSchema: {
@@ -938,6 +1253,10 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         responsavel_id: { type: "string" },
         produto: { type: "string" },
         autoriza_whatsapp: { type: "boolean", default: false },
+        indicado_por_cliente_id: {
+          type: "string",
+          description: "UUID opcional do cliente que indicou este novo cliente (gera 1 mensalidade abonada para o indicador após o 1º pagamento real).",
+        },
         observacoes: { type: "string" },
       },
       required: ["nome"],
@@ -948,18 +1267,35 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       if (!nome) throw new FinanceDomainError("validacao", "nome é obrigatório.");
       const { projectId, projectName } = await resolveProjectId(wsId, args.produto);
 
-      if (!ctx.confirmed) {
-        return buildDryRunResponse("cliente_criar", `Cadastrar cliente "${nome}".`, {
-          nome,
-          cpf_cnpj: args.cpf_cnpj ?? null,
-          email: args.email ?? null,
-          whatsapp: args.whatsapp ?? null,
-          produto: projectName,
-          autoriza_whatsapp: args.autoriza_whatsapp === true,
-        });
+      let referrer: Awaited<ReturnType<typeof verifyClientExists>> | null = null;
+      if (args.indicado_por_cliente_id !== undefined && args.indicado_por_cliente_id !== null && String(args.indicado_por_cliente_id).trim() !== "") {
+        referrer = await verifyClientExists(wsId, String(args.indicado_por_cliente_id).trim());
+        if (referrer.status !== "active") {
+          throw new FinanceDomainError(
+            "conflito_estado",
+            `Cliente indicador "${referrer.name}" está inativo/cancelado e não pode registrar nova indicação.`,
+            { cliente_indicador_id: referrer.id, status: referrer.status },
+          );
+        }
       }
 
-      const created = await db.transaction(async (tx) => {
+      if (!ctx.confirmed) {
+        return buildDryRunResponse(
+          "cliente_criar",
+          `Cadastrar cliente "${nome}"${referrer ? ` (indicado por ${referrer.name})` : ""}.`,
+          {
+            nome,
+            cpf_cnpj: args.cpf_cnpj ?? null,
+            email: args.email ?? null,
+            whatsapp: args.whatsapp ?? null,
+            produto: projectName,
+            autoriza_whatsapp: args.autoriza_whatsapp === true,
+            indicado_por: referrer ? { id: referrer.id, nome: referrer.name } : null,
+          },
+        );
+      }
+
+      const createdResult = await db.transaction(async (tx) => {
         const [c] = await tx
           .insert(clientsTable)
           .values({
@@ -970,6 +1306,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
             phone: args.whatsapp ? String(args.whatsapp).trim() : null,
             responsibleUserId: isUuid(args.responsavel_id) ? args.responsavel_id : null,
             projectId,
+            indicadoPorClienteId: referrer?.id ?? null,
             whatsappOptIn: args.autoriza_whatsapp === true,
             whatsappOptInAt: args.autoriza_whatsapp === true ? new Date() : null,
             notes: args.observacoes ? String(args.observacoes).trim() : null,
@@ -985,17 +1322,42 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           paramsJson: args,
           afterJson: c as unknown as Record<string, unknown>,
         });
-        return c;
+
+        let indicacao = null;
+        if (referrer) {
+          const reg = await registerReferralInTx(tx, {
+            workspaceId: wsId,
+            clienteIndicadorId: referrer.id,
+            clienteIndicadoId: c.id,
+            actor: ctx.actor,
+            triggerIfAlreadyPaid: false,
+          });
+          indicacao = reg.indicacao;
+        }
+        return { client: c, indicacao };
       });
 
-      return { dry_run: false, confirmado: true, cliente: created };
+      return {
+        dry_run: false,
+        confirmado: true,
+        cliente: createdResult.client,
+        indicacao: createdResult.indicacao
+          ? {
+              id: createdResult.indicacao.id,
+              cliente_indicador_id: createdResult.indicacao.clienteIndicadorId,
+              cliente_indicado_id: createdResult.indicacao.clienteIndicadoId,
+              status: createdResult.indicacao.status,
+            }
+          : null,
+      };
     },
   },
 
   // 8. cliente_editar
   {
     name: "cliente_editar",
-    description: "Atualiza ficha cadastral de um cliente (nome, CPF/CNPJ, e-mail, WhatsApp, produto, status, autorização WhatsApp).",
+    description:
+      "Atualiza ficha cadastral de um cliente (nome, CPF/CNPJ, e-mail, WhatsApp, produto, status, autorização WhatsApp, indicado_por_cliente_id). Ao inativar/cancelar, cancela também contratos ativos, cobranças futuras pendentes, créditos de abono não usados e indicações aguardando pagamento.",
     requiredScope: "clientes:escrever",
     isWrite: true,
     inputSchema: {
@@ -1011,6 +1373,8 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         produto: { type: "string" },
         status: { type: "string", enum: ["active", "inactive", "ativo", "inativo"] },
         autoriza_whatsapp: { type: "boolean" },
+        indicado_por_cliente_id: { type: "string", description: "UUID opcional do cliente indicador." },
+        motivo: { type: "string", description: "Motivo opcional (usado ao inativar/cancelar cliente)." },
         observacoes: { type: "string" },
       },
       required: ["id"],
@@ -1056,20 +1420,78 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         patch.whatsappOptInAt = patch.whatsappOptIn ? (existing.whatsappOptInAt ?? new Date()) : null;
         diff.autoriza_whatsapp = { antes: existing.whatsappOptIn, depois: patch.whatsappOptIn };
       }
+      let newReferrer: Awaited<ReturnType<typeof verifyClientExists>> | null = null;
+      if (args.indicado_por_cliente_id !== undefined && args.indicado_por_cliente_id !== null && String(args.indicado_por_cliente_id).trim() !== "") {
+        const refId = String(args.indicado_por_cliente_id).trim();
+        if (refId === existing.id) {
+          throw new FinanceDomainError("validacao", "Um cliente não pode indicar a si mesmo.");
+        }
+        newReferrer = await verifyClientExists(wsId, refId);
+        if (newReferrer.status !== "active") {
+          throw new FinanceDomainError("conflito_estado", `Cliente indicador "${newReferrer.name}" está inativo/cancelado.`);
+        }
+        diff.indicado_por_cliente_id = { antes: existing.indicadoPorClienteId, depois: newReferrer.id };
+      }
       if (args.observacoes !== undefined) {
         patch.notes = args.observacoes ? String(args.observacoes).trim() : null;
         diff.observacoes = { antes: existing.notes, depois: patch.notes };
       }
 
+      const willCancelClient = patch.status === "inactive" && existing.status !== "inactive";
+
       if (!ctx.confirmed) {
-        return buildDryRunResponse("cliente_editar", `Atualizar cliente "${existing.name}".`, {
-          cliente_id: existing.id,
-          alteracoes: diff,
-        });
+        return buildDryRunResponse(
+          "cliente_editar",
+          `${willCancelClient ? "Cancelar/inativar e atualizar" : "Atualizar"} cliente "${existing.name}".`,
+          {
+            cliente_id: existing.id,
+            alteracoes: diff,
+          },
+          willCancelClient
+            ? [
+                "Ao cancelar/inativar o cliente, serão cancelados automaticamente seus contratos ativos (reduzindo o MRR), lançamentos futuros pendentes, créditos de abono não usados como indicador e indicações aguardando primeiro pagamento em que ele é o indicado.",
+              ]
+            : [],
+        );
       }
 
-      const updated = await db.transaction(async (tx) => {
-        const [c] = await tx.update(clientsTable).set(patch).where(eq(clientsTable.id, existing.id)).returning();
+      const updatedResult = await db.transaction(async (tx) => {
+        const nonStatusPatch = { ...patch };
+        if (willCancelClient) {
+          delete nonStatusPatch.status;
+          delete nonStatusPatch.whatsappOptIn;
+          delete nonStatusPatch.whatsappOptInAt;
+        }
+        let c = existing;
+        if (Object.keys(nonStatusPatch).length > 1) {
+          [c] = await tx.update(clientsTable).set(nonStatusPatch).where(eq(clientsTable.id, existing.id)).returning();
+        } else if (!willCancelClient) {
+          [c] = await tx.update(clientsTable).set(patch).where(eq(clientsTable.id, existing.id)).returning();
+        }
+
+        let cancelamento = null;
+        let indicacao = null;
+        if (willCancelClient) {
+          cancelamento = await cancelClientInTx(tx, {
+            workspaceId: wsId,
+            clientId: existing.id,
+            reason: typeof args.motivo === "string" ? args.motivo.trim() : "Cliente inativado via cliente_editar",
+            actor: ctx.actor,
+          });
+          c = cancelamento.client;
+        } else if (newReferrer && newReferrer.id !== existing.indicadoPorClienteId) {
+          const reg = await registerReferralInTx(tx, {
+            workspaceId: wsId,
+            clienteIndicadorId: newReferrer.id,
+            clienteIndicadoId: existing.id,
+            actor: ctx.actor,
+            allowAttachExistingSameReferrer: true,
+            triggerIfAlreadyPaid: true,
+          });
+          indicacao = reg.indicacao;
+          [c] = await tx.select().from(clientsTable).where(eq(clientsTable.id, existing.id)).limit(1);
+        }
+
         await recordFinanceAudit(tx, {
           workspaceId: wsId,
           actor: ctx.actor,
@@ -1080,10 +1502,31 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           beforeJson: existing as unknown as Record<string, unknown>,
           afterJson: c as unknown as Record<string, unknown>,
         });
-        return c;
+        return { client: c, cancelamento, indicacao };
       });
 
-      return { dry_run: false, confirmado: true, alteracoes: diff, cliente: updated };
+      return {
+        dry_run: false,
+        confirmado: true,
+        alteracoes: diff,
+        cliente: updatedResult.client,
+        cancelamento: updatedResult.cancelamento
+          ? {
+              vendas_canceladas: updatedResult.cancelamento.cancelledSalesCount,
+              contratos_cancelados: updatedResult.cancelamento.cancelledContractsCount,
+              lancamentos_futuros_cancelados: updatedResult.cancelamento.cancelledFutureTransactionsCount,
+              creditos_abono_cancelados: updatedResult.cancelamento.cancelledReferrerCreditsCount,
+              indicacoes_como_indicado_canceladas: updatedResult.cancelamento.cancelledReferredIndicationsCount,
+            }
+          : null,
+        indicacao: updatedResult.indicacao
+          ? {
+              id: updatedResult.indicacao.id,
+              status: updatedResult.indicacao.status,
+              cliente_indicador_id: updatedResult.indicacao.clienteIndicadorId,
+            }
+          : null,
+      };
     },
   },
 
@@ -1091,7 +1534,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
   {
     name: "venda_criar",
     description:
-      "Cria uma nova venda (cliente existente ou novo), configurando setup/entrada (à vista, parcelado ou marcos) e/ou mensalidade recorrente com exatamente duracao_meses cobranças geradas nas datas certas.",
+      "Cria uma nova venda (cliente existente ou novo), configurando setup/entrada (à vista, parcelado ou marcos) e/ou mensalidade recorrente com exatamente duracao_meses cobranças geradas nas datas certas. Aceita indicado_por_cliente_id (no nível raiz e/ou em novo_cliente) e primeiro_mes_gratis opcional.",
     requiredScope: "clientes:escrever",
     isWrite: true,
     inputSchema: {
@@ -1099,6 +1542,10 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       properties: {
         ...WRITE_BASE_PROPS,
         cliente_id: { type: "string" },
+        indicado_por_cliente_id: {
+          type: "string",
+          description: "UUID opcional do cliente que indicou este cliente/venda (gera abono de 1 mensalidade após o 1º pagamento real).",
+        },
         novo_cliente: {
           type: "object",
           properties: {
@@ -1107,6 +1554,10 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
             email: { type: "string" },
             cpf_cnpj: { type: "string" },
             autoriza_whatsapp: { type: "boolean" },
+            indicado_por_cliente_id: {
+              type: "string",
+              description: "UUID opcional do cliente que indicou o novo cliente.",
+            },
           },
           required: ["nome"],
         },
@@ -1135,6 +1586,11 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         dia_vencimento: { type: "integer", minimum: 1, maximum: 31 },
         data_inicio: { type: "string", description: "YYYY-MM-DD (padrão: hoje)" },
         duracao_meses: { type: "integer", minimum: 1, maximum: 60, default: 6 },
+        primeiro_mes_gratis: {
+          type: "boolean",
+          default: false,
+          description: "Se true, marca a 1ª mensalidade como cortesia abonada (sem cobrança e sem disparar abono de indicação até o pagamento da 1ª mensalidade real).",
+        },
         gerar_cobrancas: {
           type: "boolean",
           default: true,
@@ -1156,11 +1612,50 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       }
 
       const existingClient = args.cliente_id ? await verifyClientExists(wsId, String(args.cliente_id)) : null;
-      const novoCliente = args.novo_cliente as { nome?: string; whatsapp?: string; email?: string; cpf_cnpj?: string; autoriza_whatsapp?: boolean } | undefined;
+      const novoCliente = args.novo_cliente as
+        | {
+            nome?: string;
+            whatsapp?: string;
+            email?: string;
+            cpf_cnpj?: string;
+            autoriza_whatsapp?: boolean;
+            indicado_por_cliente_id?: string;
+          }
+        | undefined;
       if (!existingClient && !novoCliente?.nome?.trim()) {
         throw new FinanceDomainError("validacao", "Informe cliente_id ou novo_cliente.nome.");
       }
 
+      const topRefRaw =
+        args.indicado_por_cliente_id !== undefined && args.indicado_por_cliente_id !== null && String(args.indicado_por_cliente_id).trim() !== ""
+          ? String(args.indicado_por_cliente_id).trim()
+          : null;
+      const nestedRefRaw =
+        novoCliente?.indicado_por_cliente_id !== undefined &&
+        novoCliente?.indicado_por_cliente_id !== null &&
+        String(novoCliente.indicado_por_cliente_id).trim() !== ""
+          ? String(novoCliente.indicado_por_cliente_id).trim()
+          : null;
+      if (topRefRaw && nestedRefRaw && topRefRaw !== nestedRefRaw) {
+        throw new FinanceDomainError("validacao", "indicado_por_cliente_id divergente entre o campo raiz e novo_cliente.");
+      }
+      const explicitReferrerId = topRefRaw ?? nestedRefRaw;
+      let referrer: Awaited<ReturnType<typeof verifyClientExists>> | null = null;
+      if (explicitReferrerId) {
+        if (existingClient && explicitReferrerId === existingClient.id) {
+          throw new FinanceDomainError("validacao", "Um cliente não pode indicar a si mesmo.");
+        }
+        referrer = await verifyClientExists(wsId, explicitReferrerId);
+        if (referrer.status !== "active") {
+          throw new FinanceDomainError(
+            "conflito_estado",
+            `Cliente indicador "${referrer.name}" está inativo/cancelado e não pode registrar nova indicação.`,
+            { cliente_indicador_id: referrer.id, status: referrer.status },
+          );
+        }
+      }
+
+      const primeiroMesGratis = args.primeiro_mes_gratis === true;
       const clientName = existingClient ? existingClient.name : novoCliente!.nome!.trim();
       const { projectId, projectName } = await resolveProjectId(wsId, args.produto);
       const dataInicio = args.data_inicio ? parseIsoDateToNoonUtc(args.data_inicio, "data_inicio") : parseIsoDateToNoonUtc(todaySaoPauloISO(), "data_inicio");
@@ -1230,7 +1725,10 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       }
 
       const totalSetupCents = entryParcels.reduce((s, p) => s + p.amount, 0);
-      const totalMensalidadesCents = monthlySchedule.reduce((s, m) => s + m.valor_centavos, 0);
+      const totalMensalidadesCents = monthlySchedule.reduce(
+        (s, m, idx) => s + (primeiroMesGratis && idx === 0 ? 0 : m.valor_centavos),
+        0,
+      );
       const totalContratoCents = totalSetupCents + totalMensalidadesCents;
       const gerarCobrancas = args.gerar_cobrancas !== false;
       const explicitGeradoAte =
@@ -1241,14 +1739,33 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         explicitGeradoAte ??
         (monthlySchedule.length > 0 ? monthlySchedule[monthlySchedule.length - 1].competencia : todaySaoPauloISO().slice(0, 7));
 
+      const dryRunAvisos: string[] = [];
+      if (!gerarCobrancas) {
+        dryRunAvisos.push(
+          "gerar_cobrancas=false: nenhum lançamento financeiro será criado agora. Use lancamento_criar ou importacao_lote com contrato_id/item_contrato_id para importar o histórico sem duplicação.",
+        );
+      }
+      if (primeiroMesGratis && monthlySchedule.length > 0) {
+        dryRunAvisos.push(
+          "primeiro_mes_gratis=true: a 1ª mensalidade será marcada como abonada (cortesia de conversão, sem cobrança) e NÃO disparará abono de indicação até o pagamento da 1ª mensalidade paga.",
+        );
+      }
+      if (referrer) {
+        dryRunAvisos.push(
+          `Indicação registrada para "${referrer.name}": o abono de 1 mensalidade será gerado somente quando "${clientName}" pagar sua primeira mensalidade efetiva.`,
+        );
+      }
+
       if (!ctx.confirmed) {
         return buildDryRunResponse(
           "venda_criar",
           gerarCobrancas
-            ? `Criar venda (${tipoVenda}) para ${clientName}${projectName ? ` — ${projectName}` : ""}: total do contrato ${formatBRL(totalContratoCents)} (${entryParcels.length} parcela(s) de setup + ${monthlySchedule.length} mensalidade(s)).`
+            ? `Criar venda (${tipoVenda}) para ${clientName}${projectName ? ` — ${projectName}` : ""}: total do contrato ${formatBRL(totalContratoCents)} (${entryParcels.length} parcela(s) de setup + ${monthlySchedule.length} mensalidade(s)${primeiroMesGratis ? ", 1º mês grátis" : ""}).`
             : `Cadastrar APENAS contrato (${tipoVenda}) para ${clientName}${projectName ? ` — ${projectName}` : ""} SEM gerar cobranças (gerar_cobrancas=false, gerado_ate=${effectiveGeneratedThrough}).`,
           {
             cliente: existingClient ? { id: existingClient.id, nome: existingClient.name, novo: false } : { nome: clientName, novo: true },
+            indicado_por: referrer ? { id: referrer.id, nome: referrer.name } : null,
+            primeiro_mes_gratis: primeiroMesGratis,
             produto: projectName,
             tipo_venda: tipoVenda,
             gerar_cobrancas: gerarCobrancas,
@@ -1261,17 +1778,17 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
               ? entryParcels.map((p) => ({ descricao: p.label, vencimento: formatDateISO(p.dueDate), ...moneyFields(p.amount) }))
               : [],
             mensalidades: gerarCobrancas
-              ? monthlySchedule.map((m) => ({
+              ? monthlySchedule.map((m, idx) => ({
                   parcela: `${m.parcela}/${m.total}`,
                   competencia: m.competencia,
                   vencimento: formatDateISO(m.vencimento),
+                  status_inicial: primeiroMesGratis && idx === 0 ? "abonado" : "pendente",
+                  cortesia_primeiro_mes_gratis: primeiroMesGratis && idx === 0,
                   ...moneyFields(m.valor_centavos),
                 }))
               : [],
           },
-          gerarCobrancas
-            ? []
-            : ["gerar_cobrancas=false: nenhum lançamento financeiro será criado agora. Use lancamento_criar ou importacao_lote com contrato_id/item_contrato_id para importar o histórico sem duplicação."],
+          dryRunAvisos,
         );
       }
 
@@ -1290,6 +1807,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
               document: novoCliente?.cpf_cnpj?.trim() || null,
               whatsappOptIn: novoCliente?.autoriza_whatsapp === true,
               whatsappOptInAt: novoCliente?.autoriza_whatsapp === true ? new Date() : null,
+              indicadoPorClienteId: referrer?.id ?? null,
               projectId,
             })
             .returning();
@@ -1310,6 +1828,43 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
             notes: args.observacoes ? String(args.observacoes).trim() : null,
           })
           .returning();
+
+        // Register or attach referral record for this sale
+        let indicacaoRecord = null;
+        if (referrer) {
+          const reg = await registerReferralInTx(tx, {
+            workspaceId: wsId,
+            clienteIndicadorId: referrer.id,
+            clienteIndicadoId: clientId,
+            vendaIndicadoId: sale.id,
+            allowAttachExistingSameReferrer: true,
+            triggerIfAlreadyPaid: false,
+            actor: ctx.actor,
+          });
+          indicacaoRecord = reg.indicacao;
+        } else if (existingClient?.indicadoPorClienteId) {
+          const [waitingInd] = await tx
+            .select()
+            .from(indicacoesTable)
+            .where(
+              and(
+                eq(indicacoesTable.workspaceId, wsId),
+                eq(indicacoesTable.clienteIndicadoId, clientId),
+                ne(indicacoesTable.status, "cancelada"),
+              ),
+            )
+            .limit(1);
+          if (waitingInd && !waitingInd.vendaIndicadoId) {
+            const [linked] = await tx
+              .update(indicacoesTable)
+              .set({ vendaIndicadoId: sale.id, updatedAt: new Date() })
+              .where(eq(indicacoesTable.id, waitingInd.id))
+              .returning();
+            indicacaoRecord = linked;
+          } else {
+            indicacaoRecord = waitingInd ?? null;
+          }
+        }
 
         const createdTransactions = [];
         const createdItems: Array<{ id: string; tipo: string; rotulo: string; gerado_ate: string | null }> = [];
@@ -1360,6 +1915,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           }
         }
 
+        const now = new Date();
         if (monthlySchedule.length > 0) {
           const firstDue = monthlySchedule[0].vencimento;
           const lastDue = monthlySchedule[monthlySchedule.length - 1].vencimento;
@@ -1385,13 +1941,18 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
             const insertedSubs = await tx
               .insert(financialTransactionsTable)
               .values(
-                monthlySchedule.map((m) => {
+                monthlySchedule.map((m, idx) => {
                   const [y, mo] = m.competencia.split("-");
+                  const isFreeFirstMonth = primeiroMesGratis && idx === 0;
                   return {
                     workspaceId: wsId,
                     type: "inflow" as const,
-                    status: "pending" as const,
-                    description: `${clientName} — Mensalidade ${mo}/${y}`,
+                    status: isFreeFirstMonth ? ("abonado" as const) : ("pending" as const),
+                    abonado: isFreeFirstMonth,
+                    motivoAbono: isFreeFirstMonth ? "Primeiro mês grátis (cortesia de conversão)" : null,
+                    abonadoEm: isFreeFirstMonth ? now : null,
+                    pauseBilling: isFreeFirstMonth,
+                    description: `${clientName} — Mensalidade ${mo}/${y}${isFreeFirstMonth ? " (1º mês grátis)" : ""}`,
                     amount: m.valor_centavos,
                     dueDate: m.vencimento,
                     accountId: defaultAccountId,
@@ -1413,6 +1974,20 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
               )
               .returning();
             createdTransactions.push(...insertedSubs);
+
+            // If this client is also a referrer with a stored abono_gerado credit, apply it now
+            const appliedCredits = await applyPendingReferralCreditsForClientInTx(tx, {
+              workspaceId: wsId,
+              referrerClientId: clientId,
+              actor: ctx.actor,
+            });
+            if (appliedCredits.length > 0) {
+              const updatedById = new Map(appliedCredits.map((a) => [a.abonadoTransaction.id, a.abonadoTransaction]));
+              for (let idx = 0; idx < createdTransactions.length; idx++) {
+                const repl = updatedById.get(createdTransactions[idx].id);
+                if (repl) createdTransactions[idx] = repl;
+              }
+            }
           }
         }
 
@@ -1423,10 +1998,17 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           entityType: "sale",
           entityId: sale.id,
           paramsJson: args,
-          afterJson: { sale, gerarCobrancas, items: createdItems, transactionsCreated: createdTransactions.length },
+          afterJson: {
+            sale,
+            gerarCobrancas,
+            primeiroMesGratis,
+            indicacaoId: indicacaoRecord?.id ?? null,
+            items: createdItems,
+            transactionsCreated: createdTransactions.length,
+          },
         });
 
-        return { sale, clientId, createdItems, createdTransactions };
+        return { sale, clientId, createdItems, createdTransactions, indicacaoRecord };
       });
 
       const todayISO = todaySaoPauloISO();
@@ -1436,6 +2018,16 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         venda_id: result.sale.id,
         cliente_id: result.clientId,
         gerar_cobrancas: gerarCobrancas,
+        primeiro_mes_gratis: primeiroMesGratis,
+        indicacao: result.indicacaoRecord
+          ? {
+              id: result.indicacaoRecord.id,
+              cliente_indicador_id: result.indicacaoRecord.clienteIndicadorId,
+              cliente_indicado_id: result.indicacaoRecord.clienteIndicadoId,
+              venda_indicado_id: result.indicacaoRecord.vendaIndicadoId,
+              status: result.indicacaoRecord.status,
+            }
+          : null,
         itens_contrato: result.createdItems,
         total_contrato: moneyFields(totalContratoCents),
         quantidade_cobrancas_geradas: result.createdTransactions.length,
@@ -1621,12 +2213,14 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         .from(financialTransactionsTable)
         .where(and(eq(financialTransactionsTable.saleItemId, subItem.id), isNull(financialTransactionsTable.deletedAt)));
 
-      const paidTxs = existingTxs.filter((t) => t.status === "paid");
-      const paidMonths = new Set(paidTxs.map((t) => t.referenceMonth ?? formatDateISO(t.dueDate)?.slice(0, 7)).filter(Boolean));
-      const pendingToReplace = existingTxs.filter((t) => t.status === "pending");
+      const preservedTxs = existingTxs.filter((t) => t.status === "paid" || isAbonadoTransaction(t));
+      const preservedMonths = new Set(
+        preservedTxs.map((t) => t.referenceMonth ?? formatDateISO(t.dueDate)?.slice(0, 7)).filter(Boolean),
+      );
+      const pendingToReplace = existingTxs.filter((t) => t.status === "pending" && !isAbonadoTransaction(t));
 
       const duracao = Math.max(1, Math.min(60, Math.trunc(Number(args.duracao_meses ?? 6) || 6)));
-      const monthlyAmount = subItem.fixedAmount ?? paidTxs[0]?.amount ?? pendingToReplace[0]?.amount ?? 0;
+      const monthlyAmount = subItem.fixedAmount ?? preservedTxs[0]?.amount ?? pendingToReplace[0]?.amount ?? 0;
       if (monthlyAmount <= 0) {
         throw new FinanceDomainError("validacao", "Configure valor_mensalidade no contrato antes de regenerar cobranças.");
       }
@@ -1637,19 +2231,19 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         diaVencimento: subItem.billingDay,
         duracaoMeses: duracao,
         valorMensalidadeCents: monthlyAmount,
-      }).filter((m) => !paidMonths.has(m.competencia)); // NEVER recreate already-paid months!
+      }).filter((m) => !preservedMonths.has(m.competencia)); // NEVER recreate already-paid or abonado months!
 
       if (!ctx.confirmed || args.confirmacao_reforcada !== true) {
         return buildDryRunResponse(
           "contrato_regenerar_cobrancas",
-          `Regenerar cobranças pendentes de "${sale.title}": substituir ${pendingToReplace.length} pendente(s) por ${schedule.length} nova(s), preservando ${paidTxs.length} liquidada(s).`,
+          `Regenerar cobranças pendentes de "${sale.title}": substituir ${pendingToReplace.length} pendente(s) por ${schedule.length} nova(s), preservando ${preservedTxs.length} liquidada(s)/abonada(s).`,
           {
             contrato_id: subItem.id,
-            preservados_liquidados: paidTxs.map((t) => ({ id: t.id, descricao: t.description, vencimento: formatDateISO(t.dueDate), ...moneyFields(t.amount) })),
+            preservados_liquidados: preservedTxs.map((t) => ({ id: t.id, descricao: t.description, status: t.status, vencimento: formatDateISO(t.dueDate), ...moneyFields(t.amount) })),
             pendentes_a_soft_deletar: pendingToReplace.map((t) => ({ id: t.id, descricao: t.description, vencimento: formatDateISO(t.dueDate), ...moneyFields(t.amount) })),
             novas_cobrancas_a_criar: schedule.map((m) => ({ competencia: m.competencia, vencimento: formatDateISO(m.vencimento), ...moneyFields(m.valor_centavos) })),
           },
-          ["Exige confirmado=true E confirmacao_reforcada=true. Lançamentos liquidados NUNCA são apagados ou alterados."],
+          ["Exige confirmado=true E confirmacao_reforcada=true. Lançamentos liquidados e abonados NUNCA são apagados ou alterados."],
         );
       }
 
@@ -1694,6 +2288,14 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
               .returning()
           : [];
 
+        if (inserted.length > 0) {
+          await applyPendingReferralCreditsForClientInTx(tx, {
+            workspaceId: wsId,
+            referrerClientId: client.id,
+            actor: ctx.actor,
+          });
+        }
+
         if (schedule.length > 0) {
           await tx
             .update(saleItemsTable)
@@ -1710,7 +2312,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           paramsJson: args,
           afterJson: {
             softDeletedPending: pendingToReplace.length,
-            preservedPaid: paidTxs.length,
+            preservedPaidOrAbonado: preservedTxs.length,
             createdCount: inserted.length,
           },
         });
@@ -1721,7 +2323,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       return {
         dry_run: false,
         confirmado: true,
-        preservados_liquidados: paidTxs.length,
+        preservados_liquidados: preservedTxs.length,
         substituidos_pendentes: pendingToReplace.length,
         criados: result.length,
       };
@@ -1729,127 +2331,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
   },
 
   // 12. cobranca_enviar_whatsapp
-  {
-    name: "cobranca_enviar_whatsapp",
-    description:
-      "Envia cobrança via WhatsApp oficial (Baileys + Pix) ou retorna link wa.me pronto. Respeita autorização do cliente, régua pausada e exige confirmado=true.",
-    requiredScope: "cobranca:enviar",
-    isWrite: true,
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...WRITE_BASE_PROPS,
-        lancamento_id: { type: "string" },
-        cliente_id: { type: "string" },
-        modelo: { type: "string" },
-        mensagem: { type: "string", description: "Mensagem customizada opcional" },
-      },
-    },
-    async execute(args, ctx) {
-      const wsId = ctx.principal.workspaceId;
-      let txRow: typeof financialTransactionsTable.$inferSelect | undefined;
-
-      if (args.lancamento_id) {
-        if (!isUuid(args.lancamento_id)) throw new FinanceDomainError("validacao", "lancamento_id inválido.");
-        [txRow] = await db
-          .select()
-          .from(financialTransactionsTable)
-          .where(and(eq(financialTransactionsTable.id, args.lancamento_id), eq(financialTransactionsTable.workspaceId, wsId), isNull(financialTransactionsTable.deletedAt)))
-          .limit(1);
-      } else if (args.cliente_id) {
-        const client = await verifyClientExists(wsId, String(args.cliente_id));
-        const pending = await db
-          .select()
-          .from(financialTransactionsTable)
-          .where(
-            and(
-              eq(financialTransactionsTable.workspaceId, wsId),
-              eq(financialTransactionsTable.clientId, client.id),
-              eq(financialTransactionsTable.type, "inflow"),
-              eq(financialTransactionsTable.status, "pending"),
-              isNull(financialTransactionsTable.deletedAt),
-            ),
-          );
-        txRow = pending.sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime())[0];
-      } else {
-        throw new FinanceDomainError("validacao", "Informe lancamento_id ou cliente_id.");
-      }
-
-      if (!txRow) throw new FinanceDomainError("nao_encontrado", "Nenhuma parcela pendente encontrada para cobrança.");
-      if (txRow.type !== "inflow" || txRow.status !== "pending") {
-        throw new FinanceDomainError("conflito_estado", "Somente recebíveis pendentes podem ser cobrados.");
-      }
-      if (txRow.pauseBilling) {
-        throw new FinanceDomainError("conflito_estado", "Régua de cobrança está pausada para este lançamento.", { lancamento_id: txRow.id });
-      }
-      if (!txRow.clientId) throw new FinanceDomainError("validacao", "Lançamento sem cliente vinculado.");
-
-      const client = await verifyClientExists(wsId, txRow.clientId);
-      if (client.status !== "active") throw new FinanceDomainError("conflito_estado", "Cliente inativo.");
-      if (!client.whatsappOptIn) {
-        throw new FinanceDomainError("sem_permissao", "Cliente não autorizou cobranças via WhatsApp (whatsappOptIn=false).");
-      }
-      const phoneNorm = normalizeWhatsAppPhone(client.phone);
-      const phoneCanon = phoneNorm ? canonicalBrazilianPhone(phoneNorm) || phoneNorm : null;
-      if (!phoneCanon) throw new FinanceDomainError("validacao", "Cliente sem número de WhatsApp válido.");
-
-      const [waSettings] = await db.select().from(whatsappSettingsTable).where(eq(whatsappSettingsTable.workspaceId, wsId)).limit(1);
-      const composed = composeBilling("manual_billing", txRow, client, waSettings ?? ({} as any));
-      const previewText = args.mensagem ? String(args.mensagem).trim() : composed.text;
-      const waLink = `https://wa.me/${phoneCanon.replace(/\D/g, "")}?text=${encodeURIComponent(previewText)}`;
-
-      if (!ctx.confirmed) {
-        return buildDryRunResponse(
-          "cobranca_enviar_whatsapp",
-          `Enviar cobrança WhatsApp para ${client.name} (${phoneCanon}) referente a "${txRow.description}" (${formatBRL(txRow.amount)}).`,
-          {
-            lancamento_id: txRow.id,
-            cliente: { id: client.id, nome: client.name, whatsapp: phoneCanon },
-            valor: moneyFields(txRow.amount),
-            vencimento: formatDateISO(txRow.dueDate),
-            mensagem_previa: previewText,
-            link_wa_me: waLink,
-          },
-        );
-      }
-
-      const waStatus = await getWhatsAppStatus(wsId);
-      let dispatchResult: Record<string, unknown>;
-      if (args.mensagem && waStatus.status === "connected") {
-        const sent = await sendManualTextMessage(wsId, phoneCanon, previewText);
-        dispatchResult = { canal: "whatsapp_empresa", enviado: true, wa_message_id: sent.waMessageId };
-      } else if (!args.mensagem && waStatus.status === "connected") {
-        const enq = await enqueueManualBilling(wsId, txRow.id);
-        if (!enq.ok) throw new FinanceDomainError("conflito_estado", enq.reason || "Não foi possível enfileirar cobrança.");
-        dispatchResult = { canal: "whatsapp_empresa", enviado: true, status: enq.message?.status ?? "queued", message_id: enq.message?.id ?? null };
-      } else {
-        dispatchResult = {
-          canal: "link_wa_me",
-          enviado: false,
-          motivo: "Sessão WhatsApp da empresa não está conectada no momento; use o link wa.me pronto.",
-          link_wa_me: waLink,
-        };
-      }
-
-      await recordFinanceAudit(db, {
-        workspaceId: wsId,
-        actor: ctx.actor,
-        action: "billing_sent_whatsapp",
-        entityType: "transaction",
-        entityId: txRow.id,
-        transactionId: txRow.id,
-        paramsJson: { cliente_id: client.id, lancamento_id: txRow.id },
-        afterJson: dispatchResult,
-      });
-
-      return {
-        dry_run: false,
-        confirmado: true,
-        link_wa_me: waLink,
-        ...dispatchResult,
-      };
-    },
-  },
+  createCobrancaEnviarWhatsAppTool(),
 
   // 13. conta_bancaria_criar
   {
@@ -3404,6 +3886,213 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         duplicados_ignorados: duplicatedItems,
         saldos_atualizados: impactoPorConta,
         mapa_external_id_para_id: mapaExt,
+      };
+    },
+  },
+
+  // 25. indicacao_registrar
+  {
+    name: "indicacao_registrar",
+    module: "financeiro",
+    description:
+      "Registra uma indicação de cliente para um cliente já existente (vinculando indicado_por_cliente_id e criando o registro em indicacoes). Gera o abono de 1 mensalidade para o indicador assim que o indicado pagar sua primeira mensalidade efetiva (ou imediatamente se já tiver pago). Suporta dry_run (confirmado=false), confirmado=true e idempotency_key.",
+    requiredScope: "clientes:escrever",
+    requiredScopesAny: ["clientes:escrever", "financeiro:escrever"],
+    isWrite: true,
+    requiresConfirmation: true,
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...WRITE_BASE_PROPS,
+        cliente_indicador_id: {
+          type: "string",
+          description: "UUID do cliente que fez a indicação (quem receberá o abono de 1 mensalidade).",
+        },
+        cliente_indicado_id: {
+          type: "string",
+          description: "UUID do cliente indicado já cadastrado.",
+        },
+        venda_indicado_id: {
+          type: "string",
+          description: "UUID opcional da venda/contrato do cliente indicado.",
+        },
+        observacoes: {
+          type: "string",
+          description: "Observações opcionais sobre a indicação.",
+        },
+      },
+      required: ["cliente_indicador_id", "cliente_indicado_id"],
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      const indicadorId = String(args.cliente_indicador_id ?? "").trim();
+      const indicadoId = String(args.cliente_indicado_id ?? "").trim();
+      const vendaId =
+        args.venda_indicado_id !== undefined && args.venda_indicado_id !== null && String(args.venda_indicado_id).trim() !== ""
+          ? String(args.venda_indicado_id).trim()
+          : null;
+      const observacoes = typeof args.observacoes === "string" && args.observacoes.trim() ? args.observacoes.trim() : null;
+
+      if (!isUuid(indicadorId)) throw new FinanceDomainError("validacao", "cliente_indicador_id deve ser um UUID válido.");
+      if (!isUuid(indicadoId)) throw new FinanceDomainError("validacao", "cliente_indicado_id deve ser um UUID válido.");
+      if (indicadorId === indicadoId) {
+        throw new FinanceDomainError("validacao", "Um cliente não pode indicar a si mesmo.");
+      }
+      if (vendaId && !isUuid(vendaId)) {
+        throw new FinanceDomainError("validacao", "venda_indicado_id deve ser um UUID válido.");
+      }
+
+      const [indicador, indicado] = await Promise.all([
+        verifyClientExists(wsId, indicadorId),
+        verifyClientExists(wsId, indicadoId),
+      ]);
+
+      if (indicador.status !== "active") {
+        throw new FinanceDomainError(
+          "conflito_estado",
+          `Cliente indicador "${indicador.name}" está inativo/cancelado e não pode registrar nova indicação.`,
+          { cliente_indicador_id: indicador.id, status: indicador.status },
+        );
+      }
+      if (indicado.status !== "active") {
+        throw new FinanceDomainError(
+          "conflito_estado",
+          `Cliente indicado "${indicado.name}" está inativo/cancelado e não pode receber indicação ativa.`,
+          { cliente_indicado_id: indicado.id, status: indicado.status },
+        );
+      }
+
+      if (vendaId) {
+        const [sale] = await db
+          .select({ id: clientSalesTable.id, clientId: clientSalesTable.clientId })
+          .from(clientSalesTable)
+          .where(and(eq(clientSalesTable.id, vendaId), eq(clientSalesTable.workspaceId, wsId)))
+          .limit(1);
+        if (!sale) throw new FinanceDomainError("nao_encontrado", `Venda indicada não encontrada: ${vendaId}`);
+        if (sale.clientId !== indicado.id) {
+          throw new FinanceDomainError("validacao", "A venda informada não pertence ao cliente indicado.");
+        }
+      }
+
+      const [existingInd] = await db
+        .select()
+        .from(indicacoesTable)
+        .where(
+          and(
+            eq(indicacoesTable.workspaceId, wsId),
+            eq(indicacoesTable.clienteIndicadoId, indicado.id),
+            ne(indicacoesTable.status, "cancelada"),
+          ),
+        )
+        .limit(1);
+      if (existingInd) {
+        throw new FinanceDomainError(
+          "conflito_estado",
+          `O cliente "${indicado.name}" já possui uma indicação registrada (status: ${existingInd.status}).`,
+          {
+            indicacao_existente_id: existingInd.id,
+            cliente_indicador_id: existingInd.clienteIndicadorId,
+            status: existingInd.status,
+          },
+        );
+      }
+
+      if (!ctx.confirmed) {
+        const [valorMensalIndicador, paidInflows] = await Promise.all([
+          resolveClientMonthlyAmountCents(db, wsId, indicador.id),
+          db
+            .select()
+            .from(financialTransactionsTable)
+            .where(
+              and(
+                eq(financialTransactionsTable.workspaceId, wsId),
+                eq(financialTransactionsTable.clientId, indicado.id),
+                eq(financialTransactionsTable.type, "inflow"),
+                eq(financialTransactionsTable.status, "paid"),
+                isNull(financialTransactionsTable.deletedAt),
+              ),
+            )
+            .orderBy(asc(financialTransactionsTable.paidAt), asc(financialTransactionsTable.dueDate)),
+        ]);
+
+        const saleItemIds = Array.from(new Set(paidInflows.map((t) => t.saleItemId).filter((x): x is string => Boolean(x))));
+        const saleItemRows =
+          saleItemIds.length > 0
+            ? await db.select({ id: saleItemsTable.id, kind: saleItemsTable.kind }).from(saleItemsTable).where(inArray(saleItemsTable.id, saleItemIds))
+            : [];
+        const kindsMap = new Map(saleItemRows.map((r) => [r.id, r.kind]));
+        const firstQualifyingPaid = paidInflows.find((t) =>
+          isQualifyingPaidFirstMonthlyFee(t, { saleItemKind: t.saleItemId ? kindsMap.get(t.saleItemId) ?? null : null }),
+        );
+
+        const avisos: string[] = [];
+        if (firstQualifyingPaid) {
+          avisos.push(
+            `O cliente indicado "${indicado.name}" já possui mensalidade paga (${formatDateISO(firstQualifyingPaid.paidAt ?? firstQualifyingPaid.dueDate)}). Ao confirmar, o abono será gerado imediatamente e aplicado na próxima mensalidade futura de "${indicador.name}" (ou guardado como crédito se ela ainda não foi gerada).`,
+          );
+        } else {
+          avisos.push(
+            `O abono de 1 mensalidade para "${indicador.name}" só será gerado quando "${indicado.name}" pagar sua primeira mensalidade real (meses gratuitos de conversão não disparam o abono).`,
+          );
+        }
+
+        return buildDryRunResponse(
+          "indicacao_registrar",
+          `Registrar indicação: "${indicador.name}" indicou "${indicado.name}".`,
+          {
+            cliente_indicador: {
+              id: indicador.id,
+              nome: indicador.name,
+              mensalidade_atual_referencia: moneyFields(valorMensalIndicador),
+            },
+            cliente_indicado: {
+              id: indicado.id,
+              nome: indicado.name,
+            },
+            venda_indicado_id: vendaId,
+            observacoes,
+            ja_possui_primeira_mensalidade_paga: Boolean(firstQualifyingPaid),
+            status_inicial_previsto: firstQualifyingPaid ? "abono_gerado_ou_aplicado" : "aguardando_primeiro_pagamento",
+          },
+          avisos,
+        );
+      }
+
+      const reg = await db.transaction((tx) =>
+        registerReferralInTx(tx, {
+          workspaceId: wsId,
+          clienteIndicadorId: indicador.id,
+          clienteIndicadoId: indicado.id,
+          vendaIndicadoId: vendaId,
+          observacoes,
+          triggerIfAlreadyPaid: true,
+          actor: ctx.actor,
+        }),
+      );
+
+      return {
+        dry_run: false,
+        confirmado: true,
+        indicacao: {
+          id: reg.indicacao.id,
+          status: reg.indicacao.status,
+          cliente_indicador: { id: indicador.id, nome: indicador.name },
+          cliente_indicado: { id: indicado.id, nome: indicado.name },
+          venda_indicado_id: reg.indicacao.vendaIndicadoId,
+          valor_abono: reg.indicacao.valorAbonoCentavos !== null ? moneyFields(reg.indicacao.valorAbonoCentavos) : null,
+          lancamento_abonado_id: reg.indicacao.lancamentoAbonadoId,
+          primeiro_pagamento_em: formatTimestampSaoPaulo(reg.indicacao.primeiroPagamentoEm),
+          abono_aplicado_em: formatTimestampSaoPaulo(reg.indicacao.abonoAplicadoEm),
+          observacoes: reg.indicacao.observacoes,
+        },
+        abono_disparado: reg.abonoTriggered
+          ? {
+              credito_aguardando_proxima_mensalidade: reg.abonoTriggered.creditStoredForFutureCharge,
+              lancamento_abonado: reg.abonoTriggered.abonadoTransaction
+                ? formatTransactionMcp({ transaction: reg.abonoTriggered.abonadoTransaction }, todaySaoPauloISO())
+                : null,
+            }
+          : null,
       };
     },
   },
