@@ -41,12 +41,20 @@ test("normalizePixKey converte para o formato do BR Code", () => {
   assert.equal(normalizePixKey("123", "cpf"), null);
 });
 
-test("generatePixPayload inclui chave normalizada, valor e CRC", () => {
-  const payload = generatePixPayload({ pixKey: "14998364338", pixKeyType: "phone", amountCents: 125_000, txId: "abc" });
+test("generatePixPayload inclui chave normalizada, GUI minúsculo padrão BACEN, valor, txId *** e CRC", () => {
+  const payload = generatePixPayload({ pixKey: "14998364338", pixKeyType: "phone", amountCents: 125_000 });
   assert.ok(payload.startsWith("000201"));
-  assert.ok(payload.includes("BR.GOV.BCB.PIX0114+5514998364338"));
+  assert.ok(payload.includes("0014br.gov.bcb.pix0114+5514998364338"));
   assert.ok(payload.includes("54071250.00"));
+  assert.ok(payload.includes("6009SAO PAULO"));
+  assert.ok(payload.includes("62070503***"));
   assert.match(payload, /6304[0-9A-F]{4}$/);
+
+  // Garante que a regex usada no frontend captura o BR Code inteiro (incluindo espaços, @ e ***)
+  const emailPayload = generatePixPayload({ pixKey: "financeiro@teltech.com", merchantName: "Teltech Group", merchantCity: "Sao Paulo" });
+  const frontendRegex = /(000201[^\r\n]*?6304[0-9A-Fa-f]{4})/;
+  const match = `Pix Copia e Cola:\n${emailPayload}`.match(frontendRegex);
+  assert.equal(match?.[1], emailPayload);
 });
 
 test("todos os templates padrão usam apenas variáveis conhecidas", () => {

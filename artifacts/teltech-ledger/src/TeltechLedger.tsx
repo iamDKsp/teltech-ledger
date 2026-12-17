@@ -72,6 +72,8 @@ export interface AppCtx {
   isMobile?: boolean;
   mobileDrawerOpen?: boolean;
   setMobileDrawerOpen?: (v: boolean) => void;
+  hideMobileNav?: boolean;
+  setHideMobileNav?: (v: boolean) => void;
 }
 export const AppContext = createContext<AppCtx>({} as AppCtx);
 
@@ -2013,25 +2015,25 @@ function MobileBottomNav({
 
   return (
     <nav style={{
-      position: "fixed",
-      bottom: 0,
-      left: 0,
-      right: 0,
-      height: "calc(56px + env(safe-area-inset-bottom, 0px))",
-      paddingBottom: "env(safe-area-inset-bottom, 0px)",
-      background: "rgba(18, 18, 22, 0.94)",
+      position: "relative",
+      width: "100%",
+      flexShrink: 0,
+      paddingTop: 6,
+      paddingBottom: "max(10px, env(safe-area-inset-bottom, 0px))",
+      background: "rgba(17, 17, 21, 0.96)",
       backdropFilter: "blur(20px)",
       WebkitBackdropFilter: "blur(20px)",
       borderTop: "1px solid rgba(255, 255, 255, 0.08)",
       display: "flex",
       alignItems: "center",
       justifyContent: "space-around",
-      zIndex: 9999,
-      boxShadow: "0 -8px 32px rgba(0,0,0,0.6)"
+      zIndex: 40,
+      boxShadow: "0 -6px 24px rgba(0,0,0,0.45)"
     }}>
       {tabs.map((tab) => {
         const Icon = tab.icon;
-        const isActive = tab.id === "more" ? false : (
+        const isMoreActive = !["Início", "project", "Minhas Tarefas", "Financeiro"].includes(activeModule);
+        const isActive = tab.id === "more" ? isMoreActive : (
           tab.id === "project" ? activeModule === "project" : activeModule === tab.id
         );
 
@@ -2737,7 +2739,7 @@ const STYLES = `
 
 function MainContent() {
   // ⚠️ ALL hooks must be called unconditionally at the top — Rules of Hooks
-  const { sidebarModule, activeTab, activeProject, projects, setMobileDrawerOpen } = useContext(AppContext);
+  const { sidebarModule, activeTab, activeProject, projects, setMobileDrawerOpen, setHideMobileNav } = useContext(AppContext);
   const currentWorkspaceId = activeProject?.workspaceId || projects[0]?.workspaceId;
 
   const contentKey = sidebarModule === "project" ? `project-${activeProject?.id}-${activeTab}` : sidebarModule;
@@ -2747,7 +2749,14 @@ function MainContent() {
     if (sidebarModule === "Minhas Tarefas") return <MinhasTarefasPage />;
     if (sidebarModule === "Membros") return <MembersPage />;
     if (sidebarModule === "Financeiro") return <FinanceiroPage />;
-    if (sidebarModule === "Monitoramento") return <MonitoramentoPage onOpenMobileMenu={() => setMobileDrawerOpen?.(true)} />;
+    if (sidebarModule === "Monitoramento") {
+      return (
+        <MonitoramentoPage
+          onOpenMobileMenu={() => setMobileDrawerOpen?.(true)}
+          onChatOpenChange={(open) => setHideMobileNav?.(open)}
+        />
+      );
+    }
     if (sidebarModule === "Funil Demo") return <DemoLeadsPage />;
     if (sidebarModule === "Metas") return <MetasPage />;
     if (sidebarModule === "Painel") return <PainelPage />;
@@ -2770,14 +2779,17 @@ function MainContent() {
     return <ComingSoon module={sidebarModule} />;
   };
 
+  const isMonitoramento = sidebarModule === "Monitoramento";
+
   return (
     <AnimatePresence mode="wait">
       <motion.div
         key={contentKey}
-        variants={pageVariants}
-        initial="initial"
-        animate="animate"
-        exit="exit"
+        variants={isMonitoramento ? undefined : pageVariants}
+        initial={isMonitoramento ? { opacity: 0 } : "initial"}
+        animate={isMonitoramento ? { opacity: 1 } : "animate"}
+        exit={isMonitoramento ? { opacity: 0 } : "exit"}
+        transition={isMonitoramento ? { duration: 0.16 } : undefined}
         style={{
           flex: 1,
           display: "flex",
@@ -2800,6 +2812,7 @@ export function TeltechLedger() {
   const [location, navigate] = useLocation();
   const isMobile = useIsMobile();
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [hideMobileNav, setHideMobileNav] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [editProject, setEditProject] = useState<AppProject | null>(null);
   const [showNewProject, setShowNewProject] = useState(false);
@@ -2874,25 +2887,45 @@ export function TeltechLedger() {
     }
   }, [location, projects, navigate]);
 
+  useEffect(() => {
+    if (sidebarModule !== "Monitoramento") {
+      setHideMobileNav(false);
+    }
+  }, [sidebarModule]);
+
   return (
     <AppContext.Provider value={{
       activeTab, setActiveTab, sidebarOpen, setSidebarOpen,
       sidebarModule, setSidebarModule, activeProject, setActiveProject,
       projects, refreshProjects: fetchProjects,
-      isMobile, mobileDrawerOpen, setMobileDrawerOpen
+      isMobile, mobileDrawerOpen, setMobileDrawerOpen,
+      hideMobileNav, setHideMobileNav
     }}>
       <style>{STYLES}</style>
-      <div style={{ 
-        width: "100%", 
-        maxWidth: "100vw", 
-        height: "100dvh", 
-        maxHeight: "100dvh", 
-        display: "flex", 
-        background: "#111111", 
-        fontFamily: "'Inter','SF Pro Display',-apple-system,'Segoe UI',sans-serif", 
-        overflow: "hidden", 
-        color: "#e0e0e0", 
-        fontSize: 13 
+      <div style={isMobile ? {
+        position: "fixed",
+        inset: 0,
+        width: "100%",
+        maxWidth: "100vw",
+        height: "100%",
+        display: "flex",
+        flexDirection: "column",
+        background: "#111113",
+        fontFamily: "'Inter','SF Pro Display',-apple-system,'Segoe UI',sans-serif",
+        overflow: "hidden",
+        color: "#e0e0e0",
+        fontSize: 13
+      } : {
+        width: "100%",
+        maxWidth: "100vw",
+        height: "100dvh",
+        maxHeight: "100dvh",
+        display: "flex",
+        background: "#111113",
+        fontFamily: "'Inter','SF Pro Display',-apple-system,'Segoe UI',sans-serif",
+        overflow: "hidden",
+        color: "#e0e0e0",
+        fontSize: 13
       }}>
         {!isMobile && <Sidebar/>}
         <div style={{ 
@@ -2912,40 +2945,41 @@ export function TeltechLedger() {
             overflow: "hidden",
             minWidth: 0,
             minHeight: 0,
-            paddingBottom: isMobile ? "calc(56px + env(safe-area-inset-bottom, 0px))" : 0
           }}>
             <MainContent />
           </div>
         </div>
-      </div>
 
-      {/* Mobile-Only iOS Experience */}
-      {isMobile && (
-        <>
+        {/* Mobile Bottom Navigation anchored cleanly inside flex layout (never drifts on iOS!) */}
+        {isMobile && !hideMobileNav && (
           <MobileBottomNav
             activeModule={sidebarModule}
             onOpenDrawer={() => setMobileDrawerOpen(true)}
             activeProject={activeProject}
             projects={projects}
           />
-          <AnimatePresence>
-            {mobileDrawerOpen && (
-              <MobileDrawer
-                key="mobile-drawer"
-                isOpen={mobileDrawerOpen}
-                onClose={() => setMobileDrawerOpen(false)}
-                activeModule={sidebarModule}
-                projects={projects}
-                activeProject={activeProject}
-                user={user}
-                logout={logout}
-                onEditProfile={() => setProfileModalOpen(true)}
-                onNewProject={() => setShowNewProject(true)}
-                onEditProject={(p) => setEditProject(p)}
-              />
-            )}
-          </AnimatePresence>
-        </>
+        )}
+      </div>
+
+      {/* Mobile-Only Drawer */}
+      {isMobile && (
+        <AnimatePresence>
+          {mobileDrawerOpen && (
+            <MobileDrawer
+              key="mobile-drawer"
+              isOpen={mobileDrawerOpen}
+              onClose={() => setMobileDrawerOpen(false)}
+              activeModule={sidebarModule}
+              projects={projects}
+              activeProject={activeProject}
+              user={user}
+              logout={logout}
+              onEditProfile={() => setProfileModalOpen(true)}
+              onNewProject={() => setShowNewProject(true)}
+              onEditProject={(p) => setEditProject(p)}
+            />
+          )}
+        </AnimatePresence>
       )}
 
       {/* Modals triggered from drawer or elsewhere */}

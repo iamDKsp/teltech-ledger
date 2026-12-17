@@ -54,6 +54,8 @@ import {
   Maximize2,
   CalendarDays,
   ExternalLink,
+  RotateCcw,
+  Upload,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Drawer, Select, Checkbox, DateInput, Tip, FinanceUiRoot, drawerBtn, confirmDialog } from "../components/finance-ui";
@@ -66,12 +68,17 @@ import {
 } from "./finance/SalesModule";
 import { TeamModule } from "./finance/TeamModule";
 import { StrategicGoalsModule, CockpitStrategicGoalsCard } from "./finance/StrategicGoalsModule";
+import {
+  SettleTransactionModal,
+  RevertSettlementModal,
+  PAYMENT_METHOD_OPTIONS,
+} from "./finance/SettleTransactionModal";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 type TxType = "inflow" | "outflow";
 type TxStatus = "pending" | "paid" | "cancelled" | "overdue";
-type CostType = "direct_cogs" | "fixed_operating" | "partner_withdrawal" | "tax" | "investment";
+type CostType = "direct_cogs" | "fixed_operating" | "marketing" | "partner_withdrawal" | "tax" | "investment";
 type ApprovalStatus = "not_required" | "pending_approval" | "approved" | "rejected";
 
 interface Transaction {
@@ -81,17 +88,21 @@ interface Transaction {
   computedStatus: TxStatus;
   description: string;
   amount: number;
+  originalAmount?: number | null;
+  parentTransactionId?: string | null;
   dueDate: string;
   paidAt?: string;
   paymentMethod?: string;
+  paymentNotes?: string | null;
   receiptUrl?: string;
   notes?: string;
-  costType?: CostType;
+  costType?: CostType | null;
   accountId?: string;
   accountName?: string;
   accountColor?: string;
   partnerId?: string;
   partnerName?: string;
+  supplierName?: string | null;
   approvalStatus?: ApprovalStatus;
   rejectionReason?: string;
   categoryId?: string;
@@ -113,16 +124,19 @@ interface Transaction {
   saleItemId?: string | null;
   revenueType?: "recurring" | "one_time" | null;
   referenceMonth?: string | null;
+  deletedAt?: string | null;
+  deletionReason?: string | null;
   createdAt: string;
 }
 
 interface BankAccount {
   id: string;
   name: string;
-  type: "checking" | "credit_card" | "investment" | "cash";
+  type: "checking" | "credit_card" | "investment" | "cash" | string;
   color: string;
   initialBalance: number;
   currentBalance: number;
+  isDefault?: boolean;
   isActive: boolean;
 }
 
@@ -193,6 +207,8 @@ interface BudgetData {
 interface DREData {
   month: number;
   year: number;
+  regime?: "caixa" | "competencia";
+  taxRatePercent?: number;
   grossRevenue: number;
   recurringRevenue?: number;
   oneTimeRevenue?: number;
@@ -204,6 +220,9 @@ interface DREData {
   unallocatedCOGS: number;
   grossProfit: number;
   fixedExpenses: number;
+  marketingExpenses?: number;
+  taxPaidExpenses?: number;
+  investments?: number;
   partnerWithdrawals: number;
   netProfit: number;
   grossMarginPercent: number;
@@ -218,6 +237,7 @@ interface ProjectProfitability {
   cogs: number;
   margin: number;
   marginPercent: number;
+  activeClientsCount?: number;
 }
 
 export interface ProductMacroMonth {
@@ -270,9 +290,15 @@ interface DashboardData {
   monthInflowPending: number;
   monthOutflow: number;
   monthOutflowPending: number;
+  monthGrossBalance?: number;
+  monthNetProfit?: number;
   monthBalance: number;
   overdueAmount: number;
   overdueCount: number;
+  overduePayablesAmount?: number;
+  overduePayablesCount?: number;
+  orphanAccountTransactionsCount?: number;
+  orphanAccountPaidCount?: number;
   totalCash: number;
   emergencyReserveTarget: number;
   isBelowReserve: boolean;
@@ -445,12 +471,13 @@ function StatusBadge({ status, approvalStatus }: { status: string; approvalStatu
 const COST_LABELS: Record<string, { label: string; color: string }> = {
   direct_cogs:         { label: "CPV (Custo de Projeto)",     color: "#3B82F6" },
   fixed_operating:     { label: "Despesa Fixa Operacional",    color: "#F59E0B" },
+  marketing:           { label: "Marketing & Aquisição",      color: "#06B6D4" },
   partner_withdrawal:  { label: "Pró-labore / Dividendos",    color: "#8B5CF6" },
   tax:                 { label: "Impostos / DAS Simples",     color: "#EC4899" },
   investment:          { label: "Investimento & Ativo",       color: "#10B981" },
 };
 
-function CostTypeBadge({ type }: { type?: string }) {
+function CostTypeBadge({ type }: { type?: string | null }) {
   if (!type) return null;
   const cfg = COST_LABELS[type] ?? { label: type, color: "#888" };
   return (
@@ -2676,6 +2703,16 @@ export function FinanceiroPage() {
   const [rejectingTxId, setRejectingTxId] = useState<string | null>(null);
   const [rejectionReason, setRejectionReason] = useState("");
   const [showReserveModal, setShowReserveModal] = useState(false);
+  const [settlingTx, setSettlingTx] = useState<Transaction | null>(null);
+  const [revertingTx, setRevertingTx] = useState<Transaction | null>(null);
+  const [orphanSummary, setOrphanSummary] = useState<{ totalCount: number; paidCount: number; pendingCount: number }>({
+    totalCount: 0,
+    paidCount: 0,
+    pendingCount: 0,
+  });
+  const [profitabilityScope, setProfitabilityScope] = useState<"monthly" | "accumulated">("monthly");
+  const [deletedTransactions, setDeletedTransactions] = useState<Transaction[]>([]);
+  const [showDeletedLedger, setShowDeletedLedger] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [filterQuery, setFilterQuery] = useState("");
@@ -2704,6 +2741,11 @@ export function FinanceiroPage() {
       const m = selectedMonth;
       const y = selectedYear;
 
+      const profQuery =
+        profitabilityScope === "accumulated"
+          ? `/finance/project-profitability?scope=accumulated`
+          : `/finance/project-profitability?month=${m}&year=${y}`;
+
       const results = await Promise.allSettled([
         API.get(`/finance/dashboard?month=${m}&year=${y}`),
         API.get(`/finance/transactions?month=${m}&year=${y}`),
@@ -2711,21 +2753,23 @@ export function FinanceiroPage() {
         API.get(`/finance/accounts`),
         API.get(`/finance/clients`),
         API.get(`/finance/dre?month=${m}&year=${y}`),
-        API.get(`/finance/project-profitability?month=${m}&year=${y}`),
+        API.get(profQuery),
         API.get(`/finance/partners?month=${m}&year=${y}`),
         API.get(`/finance/budgets?month=${m}&year=${y}`),
         API.get(`/finance/approvals`),
         API.get(`/projects`),
         API.get(`/finance/sales`),
+        API.get(`/finance/transactions?onlyDeleted=true`),
       ]);
 
-      const [dashRes, txRes, catRes, accRes, clRes, dreRes, profRes, partRes, budRes, appRes, projRes, salesRes] =
+      const [dashRes, txRes, catRes, accRes, clRes, dreRes, profRes, partRes, budRes, appRes, projRes, salesRes, deletedRes] =
         results.map(r => (r.status === "fulfilled" ? (r as PromiseFulfilledResult<any>).value : null));
 
       if (dashRes?.dashboard) setDashboard(dashRes.dashboard);
       if (txRes?.transactions) setTransactions(txRes.transactions);
       if (catRes?.categories) setCategories(catRes.categories);
       if (accRes?.accounts) setAccounts(accRes.accounts);
+      if (accRes?.orphanSummary) setOrphanSummary(accRes.orphanSummary);
       if (clRes?.clients) setClients(clRes.clients);
       if (dreRes?.dre) setDre(dreRes.dre);
       if (profRes?.profitability) setProfitability(profRes.profitability);
@@ -2734,12 +2778,13 @@ export function FinanceiroPage() {
       if (appRes?.pending) setPendingApprovals(appRes.pending);
       if (projRes?.projects) setProjects(projRes.projects);
       if (salesRes?.sales) setSales(salesRes.sales);
+      if (deletedRes?.transactions) setDeletedTransactions(deletedRes.transactions);
     } catch (err) {
       console.error("Erro ao carregar dados financeiros:", err);
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [selectedMonth, selectedYear]);
+  }, [selectedMonth, selectedYear, profitabilityScope]);
 
   useEffect(() => {
     loadAllData();
@@ -2822,17 +2867,52 @@ export function FinanceiroPage() {
     }
   };
 
-  const handleMarkPaid = async (tx: Transaction) => {
+  // NUNCA liquida sem confirmação: abre o Drawer de Baixa Segura com data, conta, forma, valor parcial e comprovante
+  const handleMarkPaid = (tx: Transaction) => {
+    const fullTx = transactions.find((t) => t.id === tx.id) ?? tx;
+    setSettlingTx(fullTx);
+  };
+
+  const handleRevertSettlement = (tx: Transaction) => {
+    const fullTx = transactions.find((t) => t.id === tx.id) ?? tx;
+    setRevertingTx(fullTx);
+  };
+
+  const handleRestoreTx = async (id: string) => {
     try {
-      await API.put(`/finance/transactions/${tx.id}`, {
-        status: "paid",
-        paidAt: new Date().toISOString(),
-      });
-      toast.success("Lançamento liquidado com sucesso.");
+      await API.post(`/finance/transactions/${id}/restore`, {});
+      toast.success("Lançamento restaurado com sucesso.");
       await loadAllData();
-    } catch (err) {
-      console.error(err);
-      toast.error("Erro ao liquidar lançamento.");
+    } catch (err: any) {
+      toast.error(err?.message || "Erro ao restaurar lançamento.");
+    }
+  };
+
+  const handleSetDefaultAccount = async (acc: BankAccount) => {
+    try {
+      await API.put(`/finance/accounts/${acc.id}`, { isDefault: true });
+      toast.success(`"${acc.name}" definida como conta bancária principal.`);
+      await loadAllData();
+    } catch (err: any) {
+      toast.error(err?.message || "Erro ao definir conta principal.");
+    }
+  };
+
+  const handleReconcileOrphans = async (targetAccount: BankAccount) => {
+    const ok = await confirmDialog({
+      title: "Migrar lançamentos da Conta Geral",
+      message: `Migrar ${orphanSummary.totalCount} lançamento(s) sem conta (${orphanSummary.paidCount} liquidados) para "${targetAccount.name}" e recalcular o saldo bancário para bater com o DRE?`,
+      confirmLabel: "Migrar e Recalcular Saldo",
+    });
+    if (!ok) return;
+    try {
+      const res = await API.post(`/finance/accounts/${targetAccount.id}/reconcile-orphans`, {
+        recalculateBalance: true,
+      });
+      toast.success(`${res?.migratedCount ?? 0} lançamento(s) migrados para "${targetAccount.name}" e saldo recalculado.`);
+      await loadAllData();
+    } catch (err: any) {
+      toast.error(err?.message || "Erro ao migrar lançamentos.");
     }
   };
 
@@ -3307,7 +3387,12 @@ export function FinanceiroPage() {
                   setShowTxModal(true);
                 }}
                 onMarkPaid={handleMarkPaid}
+                onRevertSettlement={handleRevertSettlement}
                 onDeleteTx={handleDeleteTx}
+                onRestoreTx={handleRestoreTx}
+                deletedTransactions={deletedTransactions}
+                showDeletedLedger={showDeletedLedger}
+                setShowDeletedLedger={setShowDeletedLedger}
                 onExportCSV={handleExportCSV}
               />
             )}
@@ -3340,6 +3425,9 @@ export function FinanceiroPage() {
               <AccountsView
                 accounts={accounts}
                 transactions={transactions}
+                orphanSummary={orphanSummary}
+                onSetDefaultAccount={handleSetDefaultAccount}
+                onReconcileOrphans={handleReconcileOrphans}
                 onNewAccount={() => {
                   setEditingAccount(null);
                   setShowAccountModal(true);
@@ -3360,7 +3448,14 @@ export function FinanceiroPage() {
             )}
 
             {activeTab === "dre" && (
-              <DREView dre={dre} profitability={profitability} />
+              <DREView
+                dre={dre}
+                profitability={profitability}
+                profitabilityScope={profitabilityScope}
+                onChangeProfitabilityScope={setProfitabilityScope}
+                selectedMonth={selectedMonth}
+                selectedYear={selectedYear}
+              />
             )}
 
             {activeTab === "budgets" && (
@@ -3403,6 +3498,7 @@ export function FinanceiroPage() {
           clients={clients}
           projects={projects}
           partners={partners}
+          onCategoryCreated={() => void loadAllData(true)}
           onClose={() => {
             setShowTxModal(false);
             setEditingTx(null);
@@ -3415,6 +3511,29 @@ export function FinanceiroPage() {
             setTxInitialClientId(null);
             setTxInitialType(null);
             loadAllData();
+          }}
+        />
+      )}
+
+      {settlingTx && (
+        <SettleTransactionModal
+          tx={settlingTx}
+          accounts={accounts}
+          onClose={() => setSettlingTx(null)}
+          onSettled={() => {
+            setSettlingTx(null);
+            void loadAllData();
+          }}
+        />
+      )}
+
+      {revertingTx && (
+        <RevertSettlementModal
+          tx={revertingTx}
+          onClose={() => setRevertingTx(null)}
+          onReverted={() => {
+            setRevertingTx(null);
+            void loadAllData();
           }}
         />
       )}
@@ -3835,8 +3954,10 @@ function CockpitView({
           value={formatBRL(dashboard.monthInflowPending)}
           subtitle={
             dashboard.overdueAmount > 0
-              ? `${formatBRL(dashboard.overdueAmount)} em atraso (${dashboard.overdueCount} faturas)`
-              : "Sem faturas em atraso"
+              ? `${formatBRL(dashboard.overdueAmount)} em atraso (${dashboard.overdueCount} faturas a receber)${(dashboard.overduePayablesCount ?? 0) > 0 ? ` · ${dashboard.overduePayablesCount} conta(s) a pagar vencidas` : ""}`
+              : (dashboard.overduePayablesCount ?? 0) > 0
+                ? `Recebíveis em dia · ${dashboard.overduePayablesCount} conta(s) a pagar vencidas`
+                : "Sem faturas em atraso"
           }
           badge={{
             label: dashboard.overdueAmount > 0 ? "Atrasos Detectados" : "Em Dia",
@@ -3854,6 +3975,46 @@ function CockpitView({
           pendingApprovalsCount={pendingApprovalsCount}
         />
       </div>
+
+      {/* ─── Alerta de Conta Geral (lançamentos sem conta bancária) ────────── */}
+      {(dashboard.orphanAccountTransactionsCount ?? 0) > 0 && (
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 10,
+            padding: "12px 16px",
+            borderRadius: 12,
+            background: "rgba(245,158,11,0.1)",
+            border: "1px solid rgba(245,158,11,0.35)",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12, color: "#fde68a" }}>
+            <AlertTriangle style={{ width: 16, height: 16, color: "#F59E0B", flexShrink: 0 }} />
+            <span>
+              <strong>{dashboard.orphanAccountTransactionsCount} lançamento(s)</strong> estão em &quot;Conta Geral&quot; (sem conta bancária vinculada — {dashboard.orphanAccountPaidCount ?? 0} já liquidados), o que pode divergir o saldo em caixa do DRE.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onGoToTab("accounts")}
+            style={{
+              padding: "6px 12px",
+              borderRadius: 8,
+              background: "rgba(245,158,11,0.2)",
+              border: "1px solid rgba(245,158,11,0.45)",
+              color: "#fef3c7",
+              fontSize: 11,
+              fontWeight: 700,
+              cursor: "pointer",
+            }}
+          >
+            Conciliar em Contas
+          </button>
+        </div>
+      )}
 
       {/* ─── Receita Contratada (recorrente x pontual x futura) ─────────────── */}
       {((dashboard.mrr ?? 0) > 0 || (dashboard.oneTimeContracted ?? 0) > 0 || (dashboard.contractedReceivable ?? 0) > 0) && (
@@ -4019,13 +4180,18 @@ function CockpitView({
             </div>
 
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {[
-                { label: "(+) Receita Bruta Operacional", val: dashboard.monthInflow, color: "#10B981", sign: "+" },
-                { label: "(-) Provisão Tributária (Simples Nacional 6%)", val: dashboard.taxProvision, color: "#EC4899", sign: "-" },
-                { label: "(=) Receita Líquida Operacional", val: Math.max(dashboard.monthInflow - dashboard.taxProvision, 0), color: "#fafafa", bold: true },
-                { label: "(-) Custos Operacionais & Despesas Fixas", val: dashboard.monthOutflow, color: "#EF4444", sign: "-" },
-                { label: "(=) Lucro / Resultado Líquido do Exercício", val: dashboard.monthBalance, color: dashboard.monthBalance >= 0 ? "#10B981" : "#EF4444", bold: true, highlight: true },
-              ].map((row, idx) => (
+              {(() => {
+                const taxPct = ((dashboard.taxRatePercent ?? 600) / 100).toFixed(1).replace(".0", "");
+                const netRevenueVal = dashboard.monthInflow - dashboard.taxProvision;
+                const netProfitVal = dashboard.monthNetProfit ?? (netRevenueVal - dashboard.monthOutflow);
+                return [
+                  { label: "(+) Receita Bruta Operacional", val: dashboard.monthInflow, color: "#10B981", sign: "+" },
+                  { label: `(-) Provisão Tributária (Simples Nacional ${taxPct}%)`, val: dashboard.taxProvision, color: "#EC4899", sign: "-" },
+                  { label: "(=) Receita Líquida Operacional", val: netRevenueVal, color: "#fafafa", bold: true },
+                  { label: "(-) Custos Operacionais & Despesas Fixas", val: dashboard.monthOutflow, color: "#EF4444", sign: "-" },
+                  { label: "(=) Lucro / Resultado Líquido do Exercício", val: netProfitVal, color: netProfitVal >= 0 ? "#10B981" : "#EF4444", bold: true, highlight: true },
+                ];
+              })().map((row, idx) => (
                 <div
                   key={idx}
                   style={{
@@ -5455,7 +5621,12 @@ function TransactionsLedgerView({
   onNewTx,
   onEditTx,
   onMarkPaid,
+  onRevertSettlement,
   onDeleteTx,
+  onRestoreTx,
+  deletedTransactions,
+  showDeletedLedger,
+  setShowDeletedLedger,
   onExportCSV,
 }: {
   transactions: Transaction[];
@@ -5468,25 +5639,35 @@ function TransactionsLedgerView({
   onNewTx: () => void;
   onEditTx: (tx: Transaction) => void;
   onMarkPaid: (tx: Transaction) => void;
+  onRevertSettlement: (tx: Transaction) => void;
   onDeleteTx: (id: string) => void;
+  onRestoreTx: (id: string) => void;
+  deletedTransactions: Transaction[];
+  showDeletedLedger: boolean;
+  setShowDeletedLedger: (v: boolean) => void;
   onExportCSV: () => void;
 }) {
   const isMobile = useIsMobile();
   const [selectedAccountId, setSelectedAccountId] = useState<string>("all");
   const [selectedProjectId, setSelectedProjectId] = useState<string>("all");
 
+  const sourceList = showDeletedLedger ? deletedTransactions : transactions;
+
   // Filtering
-  const filtered = transactions.filter((t) => {
+  const filtered = sourceList.filter((t) => {
     // Quick filter
-    if (quickFilter === "inflow" && t.type !== "inflow") return false;
-    if (quickFilter === "outflow" && t.type !== "outflow") return false;
-    if (quickFilter === "pending" && t.status !== "pending") return false;
-    if (quickFilter === "paid" && t.status !== "paid") return false;
-    if (quickFilter === "overdue" && t.computedStatus !== "overdue") return false;
-    if (quickFilter === "approval" && t.approvalStatus !== "pending_approval") return false;
+    if (!showDeletedLedger) {
+      if (quickFilter === "inflow" && t.type !== "inflow") return false;
+      if (quickFilter === "outflow" && t.type !== "outflow") return false;
+      if (quickFilter === "pending" && t.status !== "pending") return false;
+      if (quickFilter === "paid" && t.status !== "paid") return false;
+      if (quickFilter === "overdue" && t.computedStatus !== "overdue") return false;
+      if (quickFilter === "approval" && t.approvalStatus !== "pending_approval") return false;
+    }
 
     // Account
-    if (selectedAccountId !== "all" && t.accountId !== selectedAccountId) return false;
+    if (selectedAccountId === "none" && t.accountId) return false;
+    if (selectedAccountId !== "all" && selectedAccountId !== "none" && t.accountId !== selectedAccountId) return false;
 
     // Project
     if (selectedProjectId !== "all" && t.projectId !== selectedProjectId) return false;
@@ -5497,40 +5678,49 @@ function TransactionsLedgerView({
       const desc = (t.description || "").toLowerCase();
       const client = (t.clientName || "").toLowerCase();
       const partner = (t.partnerName || "").toLowerCase();
+      const supplier = (t.supplierName || "").toLowerCase();
       const cat = (t.categoryName || "").toLowerCase();
       const proj = (t.projectName || "").toLowerCase();
-      return desc.includes(q) || client.includes(q) || partner.includes(q) || cat.includes(q) || proj.includes(q);
+      return desc.includes(q) || client.includes(q) || partner.includes(q) || supplier.includes(q) || cat.includes(q) || proj.includes(q);
     }
 
     return true;
   });
 
-  // Filter Totals
+  // Filter Totals — separate REALIZADO (Caixa) vs PREVISTO/TOTAL to never mislead
   const totalInflowFiltered = filtered.filter(t => t.type === "inflow").reduce((s, t) => s + t.amount, 0);
   const totalOutflowFiltered = filtered.filter(t => t.type === "outflow").reduce((s, t) => s + t.amount, 0);
   const balanceFiltered = totalInflowFiltered - totalOutflowFiltered;
+  const realizedInflow = filtered.filter(t => t.type === "inflow" && t.status === "paid").reduce((s, t) => s + t.amount, 0);
+  const realizedOutflow = filtered.filter(t => t.type === "outflow" && t.status === "paid").reduce((s, t) => s + t.amount, 0);
+  const realizedBalance = realizedInflow - realizedOutflow;
 
   return (
     <div style={{ flex: 1, display: "flex", flexDirection: "column", padding: isMobile ? "12px 14px" : "24px", gap: isMobile ? 12 : 18, width: "100%", boxSizing: "border-box" }}>
       {/* ─── Top Filter Metrics Ribbon ────────────────────────────────────── */}
-      <div style={{ display: "grid", gridTemplateColumns: isMobile ? "repeat(2, 1fr)" : "repeat(auto-fit, minmax(200px, 1fr))", gap: isMobile ? 8 : 12 }}>
+      <div style={{ display: "grid", gridTemplateColumns: isMobile ? "repeat(2, 1fr)" : "repeat(auto-fit, minmax(190px, 1fr))", gap: isMobile ? 8 : 12 }}>
         <div style={{ background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 10, padding: isMobile ? "8px 12px" : "12px 16px" }}>
-          <span style={{ fontSize: 10, color: "#888", fontWeight: 600, textTransform: "uppercase" }}>Filtradas</span>
+          <span style={{ fontSize: 10, color: "#888", fontWeight: 600, textTransform: "uppercase" }}>
+            {showDeletedLedger ? "Na Lixeira" : "Filtradas"}
+          </span>
           <div style={{ fontSize: isMobile ? 16 : 20, fontWeight: 800, color: "#fff", marginTop: 2 }}>{filtered.length} itens</div>
         </div>
         <div style={{ background: "rgba(16,185,129,0.08)", border: "1px solid rgba(16,185,129,0.2)", borderRadius: 10, padding: isMobile ? "8px 12px" : "12px 16px" }}>
-          <span style={{ fontSize: 10, color: "#10B981", fontWeight: 600, textTransform: "uppercase" }}>Entradas</span>
-          <div style={{ fontSize: isMobile ? 16 : 20, fontWeight: 800, color: "#10B981", marginTop: 2 }}>{formatBRL(totalInflowFiltered)}</div>
+          <span style={{ fontSize: 10, color: "#10B981", fontWeight: 600, textTransform: "uppercase" }}>Entradas (Total / Pagas)</span>
+          <div style={{ fontSize: isMobile ? 15 : 18, fontWeight: 800, color: "#10B981", marginTop: 2 }}>{formatBRL(totalInflowFiltered)}</div>
+          <div style={{ fontSize: 10, color: "#6ee7b7", marginTop: 2 }}>Realizado: {formatBRL(realizedInflow)}</div>
         </div>
         <div style={{ background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.2)", borderRadius: 10, padding: isMobile ? "8px 12px" : "12px 16px" }}>
-          <span style={{ fontSize: 10, color: "#EF4444", fontWeight: 600, textTransform: "uppercase" }}>Saídas</span>
-          <div style={{ fontSize: isMobile ? 16 : 20, fontWeight: 800, color: "#EF4444", marginTop: 2 }}>{formatBRL(totalOutflowFiltered)}</div>
+          <span style={{ fontSize: 10, color: "#EF4444", fontWeight: 600, textTransform: "uppercase" }}>Saídas (Total / Pagas)</span>
+          <div style={{ fontSize: isMobile ? 15 : 18, fontWeight: 800, color: "#EF4444", marginTop: 2 }}>{formatBRL(totalOutflowFiltered)}</div>
+          <div style={{ fontSize: 10, color: "#fca5a5", marginTop: 2 }}>Realizado: {formatBRL(realizedOutflow)}</div>
         </div>
         <div style={{ background: "rgba(139,92,246,0.08)", border: "1px solid rgba(139,92,246,0.2)", borderRadius: 10, padding: isMobile ? "8px 12px" : "12px 16px" }}>
-          <span style={{ fontSize: 10, color: "#A78BFA", fontWeight: 600, textTransform: "uppercase" }}>Saldo</span>
-          <div style={{ fontSize: isMobile ? 16 : 20, fontWeight: 800, color: balanceFiltered >= 0 ? "#10B981" : "#EF4444", marginTop: 2 }}>
-            {formatBRL(balanceFiltered)}
+          <span style={{ fontSize: 10, color: "#A78BFA", fontWeight: 600, textTransform: "uppercase" }}>Saldo Realizado (Filtro)</span>
+          <div style={{ fontSize: isMobile ? 15 : 18, fontWeight: 800, color: realizedBalance >= 0 ? "#10B981" : "#EF4444", marginTop: 2 }}>
+            {formatBRL(realizedBalance)}
           </div>
+          <div style={{ fontSize: 10, color: "#a1a1aa", marginTop: 2 }}>Previsto c/ futuro: {formatBRL(balanceFiltered)}</div>
         </div>
       </div>
 
@@ -5547,7 +5737,7 @@ function TransactionsLedgerView({
           ].map((qv) => (
             <button
               key={qv.id}
-              onClick={() => setQuickFilter(qv.id as any)}
+              onClick={() => { setShowDeletedLedger(false); setQuickFilter(qv.id as any); }}
               style={{
                 display: "inline-flex",
                 alignItems: "center",
@@ -5555,10 +5745,10 @@ function TransactionsLedgerView({
                 padding: isMobile ? "5px 10px" : "6px 12px",
                 borderRadius: 20,
                 fontSize: 11,
-                fontWeight: quickFilter === qv.id ? 700 : 500,
-                background: quickFilter === qv.id ? "rgba(139,92,246,0.2)" : "rgba(255,255,255,0.04)",
-                border: quickFilter === qv.id ? "1px solid #8B5CF6" : "1px solid rgba(255,255,255,0.08)",
-                color: quickFilter === qv.id ? "#fff" : "#a1a1aa",
+                fontWeight: !showDeletedLedger && quickFilter === qv.id ? 700 : 500,
+                background: !showDeletedLedger && quickFilter === qv.id ? "rgba(139,92,246,0.2)" : "rgba(255,255,255,0.04)",
+                border: !showDeletedLedger && quickFilter === qv.id ? "1px solid #8B5CF6" : "1px solid rgba(255,255,255,0.08)",
+                color: !showDeletedLedger && quickFilter === qv.id ? "#fff" : "#a1a1aa",
                 cursor: "pointer",
                 whiteSpace: "nowrap",
                 flexShrink: 0
@@ -5568,6 +5758,26 @@ function TransactionsLedgerView({
               {qv.label}
             </button>
           ))}
+          <button
+            onClick={() => setShowDeletedLedger(!showDeletedLedger)}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4,
+              padding: isMobile ? "5px 10px" : "6px 12px",
+              borderRadius: 20,
+              fontSize: 11,
+              fontWeight: showDeletedLedger ? 700 : 500,
+              background: showDeletedLedger ? "rgba(239,68,68,0.18)" : "rgba(255,255,255,0.04)",
+              border: showDeletedLedger ? "1px solid #EF4444" : "1px solid rgba(255,255,255,0.08)",
+              color: showDeletedLedger ? "#fca5a5" : "#a1a1aa",
+              cursor: "pointer",
+              whiteSpace: "nowrap",
+              flexShrink: 0,
+            }}
+          >
+            <Trash2 size={12} /> Lixeira ({deletedTransactions.length})
+          </button>
         </div>
 
         {!isMobile && (
@@ -5650,6 +5860,7 @@ function TransactionsLedgerView({
           }}
         >
           <option value="all">Todas as Contas</option>
+          <option value="none">Sem Conta (Conta Geral)</option>
           {accounts.map(a => (
             <option key={a.id} value={a.id}>{a.name}</option>
           ))}
@@ -5746,9 +5957,9 @@ function TransactionsLedgerView({
                   </div>
 
                   <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, paddingTop: 8, borderTop: "1px solid rgba(255,255,255,0.05)" }}>
-                    {tx.status !== "paid" && (
+                    {showDeletedLedger ? (
                       <button
-                        onClick={() => onMarkPaid(tx)}
+                        onClick={() => onRestoreTx(tx.id)}
                         style={{
                           padding: "6px 14px",
                           borderRadius: 6,
@@ -5758,40 +5969,82 @@ function TransactionsLedgerView({
                           fontSize: 12,
                           fontWeight: 700,
                           cursor: "pointer",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 5,
                         }}
                       >
-                        Baixar
+                        <RotateCcw size={12} /> Restaurar
                       </button>
+                    ) : (
+                      <>
+                        {tx.status !== "paid" ? (
+                          <button
+                            onClick={() => onMarkPaid(tx)}
+                            style={{
+                              padding: "6px 14px",
+                              borderRadius: 6,
+                              background: "rgba(16,185,129,0.15)",
+                              border: "1px solid rgba(16,185,129,0.3)",
+                              color: "#10B981",
+                              fontSize: 12,
+                              fontWeight: 700,
+                              cursor: "pointer",
+                            }}
+                          >
+                            Baixar
+                          </button>
+                        ) : (
+                          <button
+                            onClick={() => onRevertSettlement(tx)}
+                            style={{
+                              padding: "6px 12px",
+                              borderRadius: 6,
+                              background: "rgba(245,158,11,0.12)",
+                              border: "1px solid rgba(245,158,11,0.3)",
+                              color: "#F59E0B",
+                              fontSize: 12,
+                              fontWeight: 700,
+                              cursor: "pointer",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 4,
+                            }}
+                          >
+                            <RotateCcw size={12} /> Estornar
+                          </button>
+                        )}
+                        <button
+                          onClick={() => onEditTx(tx)}
+                          style={{
+                            padding: "6px 14px",
+                            borderRadius: 6,
+                            background: "rgba(255,255,255,0.06)",
+                            border: "1px solid rgba(255,255,255,0.1)",
+                            color: "#ccc",
+                            fontSize: 12,
+                            cursor: "pointer",
+                          }}
+                        >
+                          Editar
+                        </button>
+                        <button
+                          onClick={() => onDeleteTx(tx.id)}
+                          title="Excluir lançamento"
+                          style={{
+                            padding: "6px 10px",
+                            borderRadius: 6,
+                            background: "rgba(239,68,68,0.1)",
+                            border: "1px solid rgba(239,68,68,0.25)",
+                            color: "#EF4444",
+                            fontSize: 12,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <X style={{ width: 14, height: 14 }} />
+                        </button>
+                      </>
                     )}
-                    <button
-                      onClick={() => onEditTx(tx)}
-                      style={{
-                        padding: "6px 14px",
-                        borderRadius: 6,
-                        background: "rgba(255,255,255,0.06)",
-                        border: "1px solid rgba(255,255,255,0.1)",
-                        color: "#ccc",
-                        fontSize: 12,
-                        cursor: "pointer",
-                      }}
-                    >
-                      Editar
-                    </button>
-                    <button
-                      onClick={() => onDeleteTx(tx.id)}
-                      title="Excluir lançamento"
-                      style={{
-                        padding: "6px 10px",
-                        borderRadius: 6,
-                        background: "rgba(239,68,68,0.1)",
-                        border: "1px solid rgba(239,68,68,0.25)",
-                        color: "#EF4444",
-                        fontSize: 12,
-                        cursor: "pointer",
-                      }}
-                    >
-                      <X style={{ width: 14, height: 14 }} />
-                    </button>
                   </div>
                 </div>
               );
@@ -5848,6 +6101,22 @@ function TransactionsLedgerView({
                                 Sócio: {tx.partnerName}
                               </span>
                             )}
+                            {tx.supplierName && (
+                              <span style={{ fontSize: 11, color: "#F59E0B", fontWeight: 600 }}>
+                                Fornecedor: {tx.supplierName}
+                              </span>
+                            )}
+                            {tx.receiptUrl && (
+                              <a
+                                href={tx.receiptUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                title="Abrir comprovante"
+                                style={{ fontSize: 10, color: "#c4b5fd", display: "inline-flex", alignItems: "center", gap: 3, textDecoration: "none" }}
+                              >
+                                <FileText size={11} /> Comp.
+                              </a>
+                            )}
                             {tx.installmentsTotal && tx.installmentsTotal > 1 && (
                               <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 4, background: "rgba(255,255,255,0.06)", color: "#aaa" }}>
                                 Parcela {tx.installmentNumber}/{tx.installmentsTotal}
@@ -5882,19 +6151,21 @@ function TransactionsLedgerView({
                         {/* Categoria & CPV */}
                         <td style={{ padding: "14px 16px" }}>
                           <div style={{ fontSize: 12, color: "#ddd", fontWeight: 500, marginBottom: 4 }}>
-                            {tx.categoryName || "Sem categoria"}
+                            {tx.categoryName || (isInflow ? "Receita" : "Sem categoria")}
                           </div>
-                          <CostTypeBadge type={tx.costType} />
+                          {!isInflow && tx.costType && <CostTypeBadge type={tx.costType} />}
                         </td>
 
                         {/* Conta */}
                         <td style={{ padding: "14px 16px", whiteSpace: "nowrap" }}>
-                          <span style={{ fontSize: 12, color: "#aaa" }}>{tx.accountName || "Conta Geral"}</span>
+                          <span style={{ fontSize: 12, color: tx.accountName ? "#aaa" : "#F59E0B" }}>
+                            {tx.accountName || "Conta Geral (sem conta)"}
+                          </span>
                         </td>
 
                         {/* Status */}
                         <td style={{ padding: "14px 16px", whiteSpace: "nowrap" }}>
-                          <StatusBadge status={tx.status} approvalStatus={tx.approvalStatus} />
+                          <StatusBadge status={tx.computedStatus || tx.status} approvalStatus={tx.approvalStatus} />
                         </td>
 
                         {/* Valor */}
@@ -5907,12 +6178,12 @@ function TransactionsLedgerView({
                         {/* Ações */}
                         <td style={{ padding: "14px 16px", textAlign: "center", whiteSpace: "nowrap" }}>
                           <div style={{ display: "inline-flex", gap: 6 }}>
-                            {tx.status !== "paid" && (
+                            {showDeletedLedger ? (
                               <button
-                                onClick={() => onMarkPaid(tx)}
-                                title="Dar baixa / Marcar como pago"
+                                onClick={() => onRestoreTx(tx.id)}
+                                title="Restaurar lançamento excluído"
                                 style={{
-                                  padding: "4px 8px",
+                                  padding: "4px 10px",
                                   borderRadius: 6,
                                   background: "rgba(16,185,129,0.15)",
                                   border: "1px solid rgba(16,185,129,0.3)",
@@ -5920,41 +6191,85 @@ function TransactionsLedgerView({
                                   fontSize: 11,
                                   fontWeight: 700,
                                   cursor: "pointer",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 4,
                                 }}
                               >
-                                Baixar
+                                <RotateCcw size={11} /> Restaurar
                               </button>
+                            ) : (
+                              <>
+                                {tx.status !== "paid" ? (
+                                  <button
+                                    onClick={() => onMarkPaid(tx)}
+                                    title="Dar baixa / Marcar como pago (abre confirmação)"
+                                    style={{
+                                      padding: "4px 8px",
+                                      borderRadius: 6,
+                                      background: "rgba(16,185,129,0.15)",
+                                      border: "1px solid rgba(16,185,129,0.3)",
+                                      color: "#10B981",
+                                      fontSize: 11,
+                                      fontWeight: 700,
+                                      cursor: "pointer",
+                                    }}
+                                  >
+                                    Baixar
+                                  </button>
+                                ) : (
+                                  <button
+                                    onClick={() => onRevertSettlement(tx)}
+                                    title="Estornar / Reverter baixa"
+                                    style={{
+                                      padding: "4px 8px",
+                                      borderRadius: 6,
+                                      background: "rgba(245,158,11,0.12)",
+                                      border: "1px solid rgba(245,158,11,0.3)",
+                                      color: "#F59E0B",
+                                      fontSize: 11,
+                                      fontWeight: 700,
+                                      cursor: "pointer",
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      gap: 3,
+                                    }}
+                                  >
+                                    <RotateCcw size={11} /> Estornar
+                                  </button>
+                                )}
+                                <button
+                                  onClick={() => onEditTx(tx)}
+                                  title="Editar lançamento"
+                                  style={{
+                                    padding: "4px 8px",
+                                    borderRadius: 6,
+                                    background: "rgba(255,255,255,0.05)",
+                                    border: "1px solid rgba(255,255,255,0.1)",
+                                    color: "#ccc",
+                                    fontSize: 11,
+                                    cursor: "pointer",
+                                  }}
+                                >
+                                  Editar
+                                </button>
+                                <button
+                                  onClick={() => onDeleteTx(tx.id)}
+                                  title="Excluir lançamento (soft delete)"
+                                  style={{
+                                    padding: "4px 8px",
+                                    borderRadius: 6,
+                                    background: "rgba(239,68,68,0.1)",
+                                    border: "1px solid rgba(239,68,68,0.25)",
+                                    color: "#EF4444",
+                                    fontSize: 11,
+                                    cursor: "pointer",
+                                  }}
+                                >
+                                  <X style={{ width: 12, height: 12 }} />
+                                </button>
+                              </>
                             )}
-                            <button
-                              onClick={() => onEditTx(tx)}
-                              title="Editar lançamento"
-                              style={{
-                                padding: "4px 8px",
-                                borderRadius: 6,
-                                background: "rgba(255,255,255,0.05)",
-                                border: "1px solid rgba(255,255,255,0.1)",
-                                color: "#ccc",
-                                fontSize: 11,
-                                cursor: "pointer",
-                              }}
-                            >
-                              Editar
-                            </button>
-                            <button
-                              onClick={() => onDeleteTx(tx.id)}
-                              title="Excluir lançamento"
-                              style={{
-                                padding: "4px 8px",
-                                borderRadius: 6,
-                                background: "rgba(239,68,68,0.1)",
-                                border: "1px solid rgba(239,68,68,0.25)",
-                                color: "#EF4444",
-                                fontSize: 11,
-                                cursor: "pointer",
-                              }}
-                            >
-                              <X style={{ width: 12, height: 12 }} />
-                            </button>
                           </div>
                         </td>
                       </tr>
@@ -6201,8 +6516,12 @@ function ClientsView({
             const clientTxs = transactions.filter(t => t.clientId === client.id && t.type === "inflow");
             const totalBilled = clientTxs.filter(t => t.status === "paid").reduce((s, t) => s + t.amount, 0);
             const pendingTxs = clientTxs.filter(t => t.status === "pending").sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime());
-            const pendingAmount = pendingTxs.reduce((s, t) => s + t.amount, 0);
-            const hasOverdue = pendingTxs.some(t => new Date(t.dueDate) < new Date());
+            const todayIso = new Date().toISOString().slice(0, 10);
+            const overdueTxs = pendingTxs.filter(t => t.computedStatus === "overdue" || t.dueDate.slice(0, 10) < todayIso);
+            const futureTxs = pendingTxs.filter(t => t.computedStatus !== "overdue" && t.dueDate.slice(0, 10) >= todayIso);
+            const overdueAmount = overdueTxs.reduce((s, t) => s + t.amount, 0);
+            const futureAmount = futureTxs.reduce((s, t) => s + t.amount, 0);
+            const hasOverdue = overdueTxs.length > 0;
             const canSendBilling = Boolean(client.whatsappOptIn && client.phone?.replace(/\D/g, "") && !isInactive && pendingTxs.length > 0);
 
             return (
@@ -6289,15 +6608,21 @@ function ClientsView({
                   </div>
                 </div>
 
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, background: "rgba(0,0,0,0.25)", padding: "10px", borderRadius: 8 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8, background: "rgba(0,0,0,0.25)", padding: "10px", borderRadius: 8 }}>
                   <div>
-                    <span style={{ fontSize: 11, color: "#777" }}>Total Faturado:</span>
-                    <div style={{ fontSize: 13, fontWeight: 700, color: "#10B981" }}>{formatBRL(totalBilled)}</div>
+                    <span style={{ fontSize: 10, color: "#777" }}>Faturado:</span>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: "#10B981" }}>{formatBRL(totalBilled)}</div>
                   </div>
                   <div>
-                    <span style={{ fontSize: 11, color: "#777" }}>Em Aberto:</span>
-                    <div style={{ fontSize: 13, fontWeight: 700, color: pendingAmount > 0 ? "#F59E0B" : "#aaa" }}>
-                      {formatBRL(pendingAmount)}
+                    <span style={{ fontSize: 10, color: "#777" }}>Vencido:</span>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: overdueAmount > 0 ? "#EF4444" : "#aaa" }}>
+                      {formatBRL(overdueAmount)}
+                    </div>
+                  </div>
+                  <div>
+                    <span style={{ fontSize: 10, color: "#777" }}>A Vencer:</span>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: futureAmount > 0 ? "#F59E0B" : "#aaa" }}>
+                      {formatBRL(futureAmount)}
                     </div>
                   </div>
                 </div>
@@ -6421,18 +6746,25 @@ function ClientsView({
 function AccountsView({
   accounts,
   transactions,
+  orphanSummary,
+  onSetDefaultAccount,
+  onReconcileOrphans,
   onNewAccount,
   onManageAccount,
   onNewTx,
 }: {
   accounts: BankAccount[];
   transactions: Transaction[];
+  orphanSummary: { totalCount: number; paidCount: number; pendingCount: number };
+  onSetDefaultAccount: (acc: BankAccount) => void;
+  onReconcileOrphans: (acc: BankAccount) => void;
   onNewAccount: () => void;
   onManageAccount: (acc: BankAccount) => void;
   onNewTx: () => void;
 }) {
   const isMobile = useIsMobile();
   const totalBalance = accounts.reduce((s, a) => s + a.currentBalance, 0);
+  const primaryAccount = accounts.find((a) => a.isDefault) ?? accounts[0] ?? null;
 
   return (
     <div style={{ flex: 1, display: "flex", flexDirection: "column", padding: isMobile ? "12px 14px" : "24px", gap: isMobile ? 14 : 20, width: "100%", boxSizing: "border-box" }}>
@@ -6472,6 +6804,50 @@ function AccountsView({
         </div>
         <span style={{ fontSize: 12, color: "#ccc" }}>{accounts.length} {accounts.length === 1 ? "conta bancária ativa" : "contas bancárias ativas"}</span>
       </div>
+
+      {orphanSummary.totalCount > 0 && primaryAccount && (
+        <div
+          style={{
+            background: "linear-gradient(135deg, rgba(245,158,11,0.12), rgba(26,26,30,0.95))",
+            border: "1px solid rgba(245,158,11,0.38)",
+            borderRadius: 14,
+            padding: "16px 20px",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 14,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
+            <AlertTriangle size={20} style={{ color: "#F59E0B", flexShrink: 0, marginTop: 2 }} />
+            <div>
+              <div style={{ fontSize: 14, fontWeight: 700, color: "#fef3c7" }}>
+                {orphanSummary.totalCount} lançamento(s) em &quot;Conta Geral&quot; (conta não cadastrada)
+              </div>
+              <p style={{ margin: "3px 0 0", fontSize: 12, color: "#d4d4d8", lineHeight: 1.45 }}>
+                {orphanSummary.paidCount} liquidado(s) e {orphanSummary.pendingCount} pendente(s) estão sem conta bancária vinculada — por isso caixa e DRE divergem. Migre-os para <strong>{primaryAccount.name}</strong> e recalcule o saldo automaticamente.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onReconcileOrphans(primaryAccount)}
+            style={{
+              padding: "9px 16px",
+              borderRadius: 8,
+              background: "linear-gradient(135deg, #F59E0B, #D97706)",
+              border: "none",
+              color: "#fff",
+              fontSize: 12,
+              fontWeight: 700,
+              cursor: "pointer",
+            }}
+          >
+            Migrar para {primaryAccount.name} e Recalcular
+          </button>
+        </div>
+      )}
 
       {accounts.length === 0 ? (
         <div
@@ -6535,8 +6911,31 @@ function AccountsView({
                   <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                     <div style={{ width: 12, height: 12, borderRadius: "50%", background: acc.color }} />
                     <span style={{ fontSize: 15, fontWeight: 700, color: "#fff" }}>{acc.name}</span>
+                    {acc.isDefault && (
+                      <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 7px", borderRadius: 10, background: "rgba(139,92,246,0.2)", border: "1px solid rgba(139,92,246,0.45)", color: "#c4b5fd" }}>
+                        Principal
+                      </span>
+                    )}
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    {!acc.isDefault && (
+                      <button
+                        type="button"
+                        onClick={() => onSetDefaultAccount(acc)}
+                        style={{
+                          background: "rgba(139,92,246,0.12)",
+                          border: "1px solid rgba(139,92,246,0.3)",
+                          borderRadius: 6,
+                          padding: "3px 8px",
+                          color: "#c4b5fd",
+                          fontSize: 11,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                        }}
+                      >
+                        Definir Principal
+                      </button>
+                    )}
                     <span style={{ fontSize: 10, textTransform: "uppercase", padding: "2px 7px", borderRadius: 4, background: "rgba(255,255,255,0.06)", color: "#aaa" }}>
                       {acc.type}
                     </span>
@@ -6590,12 +6989,21 @@ function AccountsView({
 function DREView({
   dre,
   profitability,
+  profitabilityScope,
+  onChangeProfitabilityScope,
+  selectedMonth,
+  selectedYear,
 }: {
   dre: DREData | null;
   profitability: ProjectProfitability[];
+  profitabilityScope: "monthly" | "accumulated";
+  onChangeProfitabilityScope: (scope: "monthly" | "accumulated") => void;
+  selectedMonth: number;
+  selectedYear: number;
 }) {
   const isMobile = useIsMobile();
   if (!dre) return null;
+  const taxPctLabel = ((dre.taxRatePercent ?? 600) / 100).toFixed(1).replace(".0", "");
 
   return (
     <div style={{ flex: 1, display: "flex", flexDirection: "column", padding: isMobile ? "12px 14px" : "24px", gap: isMobile ? 16 : 24, width: "100%", boxSizing: "border-box" }}>
@@ -6627,11 +7035,20 @@ function DREView({
                     : []),
                 ]
               : []),
-            { label: "    (-) Provisão Tributária (Simples Nacional 6%)", val: dre.taxDeductions, pct: dre.grossRevenue > 0 ? (dre.taxDeductions / dre.grossRevenue) * 100 : 0, sign: "-", color: "#EC4899" },
+            { label: `    (-) Provisão Tributária (Simples Nacional ${taxPctLabel}%)`, val: dre.taxDeductions, pct: dre.grossRevenue > 0 ? (dre.taxDeductions / dre.grossRevenue) * 100 : 0, sign: "-", color: "#EC4899" },
             { label: "(=) RECEITA OPERACIONAL LÍQUIDA", val: dre.netRevenue, pct: dre.grossRevenue > 0 ? (dre.netRevenue / dre.grossRevenue) * 100 : 0, bold: true, color: "#fff", divider: true },
             { label: "    (-) Custos Diretos dos Serviços Prestados (CPV / COGS)", val: dre.totalCOGS, pct: dre.grossRevenue > 0 ? (dre.totalCOGS / dre.grossRevenue) * 100 : 0, sign: "-", color: "#3B82F6" },
             { label: "(=) MARGEM BRUTA OPERACIONAL", val: dre.grossProfit, pct: dre.grossMarginPercent, bold: true, color: "#3B82F6", highlight: true },
             { label: "    (-) Despesas Operacionais Fixas (Infra, Cloud, Software)", val: dre.fixedExpenses, pct: dre.grossRevenue > 0 ? (dre.fixedExpenses / dre.grossRevenue) * 100 : 0, sign: "-", color: "#F59E0B" },
+            ...((dre.marketingExpenses ?? 0) > 0
+              ? [{ label: "    (-) Marketing & Aquisição", val: dre.marketingExpenses ?? 0, pct: dre.grossRevenue > 0 ? ((dre.marketingExpenses ?? 0) / dre.grossRevenue) * 100 : 0, sign: "-", color: "#06B6D4" }]
+              : []),
+            ...((dre.taxPaidExpenses ?? 0) > 0
+              ? [{ label: "    (-) Impostos & Taxas Pagas", val: dre.taxPaidExpenses ?? 0, pct: dre.grossRevenue > 0 ? ((dre.taxPaidExpenses ?? 0) / dre.grossRevenue) * 100 : 0, sign: "-", color: "#F472B6" }]
+              : []),
+            ...((dre.investments ?? 0) > 0
+              ? [{ label: "    (-) Investimentos & Expansão", val: dre.investments ?? 0, pct: dre.grossRevenue > 0 ? ((dre.investments ?? 0) / dre.grossRevenue) * 100 : 0, sign: "-", color: "#14B8A6" }]
+              : []),
             { label: "    (-) Retiradas de Sócios (Pró-labore & Dividendos)", val: dre.partnerWithdrawals, pct: dre.grossRevenue > 0 ? (dre.partnerWithdrawals / dre.grossRevenue) * 100 : 0, sign: "-", color: "#8B5CF6" },
             { label: "(=) RESULTADO LÍQUIDO DO EXERCÍCIO (LUCRO LÍQUIDO)", val: dre.netProfit, pct: dre.netMarginPercent, bold: true, color: dre.netProfit >= 0 ? "#10B981" : "#EF4444", final: true },
           ].map((row, i) => (
@@ -6666,9 +7083,52 @@ function DREView({
 
       {/* Rentabilidade por Projeto (Sofia, PDV, Ledger) */}
       <div>
-        <h3 style={{ margin: "0 0 14px", fontSize: 16, fontWeight: 700, color: "#fff" }}>
-          Rentabilidade por Produto / Frente de Negócio
-        </h3>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, marginBottom: 14 }}>
+          <div>
+            <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#fff" }}>
+              Rentabilidade por Produto / Frente de Negócio
+            </h3>
+            <p style={{ margin: "2px 0 0", fontSize: 12, color: "#a1a1aa" }}>
+              {profitabilityScope === "monthly"
+                ? `Escopo mensal: ${String(selectedMonth).padStart(2, "0")}/${selectedYear}`
+                : "Escopo acumulado: todo o histórico liquidado"}
+            </p>
+          </div>
+          <div style={{ display: "inline-flex", gap: 4, background: "rgba(255,255,255,0.04)", padding: 4, borderRadius: 8, border: "1px solid rgba(255,255,255,0.08)" }}>
+            <button
+              type="button"
+              onClick={() => onChangeProfitabilityScope("monthly")}
+              style={{
+                padding: "5px 12px",
+                borderRadius: 6,
+                border: "none",
+                background: profitabilityScope === "monthly" ? "#8B5CF6" : "transparent",
+                color: profitabilityScope === "monthly" ? "#fff" : "#a1a1aa",
+                fontSize: 12,
+                fontWeight: 700,
+                cursor: "pointer",
+              }}
+            >
+              Mês ({String(selectedMonth).padStart(2, "0")}/{selectedYear})
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeProfitabilityScope("accumulated")}
+              style={{
+                padding: "5px 12px",
+                borderRadius: 6,
+                border: "none",
+                background: profitabilityScope === "accumulated" ? "#8B5CF6" : "transparent",
+                color: profitabilityScope === "accumulated" ? "#fff" : "#a1a1aa",
+                fontSize: 12,
+                fontWeight: 700,
+                cursor: "pointer",
+              }}
+            >
+              Acumulado
+            </button>
+          </div>
+        </div>
         <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "repeat(auto-fill, minmax(320px, 1fr))", gap: 16 }}>
           {profitability.map((p) => {
             const isHealthy = p.marginPercent >= 40;
@@ -7208,6 +7668,7 @@ function TransactionModal({
   clients,
   projects,
   partners,
+  onCategoryCreated,
   onClose,
   onSaved,
 }: {
@@ -7219,10 +7680,12 @@ function TransactionModal({
   clients: Client[];
   projects: Project[];
   partners: PartnerData[];
+  onCategoryCreated?: () => void;
   onClose: () => void;
   onSaved: () => void;
 }) {
   const isMobile = useIsMobile();
+  const defaultAccount = accounts.find((a) => a.isDefault) ?? accounts[0];
   const [type, setType] = useState<TxType>(tx?.type || initialType || "outflow");
   const [description, setDescription] = useState(tx?.description || "");
   const [amountInput, setAmountInput] = useState(
@@ -7231,13 +7694,23 @@ function TransactionModal({
   const [dueDate, setDueDate] = useState(
     tx?.dueDate ? tx.dueDate.split("T")[0] : new Date().toISOString().split("T")[0]
   );
+  const [paidAtInput, setPaidAtInput] = useState(
+    tx?.paidAt ? tx.paidAt.split("T")[0] : new Date().toISOString().split("T")[0]
+  );
   const [categoryId, setCategoryId] = useState(tx?.categoryId || "");
-  const [accountId, setAccountId] = useState(tx?.accountId || (accounts[0]?.id ?? ""));
+  const [newCategoryName, setNewCategoryName] = useState("");
+  const [addingCategory, setAddingCategory] = useState(false);
+  const [accountId, setAccountId] = useState(tx?.accountId || (defaultAccount?.id ?? ""));
   const [projectId, setProjectId] = useState(tx?.projectId || "");
   const [clientId, setClientId] = useState(tx?.clientId || initialClientId || "");
   const [partnerId, setPartnerId] = useState(tx?.partnerId || "");
-  const [costType, setCostType] = useState<CostType>(tx?.costType || "fixed_operating");
+  const [supplierName, setSupplierName] = useState(tx?.supplierName || "");
+  const [costType, setCostType] = useState<CostType>((tx?.costType as CostType) || "fixed_operating");
   const [status, setStatus] = useState<TxStatus>(tx?.status || "pending");
+  const [paymentMethod, setPaymentMethod] = useState(tx?.paymentMethod || "");
+  const [receiptUrl, setReceiptUrl] = useState(tx?.receiptUrl || "");
+  const [uploadingReceipt, setUploadingReceipt] = useState(false);
+  const receiptFileRef = useRef<HTMLInputElement | null>(null);
   const [notes, setNotes] = useState(tx?.notes || "");
 
   // Batch installments & recurrence
@@ -7249,6 +7722,45 @@ function TransactionModal({
   const [pauseBilling, setPauseBilling] = useState(tx?.pauseBilling === true);
 
   const [saving, setSaving] = useState(false);
+
+  const handleQuickCreateCategory = async () => {
+    const trimmed = newCategoryName.trim();
+    if (!trimmed) return;
+    try {
+      const res = await API.post<{ category: Category }>("/finance/categories", {
+        name: trimmed,
+        type,
+        color: type === "inflow" ? "#10B981" : "#8B5CF6",
+      });
+      if (res?.category?.id) {
+        setCategoryId(res.category.id);
+        setNewCategoryName("");
+        setAddingCategory(false);
+        toast.success(`Categoria "${trimmed}" criada.`);
+        onCategoryCreated?.();
+      }
+    } catch (err: any) {
+      toast.error(err?.message || "Erro ao criar categoria.");
+    }
+  };
+
+  const handleUploadTxReceipt = async (file?: File | null) => {
+    if (!file) return;
+    try {
+      setUploadingReceipt(true);
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await API.postForm<{ url: string }>("/upload", fd);
+      if (res?.url) {
+        setReceiptUrl(res.url);
+        toast.success("Comprovante anexado.");
+      }
+    } catch (err: any) {
+      toast.error(err?.message || "Erro ao anexar comprovante.");
+    } finally {
+      setUploadingReceipt(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -7268,14 +7780,18 @@ function TransactionModal({
         type,
         description: description.trim(),
         amount,
-        dueDate: new Date(dueDate).toISOString(),
+        dueDate,
         categoryId: categoryId || null,
         accountId: accountId || null,
         projectId: projectId || null,
-        clientId: clientId || null,
-        partnerId: partnerId || null,
+        clientId: type === "inflow" ? (clientId || null) : null,
+        partnerId: type === "outflow" ? (partnerId || null) : null,
+        supplierName: type === "outflow" ? (supplierName.trim() || null) : null,
         costType: type === "outflow" ? costType : null,
         status,
+        paidAt: status === "paid" ? (paidAtInput ? new Date(`${paidAtInput}T12:00:00Z`).toISOString() : new Date().toISOString()) : null,
+        paymentMethod: paymentMethod || null,
+        receiptUrl: receiptUrl || null,
         notes: notes.trim() || null,
         pauseBilling,
       };
@@ -7298,9 +7814,9 @@ function TransactionModal({
       }
 
       onSaved();
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      toast.error("Erro ao salvar lançamento financeiro.");
+      toast.error(err?.message || "Erro ao salvar lançamento financeiro.");
     } finally {
       setSaving(false);
     }
@@ -7422,19 +7938,128 @@ function TransactionModal({
           </div>
 
           {type === "outflow" && (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+              <div>
+                <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: "#888", marginBottom: 4 }}>Tipo de Custo (DRE)</label>
+                <Select
+                  value={costType}
+                  onChange={(e) => setCostType(e.target.value as CostType)}
+                  style={{ width: "100%", background: "#111113", border: "1px solid rgba(255,255,255,0.12)", borderRadius: 8, padding: "10px", color: "#fff", fontSize: 13, outline: "none" }}
+                >
+                  <option value="direct_cogs">Custo Direto de Projeto (CPV / COGS)</option>
+                  <option value="fixed_operating">Despesa Operacional Fixa</option>
+                  <option value="marketing">Marketing &amp; Aquisição</option>
+                  <option value="partner_withdrawal">Pró-labore / Retirada de Sócio</option>
+                  <option value="tax">Impostos / Simples Nacional</option>
+                  <option value="investment">Investimento / Expansão</option>
+                </Select>
+              </div>
+              <div>
+                <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: "#888", marginBottom: 4 }}>Fornecedor (opcional)</label>
+                <input
+                  type="text"
+                  placeholder="Ex: Hostinger, AWS, Meta Ads..."
+                  value={supplierName}
+                  onChange={(e) => setSupplierName(e.target.value)}
+                  style={{ width: "100%", background: "#111113", border: "1px solid rgba(255,255,255,0.12)", borderRadius: 8, padding: "10px", color: "#fff", fontSize: 13, outline: "none", boxSizing: "border-box" }}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Categoria + Forma de Pagamento */}
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
             <div>
-              <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: "#888", marginBottom: 4 }}>Tipo de Custo (DRE)</label>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                <label style={{ fontSize: 11, fontWeight: 700, color: "#888" }}>Categoria</label>
+                <button
+                  type="button"
+                  onClick={() => setAddingCategory(!addingCategory)}
+                  style={{ background: "transparent", border: "none", color: "#A78BFA", fontSize: 10, fontWeight: 700, cursor: "pointer", padding: 0 }}
+                >
+                  {addingCategory ? "Cancelar" : "+ Nova"}
+                </button>
+              </div>
+              {addingCategory ? (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    type="text"
+                    value={newCategoryName}
+                    onChange={(e) => setNewCategoryName(e.target.value)}
+                    placeholder="Nome da categoria..."
+                    style={{ flex: 1, background: "#111113", border: "1px solid rgba(139,92,246,0.45)", borderRadius: 8, padding: "8px 10px", color: "#fff", fontSize: 12, outline: "none" }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleQuickCreateCategory()}
+                    style={{ padding: "8px 10px", borderRadius: 8, border: "none", background: "#8B5CF6", color: "#fff", fontSize: 11, fontWeight: 700, cursor: "pointer" }}
+                  >
+                    Salvar
+                  </button>
+                </div>
+              ) : (
+                <Select
+                  value={categoryId}
+                  onChange={(e) => setCategoryId(e.target.value)}
+                  style={{ width: "100%", background: "#111113", border: "1px solid rgba(255,255,255,0.12)", borderRadius: 8, padding: "10px", color: "#fff", fontSize: 13, outline: "none" }}
+                >
+                  <option value="">— Sem categoria —</option>
+                  {categories.map((c) => (
+                    <option key={c.id} value={c.id}>{c.name}</option>
+                  ))}
+                </Select>
+              )}
+            </div>
+
+            <div>
+              <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: "#888", marginBottom: 4 }}>Forma de Pagamento</label>
               <Select
-                value={costType}
-                onChange={(e) => setCostType(e.target.value as CostType)}
+                value={paymentMethod}
+                onChange={(e) => setPaymentMethod(e.target.value)}
                 style={{ width: "100%", background: "#111113", border: "1px solid rgba(255,255,255,0.12)", borderRadius: 8, padding: "10px", color: "#fff", fontSize: 13, outline: "none" }}
               >
-                <option value="direct_cogs">Custo Direto de Projeto (CPV / COGS)</option>
-                <option value="fixed_operating">Despesa Operacional Fixa</option>
-                <option value="partner_withdrawal">Pró-labore / Retirada de Sócio</option>
-                <option value="tax">Impostos / Simples Nacional</option>
-                <option value="investment">Investimento / Expansão</option>
+                {PAYMENT_METHOD_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
               </Select>
+            </div>
+          </div>
+
+          {status === "paid" && (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+              <div>
+                <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: "#888", marginBottom: 4 }}>Data do Pagamento</label>
+                <DateInput
+                  value={paidAtInput}
+                  onChange={(e) => setPaidAtInput(e.target.value)}
+                  style={{ width: "100%", background: "#111113", border: "1px solid rgba(255,255,255,0.12)", borderRadius: 8, padding: "9px 10px", color: "#fff", fontSize: 13, outline: "none", boxSizing: "border-box" }}
+                />
+              </div>
+              <div>
+                <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: "#888", marginBottom: 4 }}>Comprovante (opcional)</label>
+                <input
+                  ref={receiptFileRef}
+                  type="file"
+                  accept="image/*,.pdf"
+                  style={{ display: "none" }}
+                  onChange={(e) => void handleUploadTxReceipt(e.target.files?.[0])}
+                />
+                {receiptUrl ? (
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "9px 10px", borderRadius: 8, background: "rgba(139,92,246,0.12)", border: "1px solid rgba(139,92,246,0.3)", fontSize: 11 }}>
+                    <a href={receiptUrl} target="_blank" rel="noreferrer" style={{ color: "#c4b5fd", textDecoration: "none", fontWeight: 600 }}>Ver anexo</a>
+                    <button type="button" onClick={() => setReceiptUrl("")} style={{ background: "transparent", border: "none", color: "#aaa", cursor: "pointer" }}><X size={12} /></button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={uploadingReceipt}
+                    onClick={() => receiptFileRef.current?.click()}
+                    style={{ width: "100%", padding: "9px 10px", borderRadius: 8, background: "rgba(255,255,255,0.03)", border: "1px dashed rgba(255,255,255,0.18)", color: "#ccc", fontSize: 11, fontWeight: 600, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+                  >
+                    <Upload size={13} /> {uploadingReceipt ? "Enviando..." : "Anexar arquivo"}
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -7623,7 +8248,8 @@ function AccountModal({
   onSaved: () => void;
 }) {
   const [name, setName] = useState(account?.name ?? "");
-  const [type, setType] = useState<"checking" | "credit_card" | "investment" | "cash">(account?.type ?? "checking");
+  const [type, setType] = useState<string>(account?.type ?? "checking");
+  const [isDefault, setIsDefault] = useState<boolean>(Boolean(account?.isDefault));
   const [balanceInput, setBalanceInput] = useState("");
   const [color, setColor] = useState(account?.color ?? "#8B5CF6");
   const [saving, setSaving] = useState(false);
@@ -7635,11 +8261,12 @@ function AccountModal({
     try {
       setSaving(true);
       if (account) {
-        // Atualiza apenas informações cadastrais (nome, tipo, cor)
+        // Atualiza apenas informações cadastrais (nome, tipo, cor, conta principal)
         await API.put(`/finance/accounts/${account.id}`, {
           name: name.trim(),
           type,
           color,
+          isDefault,
         });
         toast.success("Dados cadastrais da conta atualizados.");
       } else {
@@ -7648,6 +8275,7 @@ function AccountModal({
           name: name.trim(),
           type,
           color,
+          isDefault,
           initialBalance: parseBRL(balanceInput),
         });
         toast.success("Nova conta bancária cadastrada.");
@@ -7734,13 +8362,15 @@ function AccountModal({
               <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: "#888", marginBottom: 4 }}>Tipo</label>
               <Select
                 value={type}
-                onChange={(e) => setType(e.target.value as "checking" | "credit_card" | "investment" | "cash")}
+                onChange={(e) => setType(e.target.value)}
                 style={{ width: "100%", background: "#111113", border: "1px solid rgba(255,255,255,0.12)", borderRadius: 8, padding: "10px", color: "#fff", fontSize: 13, outline: "none" }}
               >
                 <option value="checking">Conta Corrente</option>
                 <option value="cash">Caixa Reserva</option>
                 <option value="investment">Investimentos</option>
                 <option value="credit_card">Cartão Corporativo</option>
+                <option value="pagamentos_pix">Pagamentos / Pix</option>
+                <option value="carteira_digital">Carteira Digital</option>
               </Select>
             </div>
             {!account && (
@@ -7756,6 +8386,16 @@ function AccountModal({
               </div>
             )}
           </div>
+
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "#D1D5DB", cursor: "pointer", padding: "8px 10px", borderRadius: 8, background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.08)" }}>
+            <input
+              type="checkbox"
+              checked={isDefault}
+              onChange={(e) => setIsDefault(e.target.checked)}
+              style={{ accentColor: "#8B5CF6", width: 15, height: 15 }}
+            />
+            <span>Definir como <strong>Conta Principal</strong> (usada automaticamente em cobranças e baixas sem conta informada)</span>
+          </label>
 
           {account && (
             <div style={{ background: "rgba(139,92,246,0.08)", border: "1px solid rgba(139,92,246,0.22)", borderRadius: 8, padding: "10px 12px", display: "flex", gap: 8, alignItems: "flex-start" }}>
@@ -7894,9 +8534,10 @@ function ClientModal({
     }
   }, [initialProjectId, client?.projectId]);
 
-  // Contrato
+  // Contrato (legado + vendas/assinaturas modernas)
   const [contractOpen, setContractOpen] = useState(false);
   const [contract, setContract] = useState<ClientContract | null>(null);
+  const [activeSales, setActiveSales] = useState<any[]>([]);
   const [loadingContract, setLoadingContract] = useState(false);
   const [monthlyAmountInput, setMonthlyAmountInput] = useState("");
   const [billingDay, setBillingDay] = useState("1");
@@ -7944,12 +8585,15 @@ function ClientModal({
     }
   };
 
-  // Carrega contrato existente ao abrir (se editando cliente)
+  // Carrega contrato existente (legado + client_sales moderno) ao abrir (se editando cliente)
   useEffect(() => {
     if (client?.id && contractOpen) {
       setLoadingContract(true);
       API.get(`/finance/clients/${client.id}/contract`)
         .then(res => {
+          if (Array.isArray(res?.activeSales)) {
+            setActiveSales(res.activeSales);
+          }
           if (res?.contract) {
             const c: ClientContract = res.contract;
             setContract(c);
@@ -7960,6 +8604,7 @@ function ClientModal({
             setContractStartDate(c.contractStartDate ? c.contractStartDate.substring(0, 10) : "");
             setContractEndDate(c.contractEndDate ? c.contractEndDate.substring(0, 10) : "");
             setContractNotes(c.notes ?? "");
+            if (c.projectId && !projectId) setProjectId(c.projectId);
           }
         })
         .catch(() => {})
@@ -8184,6 +8829,24 @@ function ClientModal({
                   <div style={{ fontSize: 12, color: "#666", textAlign: "center", padding: 12 }}>Carregando contrato...</div>
                 ) : (
                   <>
+                    {activeSales.length > 0 && (
+                      <div style={{ padding: "10px 12px", borderRadius: 10, background: "rgba(139,92,246,0.08)", border: "1px solid rgba(139,92,246,0.28)", display: "flex", flexDirection: "column", gap: 6 }}>
+                        <div style={{ fontSize: 11, fontWeight: 700, color: "#c4b5fd" }}>
+                          Contrato(s) vigente(s) detectado(s) via Vendas ({activeSales.length})
+                        </div>
+                        {activeSales.map((s) => (
+                          <div key={s.id} style={{ fontSize: 11, color: "#d4d4d8", display: "flex", justifyContent: "space-between", gap: 8 }}>
+                            <span>{s.title} ({s.status})</span>
+                            <span style={{ color: "#10B981", fontWeight: 700 }}>
+                              {s.items?.filter((i: any) => i.kind === "subscription").map((i: any) => `${formatBRL(i.monthlyAmount)}/mês · dia ${i.billingDay}`).join(", ") || "Projeto único"}
+                            </span>
+                          </div>
+                        ))}
+                        <span style={{ fontSize: 10, color: "#a1a1aa" }}>
+                          Os campos abaixo foram pré-carregados com o contrato vigente para evitar sobrescrita acidental.
+                        </span>
+                      </div>
+                    )}
                     {/* Valor Mensal */}
                     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
                       <div>

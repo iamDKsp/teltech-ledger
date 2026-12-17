@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { useIsMobile } from "../../hooks/use-mobile";
+import { API } from "../../lib/api";
 
 // ─── Interfaces ─────────────────────────────────────────────────────────────
 
@@ -174,12 +175,47 @@ export function StrategicGoalsModule({
   const [showPricingConfig, setShowPricingConfig] = useState(false);
   const [activePreset, setActivePreset] = useState<"gradual" | "simulation" | "pdvFocus" | "custom">("gradual");
 
-  // Salva no storage quando mudar
+  // Sincroniza plano estratégico com PostgreSQL (fonte da verdade compartilhada com o MCP)
+  useEffect(() => {
+    let cancelled = false;
+    API.get<{ plan?: StrategicGoalsPlan & { persisted?: boolean } }>("/finance/strategic-plan")
+      .then((res) => {
+        if (cancelled || !res?.plan) return;
+        if (res.plan.persisted) {
+          setPlan(res.plan);
+          saveStoredPlan(res.plan, workspaceId);
+        } else {
+          // Se ainda não persistido no banco mas há plano local, envia para o backend
+          const local = loadStoredPlan(workspaceId);
+          void API.put("/finance/strategic-plan", { pricing: local.pricing, months: local.months }).catch(() => {});
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [workspaceId]);
+
+  const persistPlan = useCallback(async (nextPlan: StrategicGoalsPlan, silent = false) => {
+    saveStoredPlan(nextPlan, workspaceId);
+    try {
+      await API.put("/finance/strategic-plan", {
+        pricing: nextPlan.pricing,
+        months: nextPlan.months,
+      });
+      if (!silent) {
+        toast.success("Plano Estratégico de Metas salvo no servidor!", {
+          description: "As metas e preços agora governam o Ledger e o MCP.",
+        });
+      }
+    } catch {
+      if (!silent) {
+        toast.success("Plano salvo localmente (falha ao sincronizar com o servidor).");
+      }
+    }
+  }, [workspaceId]);
+
+  // Salva no servidor e no storage quando mudar
   const handleSave = () => {
-    saveStoredPlan(plan, workspaceId);
-    toast.success("Plano Estratégico de Metas salvo com sucesso!", {
-      description: "As metas configuradas agora governam as projeções do seu Ledger.",
-    });
+    void persistPlan(plan, false);
   };
 
   const handleApplyPreset = (type: "gradual" | "simulation" | "pdvFocus") => {
@@ -195,7 +231,7 @@ export function StrategicGoalsModule({
     };
     setPlan(newPlan);
     setActivePreset(type);
-    saveStoredPlan(newPlan, workspaceId);
+    void persistPlan(newPlan, true);
     toast.info("Cenário aplicado!", { description: "Você pode ajustar cada mês livremente na tabela." });
   };
 
@@ -206,7 +242,7 @@ export function StrategicGoalsModule({
       updatedAt: new Date().toISOString(),
     };
     setPlan(newPlan);
-    saveStoredPlan(newPlan, workspaceId);
+    void persistPlan(newPlan, true);
     toast.info("Preços padrão da Teltech restaurados.");
   };
 

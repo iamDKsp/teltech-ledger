@@ -12,10 +12,12 @@ import {
   type FinancialTransaction,
   type WhatsappSettings,
 } from "@workspace/db";
-import { and, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import { logger } from "../lib/logger";
 import {
+  canonicalBrazilianPhone,
   normalizeWhatsAppPhone,
+  phonesMatch,
   restoreWhatsAppSessions,
   sendWhatsAppMessage,
   stopWhatsAppSessions,
@@ -45,6 +47,15 @@ import {
 
 const MAX_DAILY_MESSAGES_PER_WORKSPACE = 100;
 const MAX_ATTEMPTS = 5;
+
+/** Kinds addressed exclusively to internal partners/team — NEVER linked to client chat threads. */
+export const INTERNAL_PARTNER_ALERT_KINDS = [
+  "withdrawal_alert",
+  "payment_alert",
+  "expense_registered",
+  "expense_paid",
+  "income_registered",
+] as const;
 
 export type { BillingKind };
 
@@ -131,24 +142,28 @@ export async function enqueueManualBilling(workspaceId: string, transactionId: s
   const record = await loadBillingData(workspaceId, transactionId);
   if (!record) return { ok: false, reason: "Transação não encontrada" };
   const { transaction, client } = record;
+  if (transaction.deletedAt) {
+    return { ok: false, reason: "Transação excluída não pode ser cobrada" };
+  }
   if (transaction.type !== "inflow" || transaction.status !== "pending") {
     return { ok: false, reason: "Somente parcelas a receber e pendentes podem ser cobradas" };
   }
   if (!client || client.workspaceId !== workspaceId || client.status !== "active" || !client.whatsappOptIn) {
     return { ok: false, reason: "Cliente sem consentimento ativo para WhatsApp" };
   }
-  const recipient = normalizeWhatsAppPhone(client.phone);
+  const recipientRaw = normalizeWhatsAppPhone(client.phone);
+  const recipient = recipientRaw ? (canonicalBrazilianPhone(recipientRaw) || recipientRaw) : null;
   if (!recipient) return { ok: false, reason: "Telefone do cliente inválido" };
   const settings = await loadSettings(db, workspaceId);
   if (!settings?.pixKey?.trim()) return { ok: false, reason: "Configure a chave Pix antes de enviar cobranças" };
 
-  // Verifica se já existe uma cobrança manual em fila/processamento para esta parcela
+  // Verifica se já existe uma cobrança manual em fila/processamento/retry para esta parcela
   const [inFlight] = await db.select().from(whatsappMessagesTable)
     .where(and(
       eq(whatsappMessagesTable.workspaceId, workspaceId),
       eq(whatsappMessagesTable.transactionId, transactionId),
       eq(whatsappMessagesTable.kind, "manual_billing"),
-      inArray(whatsappMessagesTable.status, ["queued", "processing"]),
+      inArray(whatsappMessagesTable.status, ["queued", "processing", "retry"]),
     ))
     .limit(1);
 
@@ -159,7 +174,24 @@ export async function enqueueManualBilling(workspaceId: string, transactionId: s
     return { ok: true, message: updated ?? inFlight, created: false };
   }
 
-  const dedupeKey = `${workspaceId}:manual:${transactionId}:${Date.now()}`;
+  // Proteção anti-duplicação contra clique duplo: se já foi cobrada nos últimos 45 segundos, não reenviar
+  const [recentlySent] = await db.select().from(whatsappMessagesTable)
+    .where(and(
+      eq(whatsappMessagesTable.workspaceId, workspaceId),
+      eq(whatsappMessagesTable.transactionId, transactionId),
+      eq(whatsappMessagesTable.kind, "manual_billing"),
+      eq(whatsappMessagesTable.status, "sent"),
+      gte(whatsappMessagesTable.sentAt, new Date(Date.now() - 45_000)),
+    ))
+    .limit(1);
+
+  if (recentlySent) {
+    return { ok: true, message: recentlySent, created: false };
+  }
+
+  // Bucket de 45 segundos impede corrida de requisições simultâneas no banco
+  const dedupeBucket = Math.floor(Date.now() / 45_000);
+  const dedupeKey = `${workspaceId}:manual:${transactionId}:${dedupeBucket}`;
   const [inserted] = await db.insert(whatsappMessagesTable).values({
     workspaceId,
     transactionId,
@@ -175,6 +207,12 @@ export async function enqueueManualBilling(workspaceId: string, transactionId: s
     const [updated] = await db.select().from(whatsappMessagesTable)
       .where(eq(whatsappMessagesTable.id, inserted.id)).limit(1);
     return { ok: true, message: updated ?? inserted, created: true };
+  }
+
+  const [existing] = await db.select().from(whatsappMessagesTable)
+    .where(eq(whatsappMessagesTable.dedupeKey, dedupeKey)).limit(1);
+  if (existing) {
+    return { ok: true, message: existing, created: false };
   }
 
   return { ok: false, reason: "Não foi possível registrar a cobrança manual" };
@@ -229,6 +267,7 @@ export async function enqueueWithdrawalAlert(
     : [];
 
   for (const recipient of recipients) {
+    const partnerPhone = canonicalBrazilianPhone(recipient.phone) || recipient.phone;
     const composed = composeWithdrawal(transaction, {
       recipient,
       partnerName: partner?.name ?? null,
@@ -240,9 +279,9 @@ export async function enqueueWithdrawalAlert(
       workspaceId,
       transactionId: transaction.id,
       clientId: null,
-      dedupeKey: `${workspaceId}:withdrawal:${transaction.id}:${recipient.phone}:paid`,
+      dedupeKey: `${workspaceId}:withdrawal:${transaction.id}:${partnerPhone}:paid`,
       kind: "withdrawal_alert",
-      recipient: recipient.phone,
+      recipient: partnerPhone,
       body: composed.text,
     }).onConflictDoNothing();
   }
@@ -256,6 +295,7 @@ export async function enqueuePaymentReceipt(
   tx: any,
   workspaceId: string,
   transaction: FinancialTransaction,
+  options: { sendClientReceipt?: boolean } = {},
 ): Promise<void> {
   if (transaction.type !== "inflow" || transaction.status !== "paid" || !transaction.clientId) return;
   const [client] = await tx.select().from(clientsTable)
@@ -274,22 +314,27 @@ export async function enqueuePaymentReceipt(
         : [];
       for (const recipient of recipients) {
         const composed = composePaymentAlert(transaction, { recipient, clientName: client.name, account: account ?? null }, settings);
+        const partnerPhone = canonicalBrazilianPhone(recipient.phone) || recipient.phone;
+        // CRITICAL: clientId MUST be null on internal partner alerts so partner messages ("Mestre", etc.)
+        // are NEVER grouped into or displayed inside the client's WhatsApp conversation!
         await tx.insert(whatsappMessagesTable).values({
           workspaceId,
           transactionId: transaction.id,
-          clientId: client.id,
-          dedupeKey: `${workspaceId}:payalert:${transaction.id}:${recipient.phone}`,
+          clientId: null,
+          dedupeKey: `${workspaceId}:payalert:${transaction.id}:${partnerPhone}`,
           kind: "payment_alert",
-          recipient: recipient.phone,
+          recipient: partnerPhone,
           body: composed.text,
         }).onConflictDoNothing();
       }
     }
   }
 
+  if (options.sendClientReceipt === false) return;
   if (settings?.receiptEnabled === false) return;
   if (client.status !== "active" || !client.whatsappOptIn) return;
-  const recipient = normalizeWhatsAppPhone(client.phone);
+  const recipientRaw = normalizeWhatsAppPhone(client.phone);
+  const recipient = recipientRaw ? (canonicalBrazilianPhone(recipientRaw) || recipientRaw) : null;
   if (!recipient) return;
   await tx.insert(whatsappMessagesTable).values({
     workspaceId,
@@ -349,6 +394,7 @@ export async function enqueueExpenseAlert(
   const kind = isPaid ? "expense_paid" : "expense_registered";
 
   for (const recipient of recipients) {
+    const partnerPhone = canonicalBrazilianPhone(recipient.phone) || recipient.phone;
     const composed = isPaid
       ? composeExpensePaid(transaction, {
           recipient,
@@ -364,8 +410,8 @@ export async function enqueueExpenseAlert(
         }, settings);
 
     const dedupeKey = isPaid
-      ? `${workspaceId}:expense_paid:${transaction.id}:${recipient.phone}`
-      : `${workspaceId}:expense_reg:${transaction.id}:${recipient.phone}`;
+      ? `${workspaceId}:expense_paid:${transaction.id}:${partnerPhone}`
+      : `${workspaceId}:expense_reg:${transaction.id}:${partnerPhone}`;
 
     await tx.insert(whatsappMessagesTable).values({
       workspaceId,
@@ -373,7 +419,7 @@ export async function enqueueExpenseAlert(
       clientId: null,
       dedupeKey,
       kind,
-      recipient: recipient.phone,
+      recipient: partnerPhone,
       body: composed.text,
     }).onConflictDoNothing();
   }
@@ -419,6 +465,7 @@ export async function enqueueMovementAlert(
   }
 
   for (const recipient of recipients) {
+    const partnerPhone = canonicalBrazilianPhone(recipient.phone) || recipient.phone;
     if (transaction.type === "inflow") {
       if (action === "registered" && transaction.status === "pending") {
         const composed = composeIncomeRegistered(transaction, {
@@ -428,13 +475,14 @@ export async function enqueueMovementAlert(
           actorName: actor?.name ?? null,
         }, settings);
 
+        // CRITICAL: clientId MUST be null on internal partner alerts!
         await tx.insert(whatsappMessagesTable).values({
           workspaceId,
           transactionId: transaction.id,
-          clientId: transaction.clientId ?? null,
-          dedupeKey: `${workspaceId}:income_reg:${transaction.id}:${recipient.phone}`,
+          clientId: null,
+          dedupeKey: `${workspaceId}:income_reg:${transaction.id}:${partnerPhone}`,
           kind: "income_registered",
-          recipient: recipient.phone,
+          recipient: partnerPhone,
           body: composed.text,
         }).onConflictDoNothing();
       } else if (action === "paid" || transaction.status === "paid") {
@@ -444,13 +492,14 @@ export async function enqueueMovementAlert(
           account: account ?? null,
         }, settings);
 
+        // Share the same payalert dedupeKey prefix with enqueuePaymentReceipt so partners never get duplicates
         await tx.insert(whatsappMessagesTable).values({
           workspaceId,
           transactionId: transaction.id,
-          clientId: transaction.clientId ?? null,
-          dedupeKey: `${workspaceId}:inflow_paid:${transaction.id}:${recipient.phone}`,
+          clientId: null,
+          dedupeKey: `${workspaceId}:payalert:${transaction.id}:${partnerPhone}`,
           kind: "payment_alert",
-          recipient: recipient.phone,
+          recipient: partnerPhone,
           body: composed.text,
         }).onConflictDoNothing();
       }
@@ -476,6 +525,7 @@ async function enqueueDailyBilling(): Promise<void> {
         eq(financialTransactionsTable.type, "inflow"),
         eq(financialTransactionsTable.status, "pending"),
         eq(financialTransactionsTable.pauseBilling, false),
+        isNull(financialTransactionsTable.deletedAt),
         gte(financialTransactionsTable.dueDate, earliestDue),
         lte(financialTransactionsTable.dueDate, latestDue),
         eq(clientsTable.workspaceId, settings.workspaceId),
@@ -545,26 +595,79 @@ async function revalidate(message: typeof whatsappMessagesTable.$inferSelect): P
     const isWithdrawal = message.kind === "withdrawal_alert";
     if (!message.transactionId) return { skip: isWithdrawal ? "Retirada removida" : "Pagamento removido" };
     const settings = await loadSettings(db, message.workspaceId);
-    if (isWithdrawal ? !settings?.withdrawalAlertsEnabled : !settings?.paymentAlertsEnabled) {
-      return { skip: isWithdrawal ? "Alertas de retirada desativados" : "Alertas de pagamento desativados" };
-    }
-    const recipients = await internalRecipients(db, message.workspaceId, settings, isWithdrawal ? "withdrawals" : "payments");
-    if (!recipients.some((recipient) => recipient.phone === message.recipient)) {
-      return { skip: "Contato interno removido, inativo ou sem este aviso ativado" };
-    }
     const [transaction] = await db.select().from(financialTransactionsTable)
       .where(and(eq(financialTransactionsTable.id, message.transactionId), eq(financialTransactionsTable.workspaceId, message.workspaceId)))
       .limit(1);
     if (isWithdrawal) {
+      if (!settings?.withdrawalAlertsEnabled) {
+        return { skip: "Alertas de retirada desativados" };
+      }
+      const recipients = await internalRecipients(db, message.workspaceId, settings, "withdrawals");
+      if (!recipients.some((recipient) => phonesMatch(recipient.phone, message.recipient))) {
+        return { skip: "Contato interno removido, inativo ou sem este aviso ativado" };
+      }
       if (!transaction || transaction.type !== "outflow" || transaction.status !== "paid" || transaction.costType !== "partner_withdrawal") {
         return { skip: "Retirada não está mais paga" };
       }
-      if (transaction.updatedAt > message.createdAt) return { skip: "Retirada alterada após o registro do alerta" };
-    } else if (!transaction || transaction.type !== "inflow" || transaction.status !== "paid") {
-      return { skip: "Pagamento não está mais confirmado" };
+      // 5s grace tolerance avoids false skips from Node vs Postgres clock skew inside the same transaction
+      if (transaction.updatedAt.getTime() > message.createdAt.getTime() + 5_000) {
+        return { skip: "Retirada alterada após o registro do alerta" };
+      }
+    } else {
+      if (!transaction || transaction.type !== "inflow" || transaction.status !== "paid") {
+        return { skip: "Pagamento não está mais confirmado" };
+      }
+      // Accept payment_alert if enabled under paymentAlerts (client payment) OR movementAlerts (receita avulsa / geral)
+      const allowedByPayment = Boolean(settings?.paymentAlertsEnabled) &&
+        (await internalRecipients(db, message.workspaceId, settings, "payments")).some((r) => phonesMatch(r.phone, message.recipient));
+      const allowedByMovement = (!transaction.clientId || message.dedupeKey.includes(":inflow_paid:")) &&
+        settings?.movementAlertsEnabled !== false &&
+        (await internalRecipients(db, message.workspaceId, settings, "movements")).some((r) => phonesMatch(r.phone, message.recipient));
+      if (!allowedByPayment && !allowedByMovement) {
+        return { skip: "Alertas de pagamento/movimentação desativados ou contato sem permissão" };
+      }
     }
     // Keep the amount, account and balance snapshot captured in the ledger
     // transaction; only revalidate eligibility and current alert destination.
+    return plain(message.recipient, message.body);
+  }
+  if (message.kind === "expense_registered" || message.kind === "expense_paid") {
+    if (!message.transactionId) return { skip: "Despesa removida" };
+    const settings = await loadSettings(db, message.workspaceId);
+    if (settings && settings.expenseAlertsEnabled === false) {
+      return { skip: "Alertas de despesas desativados" };
+    }
+    const recipients = await internalRecipients(db, message.workspaceId, settings, "expenses");
+    if (!recipients.some((recipient) => phonesMatch(recipient.phone, message.recipient))) {
+      return { skip: "Contato interno removido, inativo ou sem aviso de despesas" };
+    }
+    const [transaction] = await db.select().from(financialTransactionsTable)
+      .where(and(eq(financialTransactionsTable.id, message.transactionId), eq(financialTransactionsTable.workspaceId, message.workspaceId)))
+      .limit(1);
+    if (!transaction || transaction.type !== "outflow" || transaction.status === "cancelled") {
+      return { skip: "Despesa removida ou cancelada" };
+    }
+    if (message.kind === "expense_paid" && transaction.status !== "paid") {
+      return { skip: "Despesa não está mais liquidada" };
+    }
+    return plain(message.recipient, message.body);
+  }
+  if (message.kind === "income_registered") {
+    if (!message.transactionId) return { skip: "Receita removida" };
+    const settings = await loadSettings(db, message.workspaceId);
+    if (settings && settings.movementAlertsEnabled === false) {
+      return { skip: "Alertas de movimentações desativados" };
+    }
+    const recipients = await internalRecipients(db, message.workspaceId, settings, "movements");
+    if (!recipients.some((recipient) => phonesMatch(recipient.phone, message.recipient))) {
+      return { skip: "Contato interno removido, inativo ou sem aviso de movimentações" };
+    }
+    const [transaction] = await db.select().from(financialTransactionsTable)
+      .where(and(eq(financialTransactionsTable.id, message.transactionId), eq(financialTransactionsTable.workspaceId, message.workspaceId)))
+      .limit(1);
+    if (!transaction || transaction.type !== "inflow" || transaction.status === "cancelled") {
+      return { skip: "Receita removida ou cancelada" };
+    }
     return plain(message.recipient, message.body);
   }
   if (message.kind === "payment_receipt") {
@@ -629,63 +732,75 @@ async function deferMessage(message: typeof whatsappMessagesTable.$inferSelect, 
   }).where(eq(whatsappMessagesTable.id, message.id));
 }
 
+const MAX_BATCH_PER_TICK = 8;
+const INTER_MESSAGE_DELAY_MS = 900;
+
 let workerBusy = false;
 async function processNextMessage(): Promise<void> {
   if (workerBusy) return;
   workerBusy = true;
   try {
-    // Recover claims left by a terminated process. Repeated sends use the same
-    // stable WhatsApp message ID to reduce duplicate delivery after a crash.
+    // Recover claims left by a terminated process. Send calls have a 25s timeout,
+    // so anything stuck in "processing" for > 2 minutes is genuinely orphaned.
     await db.update(whatsappMessagesTable)
       .set({ status: "retry", nextAttemptAt: new Date(), updatedAt: new Date() })
-      .where(and(eq(whatsappMessagesTable.status, "processing"), lte(whatsappMessagesTable.updatedAt, new Date(Date.now() - 5 * 60_000))));
-    const message = await claimNextMessage();
-    if (!message) return;
-    const valid = await revalidate(message);
-    if ("skip" in valid) {
-      await markSkipped(message.id, valid.skip);
-      return;
-    }
-    const workspaceSettings = await loadSettings(db, message.workspaceId);
-    const dailyLimit = workspaceSettings?.dailyMessageLimit ?? MAX_DAILY_MESSAGES_PER_WORKSPACE;
-    const [daily] = await db.select({ total: sql<number>`count(*)::int` })
-      .from(whatsappMessagesTable)
-      .where(and(eq(whatsappMessagesTable.workspaceId, message.workspaceId), eq(whatsappMessagesTable.status, "sent"),
-        gte(whatsappMessagesTable.sentAt, new Date(Date.now() - 24 * 60 * 60_000))));
-    if ((daily?.total ?? 0) >= dailyLimit) {
-      await deferMessage(message, "Limite diário de mensagens atingido", 60 * 60_000, false);
-      return;
-    }
-    // An inbound PARAR or a payment can arrive while the rate-limit query runs.
-    // Refresh consent and transaction state at the last point before send.
-    const finalCheck = await revalidate(message);
-    if ("skip" in finalCheck) {
-      await markSkipped(message.id, finalCheck.skip);
-      return;
-    }
-    try {
-      const outcome = await sendWhatsAppMessage(message.workspaceId, finalCheck.recipient, finalCheck.message, message.id);
-      await db.update(whatsappMessagesTable).set({
-        recipient: finalCheck.recipient,
-        body: finalCheck.body,
-        status: "sent",
-        attempts: message.attempts + 1,
-        sentAt: new Date(),
-        waMessageId: outcome.waMessageId,
-        lastError: outcome.fallbackReason ? `Botão de Pix indisponível; enviado como texto (${outcome.fallbackReason})`.slice(0, 500) : null,
-        updatedAt: new Date(),
-      }).where(eq(whatsappMessagesTable.id, message.id));
-      if (["lead_cadence", "lead_reaccess", "lead_manual_step"].includes(message.kind)) {
-        await onLeadCadenceMessageSent(message).catch((err) =>
-          logger.error({ err, messageId: message.id }, "Failed to advance lead cadence after send"),
-        );
+      .where(and(eq(whatsappMessagesTable.status, "processing"), lte(whatsappMessagesTable.updatedAt, new Date(Date.now() - 2 * 60_000))));
+
+    for (let processed = 0; processed < MAX_BATCH_PER_TICK; processed++) {
+      const message = await claimNextMessage();
+      if (!message) break;
+
+      const valid = await revalidate(message);
+      if ("skip" in valid) {
+        await markSkipped(message.id, valid.skip);
+        continue;
       }
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : "Falha desconhecida";
-      const disconnected = reason === "WhatsApp não conectado";
-      const backoff = disconnected ? 60_000 : Math.min(60 * 60_000, 60_000 * 2 ** message.attempts);
-      await deferMessage(message, reason, backoff, !disconnected);
-      logger.warn({ workspaceId: message.workspaceId, messageId: message.id, reason }, "WhatsApp send deferred");
+      const workspaceSettings = await loadSettings(db, message.workspaceId);
+      const dailyLimit = workspaceSettings?.dailyMessageLimit ?? MAX_DAILY_MESSAGES_PER_WORKSPACE;
+      const [daily] = await db.select({ total: sql<number>`count(*)::int` })
+        .from(whatsappMessagesTable)
+        .where(and(eq(whatsappMessagesTable.workspaceId, message.workspaceId), eq(whatsappMessagesTable.status, "sent"),
+          gte(whatsappMessagesTable.sentAt, new Date(Date.now() - 24 * 60 * 60_000))));
+      if ((daily?.total ?? 0) >= dailyLimit) {
+        await deferMessage(message, "Limite diário de mensagens atingido", 60 * 60_000, false);
+        continue;
+      }
+      // An inbound PARAR or a payment can arrive while the rate-limit query runs.
+      // Refresh consent and transaction state at the last point before send.
+      const finalCheck = await revalidate(message);
+      if ("skip" in finalCheck) {
+        await markSkipped(message.id, finalCheck.skip);
+        continue;
+      }
+      try {
+        const outcome = await sendWhatsAppMessage(message.workspaceId, finalCheck.recipient, finalCheck.message, message.id);
+        await db.update(whatsappMessagesTable).set({
+          recipient: canonicalBrazilianPhone(finalCheck.recipient) || finalCheck.recipient,
+          body: finalCheck.body,
+          status: "sent",
+          attempts: message.attempts + 1,
+          sentAt: new Date(),
+          waMessageId: outcome.waMessageId,
+          lastError: outcome.fallbackReason ? `Botão de Pix indisponível; enviado como texto (${outcome.fallbackReason})`.slice(0, 500) : null,
+          updatedAt: new Date(),
+        }).where(eq(whatsappMessagesTable.id, message.id));
+        if (["lead_cadence", "lead_reaccess", "lead_manual_step"].includes(message.kind)) {
+          await onLeadCadenceMessageSent(message).catch((err) =>
+            logger.error({ err, messageId: message.id }, "Failed to advance lead cadence after send"),
+          );
+        }
+        // Small anti-spam spacing between consecutive outbound messages
+        if (processed + 1 < MAX_BATCH_PER_TICK) {
+          await new Promise((r) => setTimeout(r, INTER_MESSAGE_DELAY_MS));
+        }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : "Falha desconhecida";
+        const disconnected = reason === "WhatsApp não conectado";
+        const backoff = disconnected ? 60_000 : Math.min(60 * 60_000, 60_000 * 2 ** message.attempts);
+        await deferMessage(message, reason, backoff, !disconnected);
+        logger.warn({ workspaceId: message.workspaceId, messageId: message.id, reason }, "WhatsApp send deferred");
+        if (disconnected) break;
+      }
     }
   } finally {
     workerBusy = false;
@@ -717,6 +832,15 @@ export function triggerImmediateWorker(): void {
 export async function startWhatsAppAutomation(): Promise<void> {
   if (schedulerTimer || workerTimer || sessionWatchdogTimer) return;
   await ensureDemoLeadsSchema();
+  // One-time repair: detach historical internal partner alerts ("Mestre", etc.) that were
+  // mistakenly tagged with a client_id so they never leak into client chat threads.
+  await db.update(whatsappMessagesTable)
+    .set({ clientId: null })
+    .where(and(
+      inArray(whatsappMessagesTable.kind, [...INTERNAL_PARTNER_ALERT_KINDS]),
+      isNotNull(whatsappMessagesTable.clientId),
+    ))
+    .catch((err) => logger.warn({ err }, "Historical partner alert clientId cleanup warning"));
   try {
     await restoreWhatsAppSessions();
   } catch (error) {

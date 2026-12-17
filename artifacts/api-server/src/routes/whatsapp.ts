@@ -8,6 +8,7 @@ import {
   pool,
   clientsTable,
   demoLeadsTable,
+  financialAccountsTable,
   financialTransactionsTable,
   usersTable,
   workspaceMembersTable,
@@ -15,10 +16,16 @@ import {
   whatsappMessagesTable,
   whatsappSettingsTable,
 } from "@workspace/db";
-import { and, asc, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { requireAuth, requireRole, requireWorkspace, type AuthenticatedRequest } from "../middlewares/auth";
-import { enqueueManualBilling, requeueMessage, triggerImmediateWorker } from "../services/whatsapp-automation";
+import {
+  INTERNAL_PARTNER_ALERT_KINDS,
+  enqueueManualBilling,
+  enqueuePaymentReceipt,
+  requeueMessage,
+  triggerImmediateWorker,
+} from "../services/whatsapp-automation";
 import { ensureDemoLeadsSchema } from "../services/lead-cadence";
 import { callName, composeDirectPixMessage, composePreview, composeReceipt, storedBody } from "../services/whatsapp-compose";
 import {
@@ -280,6 +287,9 @@ router.put("/settings", async (req, res) => {
       pixMerchantCity: (patch.pixMerchantCity !== undefined ? patch.pixMerchantCity : current.pixMerchantCity)?.trim() || null,
       pixDeliveryMode: patch.pixDeliveryMode ?? current.pixDeliveryMode,
       withdrawalAlertsEnabled: patch.withdrawalAlertsEnabled ?? current.withdrawalAlertsEnabled,
+      expenseAlertsEnabled: patch.expenseAlertsEnabled ?? current.expenseAlertsEnabled,
+      movementAlertsEnabled: patch.movementAlertsEnabled ?? current.movementAlertsEnabled,
+      clientMessagePushEnabled: patch.clientMessagePushEnabled ?? current.clientMessagePushEnabled,
       paymentAlertsEnabled: patch.paymentAlertsEnabled ?? current.paymentAlertsEnabled,
       receiptEnabled: patch.receiptEnabled ?? current.receiptEnabled,
       optOutHintEnabled: patch.optOutHintEnabled ?? current.optOutHintEnabled,
@@ -527,6 +537,8 @@ router.put("/contacts/:id", async (req, res) => {
       ...(data.active !== undefined ? { active: data.active } : {}),
       ...(data.notifyWithdrawals !== undefined ? { notifyWithdrawals: data.notifyWithdrawals } : {}),
       ...(data.notifyPayments !== undefined ? { notifyPayments: data.notifyPayments } : {}),
+      ...(data.notifyExpenses !== undefined ? { notifyExpenses: data.notifyExpenses } : {}),
+      ...(data.notifyMovements !== undefined ? { notifyMovements: data.notifyMovements } : {}),
       updatedAt: new Date(),
     }).where(and(eq(whatsappContactsTable.id, id.data), eq(whatsappContactsTable.workspaceId, wsId))).returning();
     if (!updated) {
@@ -654,11 +666,15 @@ router.get("/messages", async (req, res) => {
       .limit(limit);
     const contacts = await db.select({ phone: whatsappContactsTable.phone, name: whatsappContactsTable.name })
       .from(whatsappContactsTable).where(eq(whatsappContactsTable.workspaceId, wsId));
-    const contactNames = new Map(contacts.map((contact) => [contact.phone, contact.name]));
+    const internalKindSet = new Set<string>(INTERNAL_PARTNER_ALERT_KINDS);
+    const findPartnerName = (recipient: string) =>
+      contacts.find((c) => phonesMatch(c.phone, recipient))?.name ?? null;
     res.json({
       messages: rows.map(({ message, clientName }) => ({
         ...message,
-        clientName: clientName ?? contactNames.get(message.recipient) ?? null,
+        clientName: internalKindSet.has(message.kind)
+          ? (findPartnerName(message.recipient) ?? "Sócio")
+          : (clientName ?? findPartnerName(message.recipient) ?? null),
       })),
     });
   } catch (error) {
@@ -680,6 +696,7 @@ router.post("/messages/:id/retry", async (req, res) => {
       res.status(result.reason === "Mensagem não encontrada" ? 404 : 409).json({ error: result.reason });
       return;
     }
+    triggerImmediateWorker();
     res.json({ ok: true });
   } catch (error) {
     logger.error({ err: error, workspaceId: wsId }, "WhatsApp message retry failed");
@@ -1005,22 +1022,25 @@ router.get("/monitoring/conversations", async (req, res) => {
         eq(financialTransactionsTable.status, "pending")
       ));
 
+    const internalAlertKindSet = new Set<string>(INTERNAL_PARTNER_ALERT_KINDS);
     const conversationGroups = new Map<string, typeof allMessages>();
 
     for (const msg of allMessages) {
       const rawTargetPhone = msg.direction === "inbound" ? msg.senderPhone : msg.recipient;
       const targetPhoneNorm = normalizeWhatsAppPhone(rawTargetPhone);
       const targetPhoneCanon = canonicalBrazilianPhone(rawTargetPhone) || targetPhoneNorm;
+      const isInternalPartnerAlert = internalAlertKindSet.has(msg.kind);
 
       // Exclude internal test messages to self if there is no client or partner associated
-      if (selfPhoneCanon && targetPhoneCanon === selfPhoneCanon && !msg.clientId) {
+      if (selfPhoneCanon && targetPhoneCanon === selfPhoneCanon && !msg.clientId && !isInternalPartnerAlert) {
         continue;
       }
 
       let key: string;
-      if (msg.clientId && clientMap.has(msg.clientId)) {
+      // Internal partner alerts ("Mestre", etc.) MUST ALWAYS group by partner phone, NEVER by msg.clientId!
+      if (!isInternalPartnerAlert && msg.clientId && clientMap.has(msg.clientId)) {
         key = `client:${msg.clientId}`;
-      } else if (msg.demoLeadId && demoLeadMap.has(msg.demoLeadId)) {
+      } else if (!isInternalPartnerAlert && msg.demoLeadId && demoLeadMap.has(msg.demoLeadId)) {
         const contactInfo = resolveContactByPhone(rawTargetPhone);
         key = contactInfo?.type === "client" ? `client:${contactInfo.id}` : `lead:${msg.demoLeadId}`;
       } else {
@@ -1358,16 +1378,42 @@ router.get("/monitoring/conversations/:target/messages", async (req, res) => {
       }
     }
 
+    const internalAlertKinds = [...INTERNAL_PARTNER_ALERT_KINDS];
+    const phoneList = Array.from(phoneSet);
     const conditions = [];
     if (client) {
-      conditions.push(eq(whatsappMessagesTable.clientId, client.id));
+      // NEVER pull internal partner alerts ("Mestre", etc.) into a client's chat via clientId!
+      conditions.push(and(
+        eq(whatsappMessagesTable.clientId, client.id),
+        notInArray(whatsappMessagesTable.kind, internalAlertKinds),
+      ));
     }
     if (demoLead) {
       conditions.push(eq(whatsappMessagesTable.demoLeadId, demoLead.id));
     }
-    for (const p of phoneSet) {
-      conditions.push(eq(whatsappMessagesTable.recipient, p));
-      conditions.push(eq(whatsappMessagesTable.senderPhone, p));
+    // Scope phone conditions strictly by direction so senderPhone === session.phone NEVER pulls
+    // outbound messages addressed to OTHER clients into this conversation!
+    if (phoneList.length > 0) {
+      if (partner) {
+        conditions.push(and(
+          eq(whatsappMessagesTable.direction, "outbound"),
+          inArray(whatsappMessagesTable.recipient, phoneList),
+        ));
+        conditions.push(and(
+          eq(whatsappMessagesTable.direction, "inbound"),
+          inArray(whatsappMessagesTable.senderPhone, phoneList),
+        ));
+      } else {
+        conditions.push(and(
+          eq(whatsappMessagesTable.direction, "outbound"),
+          inArray(whatsappMessagesTable.recipient, phoneList),
+          notInArray(whatsappMessagesTable.kind, internalAlertKinds),
+        ));
+        conditions.push(and(
+          eq(whatsappMessagesTable.direction, "inbound"),
+          inArray(whatsappMessagesTable.senderPhone, phoneList),
+        ));
+      }
     }
 
     if (conditions.length === 0) {
@@ -1740,8 +1786,7 @@ router.post("/monitoring/conversations/:target/send-pix", async (req, res) => {
         res.status(result.conflict ? 409 : 422).json({ error: result.reason });
         return;
       }
-      triggerImmediateWorker();
-      res.json({ ok: true, message: result.message });
+      res.json({ ok: true, message: result.message, created: result.created });
       return;
     }
 
@@ -1808,40 +1853,51 @@ router.post("/monitoring/conversations/:target/mark-paid", async (req, res) => {
       return;
     }
 
-    const updated = await db.update(financialTransactionsTable)
-      .set({
-        status: "paid",
-        paidAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(and(eq(financialTransactionsTable.id, transactionId), eq(financialTransactionsTable.workspaceId, wsId)))
-      .returning();
-
-    // Optionally enqueue receipt message via Nexus
-    if (sendReceipt && tx.clientId) {
-      const [client] = await db.select().from(clientsTable)
-        .where(and(eq(clientsTable.id, tx.clientId), eq(clientsTable.workspaceId, wsId))).limit(1);
-      const settings = await readSettings(wsId);
-      if (client?.whatsappOptIn && client.phone && settings?.receiptEnabled !== false) {
-        const phone = normalizeWhatsAppPhone(client.phone);
-        if (phone) {
-          const receipt = composeReceipt({ ...tx, status: "paid" }, client, settings);
-          await db.insert(whatsappMessagesTable).values({
-            workspaceId: wsId,
-            clientId: client.id,
-            transactionId: tx.id,
-            dedupeKey: `${wsId}:receipt:${tx.id}:${Date.now()}`,
-            kind: "payment_receipt",
-            recipient: phone,
-            body: storedBody(receipt),
-            status: "queued",
-          }).onConflictDoNothing();
-          triggerImmediateWorker();
-        }
-      }
+    if (tx.status === "paid") {
+      res.json({ ok: true, alreadyPaid: true, transaction: tx });
+      return;
     }
 
-    res.json({ ok: true, transaction: updated[0] });
+    const updatedTx = await db.transaction(async (trx) => {
+      const [paidRow] = await trx.update(financialTransactionsTable)
+        .set({
+          status: "paid",
+          paidAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(and(
+          eq(financialTransactionsTable.id, transactionId),
+          eq(financialTransactionsTable.workspaceId, wsId),
+          eq(financialTransactionsTable.status, "pending"),
+        ))
+        .returning();
+
+      if (!paidRow) return null;
+
+      if (paidRow.accountId) {
+        const delta = paidRow.type === "inflow" ? paidRow.amount : -paidRow.amount;
+        await trx.update(financialAccountsTable)
+          .set({
+            currentBalance: sql`${financialAccountsTable.currentBalance} + ${delta}`,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(financialAccountsTable.id, paidRow.accountId), eq(financialAccountsTable.workspaceId, wsId)));
+      }
+
+      if (paidRow.clientId) {
+        await enqueuePaymentReceipt(trx, wsId, paidRow, { sendClientReceipt: sendReceipt });
+      }
+
+      return paidRow;
+    });
+
+    if (!updatedTx) {
+      res.json({ ok: true, alreadyPaid: true, transaction: tx });
+      return;
+    }
+
+    triggerImmediateWorker();
+    res.json({ ok: true, transaction: updatedTx });
   } catch (error) {
     logger.error({ err: error, workspaceId: wsId }, "Failed to mark transaction as paid from monitoring");
     res.status(500).json({ error: "Falha ao registrar quitação da fatura" });

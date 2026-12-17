@@ -13,9 +13,10 @@ import {
   usersTable,
   financialAccountsTable,
 } from "@workspace/db";
-import { eq, and, or, sql, inArray, desc, gte, lte } from "drizzle-orm";
+import { eq, and, or, sql, inArray, desc, gte, lte, isNull } from "drizzle-orm";
 import { requireAuth } from "../middlewares/auth";
 import type { AuthenticatedRequest } from "../middlewares/auth";
+import { resolveDefaultAccountId } from "../services/finance-domain";
 
 const router: IRouter = Router();
 
@@ -259,7 +260,8 @@ router.get("/team/performance", requireAuth, async (req: Request, res: Response)
           and(
             eq(financialTransactionsTable.workspaceId, workspaceId),
             eq(financialTransactionsTable.referenceMonth, referenceMonth),
-            eq(financialTransactionsTable.type, "outflow")
+            eq(financialTransactionsTable.type, "outflow"),
+            isNull(financialTransactionsTable.deletedAt),
           )
         ),
       db
@@ -539,7 +541,8 @@ router.post("/team/close-payroll", requireAuth, async (req: Request, res: Respon
           and(
             eq(financialTransactionsTable.workspaceId, workspaceId),
             eq(financialTransactionsTable.referenceMonth, referenceMonth),
-            eq(financialTransactionsTable.type, "outflow")
+            eq(financialTransactionsTable.type, "outflow"),
+            isNull(financialTransactionsTable.deletedAt),
           )
         ),
     ]);
@@ -618,6 +621,7 @@ router.post("/team/close-payroll", requireAuth, async (req: Request, res: Respon
         // Tipo de custo: comissões diretas = direct_cogs; salário fixo e bônus = fixed_operating
         const costType = base > 0 && commissions === 0 ? "fixed_operating" : "direct_cogs";
 
+        const defaultAccountId = await resolveDefaultAccountId(tx, workspaceId);
         const [txRow] = await tx
           .insert(financialTransactionsTable)
           .values({
@@ -628,6 +632,7 @@ router.post("/team/close-payroll", requireAuth, async (req: Request, res: Respon
             amount: totalPayable,
             notes,
             dueDate,
+            accountId: defaultAccountId,
             categoryId: category.id,
             costType,
             teamMemberId: member.id,

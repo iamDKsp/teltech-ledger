@@ -120,6 +120,7 @@ interface ChatMessage {
   sentAt?: string | null;
   createdAt: string;
   waMessageId?: string | null;
+  lastError?: string | null;
   mediaType?: "image" | "audio" | "video" | "document" | null;
   mediaUrl?: string | null;
   mediaMimeType?: string | null;
@@ -267,25 +268,42 @@ function getContactInitials(name: string): string {
 
 function kindBadge(kind: string): { label: string; color: string } {
   switch (kind) {
+    case "billing_before":
     case "before_due":
-      return { label: "Cobrança Preventiva", color: "#3B82F6" };
+      return { label: "Lembrete", color: "#60A5FA" };
+    case "billing_due":
     case "due_date":
       return { label: "Vence Hoje", color: "#F59E0B" };
+    case "billing_overdue":
     case "after_due":
-      return { label: "Aviso de Atraso", color: "#EF4444" };
+      return { label: "Em Atraso", color: "#EF4444" };
     case "payment_receipt":
     case "receipt":
-      return { label: "Comprovante / Quitação", color: "#10B981" };
+      return { label: "Comprovante", color: "#10B981" };
+    case "payment_alert":
+      return { label: "Aviso Pagamento", color: "#34D399" };
+    case "withdrawal_alert":
+      return { label: "Retirada Sócio", color: "#F472B6" };
+    case "expense_registered":
+      return { label: "Despesa", color: "#FB923C" };
+    case "expense_paid":
+      return { label: "Despesa Paga", color: "#F87171" };
+    case "income_registered":
+      return { label: "Nova Receita", color: "#38BDF8" };
+    case "lead_cadence":
+    case "lead_reaccess":
+    case "lead_manual_step":
+      return { label: "Funil Demo", color: "#C084FC" };
     case "partner_reply":
-      return { label: "Resposta do Sócio", color: "#A78BFA" };
+      return { label: "Sócio", color: "#A78BFA" };
     case "client_reply":
-      return { label: "Resposta do Cliente", color: "#10B981" };
+      return { label: "Cliente", color: "#10B981" };
     case "manual_chat":
       return { label: "Chat Direto", color: "#8B5CF6" };
     case "manual_billing":
-      return { label: "Cobrança Manual", color: "#A855F7" };
+      return { label: "Cobrança Pix", color: "#A855F7" };
     default:
-      return { label: "Notificação", color: "#8B5CF6" };
+      return { label: "Nexus", color: "#8B5CF6" };
   }
 }
 
@@ -1116,7 +1134,13 @@ function ContactAvatar({
   );
 }
 
-export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () => void } = {}) {
+export function MonitoramentoPage({
+  onOpenMobileMenu,
+  onChatOpenChange,
+}: {
+  onOpenMobileMenu?: () => void;
+  onChatOpenChange?: (isOpen: boolean) => void;
+} = {}) {
   const isMobile = useIsMobile();
   const [conversations, setConversations] = useState<ConversationItem[]>([]);
   const [stats, setStats] = useState<MonitoringStats | null>(null);
@@ -1134,12 +1158,13 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
   }, []);
 
   const [search, setSearch] = useState(() => initialQueryPhone || "");
-  const [filter, setFilter] = useState<"all" | "partners" | "clients" | "replied" | "waiting" | "overdue">("all");
+  const [filter, setFilter] = useState<"all" | "unread" | "partners" | "clients" | "replied" | "waiting" | "overdue">("all");
   const [messageInput, setMessageInput] = useState("");
   const [isSending, setIsSending] = useState(false);
   const [isLoadingMessages, setIsLoadingMessages] = useState(false);
   const [isLoadingConversations, setIsLoadingConversations] = useState(true);
   const [isTriggeringBilling, setIsTriggeringBilling] = useState(false);
+  const [retryingMessageId, setRetryingMessageId] = useState<string | null>(null);
 
   // New Drawer & Reconnection Modal States
   const [showClientDrawer, setShowClientDrawer] = useState(false);
@@ -1151,10 +1176,29 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
 
   // Mobile-specific UI States (WhatsApp Mobile layout)
   const [showMobileStats, setShowMobileStats] = useState(false);
-  const [showMobileQuickReplies, setShowMobileQuickReplies] = useState(true);
-  const [mobileViewport, setMobileViewport] = useState<{ height: number; offsetTop: number } | null>(null);
+  const [showMobileQuickReplies, setShowMobileQuickReplies] = useState(false);
+  const [mobileViewport, setMobileViewport] = useState<{
+    height: number;
+    offsetTop: number;
+    keyboardOpen: boolean;
+  } | null>(null);
+  const [showScrollDownBtn, setShowScrollDownBtn] = useState(false);
   const hasAutoSelectedRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef(true);
+  const forceScrollBottomRef = useRef(true);
+  const fetchSeqRef = useRef(0);
+  const selectedTargetRef = useRef<string | null>(null);
+  selectedTargetRef.current = selectedTarget;
+
+  // Notify TeltechLedger shell so MobileBottomNav hides cleanly when a mobile chat is open
+  useEffect(() => {
+    onChatOpenChange?.(Boolean(isMobile && selectedTarget));
+    return () => {
+      onChatOpenChange?.(false);
+    };
+  }, [isMobile, selectedTarget, onChatOpenChange]);
 
   // Push Notification States
   const [pushStatus, setPushStatus] = useState<PushSupportStatus | null>(null);
@@ -1197,32 +1241,60 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const isPollingRef = useRef(false);
 
-  // Mobile Visual Viewport listener (adapta altura quando o teclado virtual do celular abre)
+  // Mobile Visual Viewport listener: ONLY locks pixel height when virtual keyboard is genuinely open
+  // (prevents iOS Safari / PWA stale shrunk-viewport black void when keyboard is closed!)
   useEffect(() => {
     if (!isMobile || typeof window === "undefined" || !window.visualViewport) {
       setMobileViewport(null);
       return;
     }
     const vv = window.visualViewport;
-    let prevHeight = vv.height;
+    let maxHeight = Math.max(window.innerHeight, vv.height);
+    let wasKeyboardOpen = false;
+
     const updateViewport = () => {
-      setMobileViewport({
-        height: vv.height,
-        offsetTop: vv.offsetTop,
-      });
-      if (vv.height < prevHeight - 80) {
-        setTimeout(() => {
-          messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-        }, 80);
+      const currentFull = Math.max(window.innerHeight, document.documentElement.clientHeight || 0);
+      if (vv.height > maxHeight || currentFull > maxHeight) {
+        maxHeight = Math.max(currentFull, vv.height);
       }
-      prevHeight = vv.height;
+      const delta = currentFull - vv.height;
+      const keyboardOpen = delta > 120;
+
+      if (keyboardOpen) {
+        setMobileViewport({
+          height: Math.round(vv.height),
+          offsetTop: Math.max(0, Math.round(vv.offsetTop)),
+          keyboardOpen: true,
+        });
+        if (!wasKeyboardOpen) {
+          setTimeout(() => {
+            messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+          }, 90);
+        }
+      } else {
+        setMobileViewport({
+          height: currentFull,
+          offsetTop: 0,
+          keyboardOpen: false,
+        });
+      }
+      wasKeyboardOpen = keyboardOpen;
     };
+
+    const handleOrientationOrFocusOut = () => {
+      setTimeout(updateViewport, 120);
+    };
+
     updateViewport();
     vv.addEventListener("resize", updateViewport);
     vv.addEventListener("scroll", updateViewport);
+    window.addEventListener("orientationchange", handleOrientationOrFocusOut);
+    window.addEventListener("focusout", handleOrientationOrFocusOut);
     return () => {
       vv.removeEventListener("resize", updateViewport);
       vv.removeEventListener("scroll", updateViewport);
+      window.removeEventListener("orientationchange", handleOrientationOrFocusOut);
+      window.removeEventListener("focusout", handleOrientationOrFocusOut);
     };
   }, [isMobile]);
 
@@ -1290,8 +1362,9 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
     }
   }, [search]);
 
-  // Carregar mensagens da conversa ativa
+  // Carregar mensagens da conversa ativa (com proteção contra respostas fora de ordem ao trocar de chat)
   const fetchMessages = useCallback(async (target: string, isSilent = false) => {
+    const seq = ++fetchSeqRef.current;
     if (!isSilent) setIsLoadingMessages(true);
     try {
       const res = await API.get<{
@@ -1302,6 +1375,9 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
         openTransactions: FinancialTransactionItem[];
         allTransactions?: FinancialTransactionItem[];
       }>(`/whatsapp/monitoring/conversations/${target}/messages`);
+
+      // Ignore stale responses if the user switched conversations while this request was in flight
+      if (seq !== fetchSeqRef.current || selectedTargetRef.current !== target) return;
 
       const rawMsgs = res?.messages ?? [];
       const seenMsgKeys = new Set<string>();
@@ -1320,7 +1396,7 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
     } catch (err) {
       console.error("Falha ao carregar mensagens da conversa", err);
     } finally {
-      if (!isSilent) setIsLoadingMessages(false);
+      if (!isSilent && seq === fetchSeqRef.current) setIsLoadingMessages(false);
     }
   }, []);
 
@@ -1367,22 +1443,57 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
     }
   }, [conversations, selectedTarget, isMobile, initialQueryPhone]);
 
-  // Quando o target muda, busca mensagens
+  // Quando o target muda, busca mensagens e força scroll ao fundo
   useEffect(() => {
     if (selectedTarget) {
+      forceScrollBottomRef.current = true;
+      isNearBottomRef.current = true;
+      setShowScrollDownBtn(false);
       fetchMessages(selectedTarget);
     } else {
       setMessages([]);
       setSelectedClient(null);
+      setSelectedPartner(null);
       setOpenTransactions([]);
       setAllTransactions([]);
     }
   }, [selectedTarget, fetchMessages]);
 
-  // Auto-scroll para a última mensagem
+  // Auto-scroll inteligente: só rola para o final se o usuário já estiver perto do fim ou acabou de abrir/enviar
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (messages.length === 0) return;
+    if (forceScrollBottomRef.current || isNearBottomRef.current) {
+      const behavior = forceScrollBottomRef.current ? "auto" : "smooth";
+      forceScrollBottomRef.current = false;
+      requestAnimationFrame(() => {
+        messagesEndRef.current?.scrollIntoView({ behavior });
+      });
+    }
   }, [messages]);
+
+  const handleChatScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom < 140;
+    isNearBottomRef.current = nearBottom;
+    setShowScrollDownBtn(!nearBottom && el.scrollHeight > el.clientHeight + 200);
+  }, []);
+
+  const handleRetryMessage = useCallback(async (messageId: string) => {
+    if (retryingMessageId) return;
+    setRetryingMessageId(messageId);
+    try {
+      await API.post(`/whatsapp/messages/${messageId}/retry`, {});
+      toast.success("Mensagem recolocada na fila de envio!");
+      if (selectedTargetRef.current) {
+        await fetchMessages(selectedTargetRef.current, true);
+      }
+    } catch (err: any) {
+      toast.error(err.message || "Não foi possível reenviar a mensagem.");
+    } finally {
+      setRetryingMessageId(null);
+    }
+  }, [retryingMessageId, fetchMessages]);
 
   // Conversa ativa selecionada
   const activeConversation = useMemo(() => {
@@ -1424,6 +1535,7 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
         }
       }
 
+      forceScrollBottomRef.current = true;
       await fetchMessages(selectedTarget, true);
       await fetchConversations(false);
       await fetchStats();
@@ -1599,6 +1711,7 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
   const filterCounts = useMemo(() => {
     return {
       all: conversations.length,
+      unread: conversations.filter((c) => c.unreadCount > 0).length,
       partners: conversations.filter((c) => c.isPartner).length,
       clients: conversations.filter((c) => !c.isPartner).length,
       replied: conversations.filter((c) => c.hasReplied).length,
@@ -1609,7 +1722,9 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
 
   const filteredConversations = useMemo(() => {
     let list = conversations;
-    if (filter === "partners") {
+    if (filter === "unread") {
+      list = list.filter((c) => c.unreadCount > 0);
+    } else if (filter === "partners") {
       list = list.filter((c) => c.isPartner);
     } else if (filter === "clients") {
       list = list.filter((c) => !c.isPartner);
@@ -1944,32 +2059,32 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
             flexShrink: 0,
           }}
         >
-          {/* ─── Mobile-Only WhatsApp Top App Bar ─── */}
+          {/* ─── Mobile-Only WhatsApp Top App Bar (Zero-Collision Responsive Header) ─── */}
           {isMobile && (
             <div
               style={{
                 paddingTop: pushStatus?.isIOS && !pushStatus?.isStandalone ? 10 : "calc(env(safe-area-inset-top, 0px) + 10px)",
                 paddingLeft: 14,
                 paddingRight: 14,
-                paddingBottom: 8,
-                background: "#141419",
+                paddingBottom: 10,
+                background: "linear-gradient(180deg, #16161c 0%, #121217 100%)",
                 display: "flex",
                 flexDirection: "column",
                 gap: 10,
               }}
             >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
                   {onOpenMobileMenu && (
                     <button
                       onClick={onOpenMobileMenu}
                       title="Abrir menu"
                       style={{
-                        width: 36,
-                        height: 36,
-                        borderRadius: 10,
+                        width: 38,
+                        height: 38,
+                        borderRadius: 11,
                         background: "rgba(255,255,255,0.05)",
-                        border: "1px solid rgba(255,255,255,0.08)",
+                        border: "1px solid rgba(255,255,255,0.09)",
                         color: "#e4e4e7",
                         display: "flex",
                         alignItems: "center",
@@ -1982,76 +2097,92 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
                     </button>
                   )}
 
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                    <span style={{ fontSize: 20, fontWeight: 800, letterSpacing: "-0.03em", color: "#fff" }}>
-                      WhatsApp
-                    </span>
+                  {/* Clean 2-row title + status stack so NEXUS and Online NEVER collide on narrow screens */}
+                  <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
                     <span
                       style={{
-                        fontSize: 10,
-                        fontWeight: 700,
-                        padding: "2px 7px",
-                        borderRadius: 6,
-                        background: "hsl(265 85% 62% / 0.2)",
-                        border: "1px solid hsl(265 85% 62% / 0.4)",
-                        color: "#c4a3ff",
-                        textTransform: "uppercase",
-                        letterSpacing: "0.04em",
+                        fontSize: 18,
+                        fontWeight: 800,
+                        letterSpacing: "-0.03em",
+                        color: "#fafafa",
+                        lineHeight: 1.1,
                       }}
                     >
-                      Nexus
+                      Conversas
                     </span>
-                  </div>
 
-                  {/* Compact Connection Pill */}
-                  <button
-                    onClick={() => setShowReconnectModal(true)}
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 5,
-                      padding: "3px 8px",
-                      borderRadius: 14,
-                      background: stats?.status.connected
-                        ? "hsl(152 65% 45% / 0.14)"
-                        : stats?.status.paired || stats?.status.status === "connecting"
-                        ? "hsl(265 85% 62% / 0.18)"
-                        : "hsl(0 70% 58% / 0.18)",
-                      border: stats?.status.connected
-                        ? "1px solid hsl(152 65% 45% / 0.35)"
-                        : stats?.status.paired || stats?.status.status === "connecting"
-                        ? "1px solid hsl(265 85% 62% / 0.45)"
-                        : "1px solid hsl(0 70% 58% / 0.45)",
-                      color: stats?.status.connected
-                        ? "hsl(152 65% 58%)"
-                        : stats?.status.paired || stats?.status.status === "connecting"
-                        ? "#c4a3ff"
-                        : "hsl(0 70% 68%)",
-                      fontSize: 10,
-                      fontWeight: 700,
-                      cursor: "pointer",
-                      flexShrink: 0,
-                    }}
-                  >
-                    <span
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: "50%",
-                        background: stats?.status.connected
-                          ? "hsl(152 65% 50%)"
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "nowrap" }}>
+                      <span
+                        style={{
+                          fontSize: 9.5,
+                          fontWeight: 800,
+                          padding: "1.5px 6px",
+                          borderRadius: 5,
+                          background: "hsl(265 85% 62% / 0.2)",
+                          border: "1px solid hsl(265 85% 62% / 0.42)",
+                          color: "#c4a3ff",
+                          textTransform: "uppercase",
+                          letterSpacing: "0.05em",
+                          flexShrink: 0,
+                          lineHeight: 1.3,
+                        }}
+                      >
+                        Nexus
+                      </span>
+
+                      <button
+                        onClick={() => setShowReconnectModal(true)}
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          padding: "1.5px 7px",
+                          borderRadius: 12,
+                          background: stats?.status.connected
+                            ? "hsl(152 65% 45% / 0.14)"
+                            : stats?.status.paired || stats?.status.status === "connecting"
+                            ? "hsl(265 85% 62% / 0.18)"
+                            : "hsl(0 70% 58% / 0.18)",
+                          border: stats?.status.connected
+                            ? "1px solid hsl(152 65% 45% / 0.35)"
+                            : stats?.status.paired || stats?.status.status === "connecting"
+                            ? "1px solid hsl(265 85% 62% / 0.45)"
+                            : "1px solid hsl(0 70% 58% / 0.45)",
+                          color: stats?.status.connected
+                            ? "hsl(152 65% 58%)"
+                            : stats?.status.paired || stats?.status.status === "connecting"
+                            ? "#c4a3ff"
+                            : "hsl(0 70% 68%)",
+                          fontSize: 10,
+                          fontWeight: 700,
+                          cursor: "pointer",
+                          flexShrink: 0,
+                          lineHeight: 1.3,
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 5.5,
+                            height: 5.5,
+                            borderRadius: "50%",
+                            background: stats?.status.connected
+                              ? "hsl(152 65% 50%)"
+                              : stats?.status.paired || stats?.status.status === "connecting"
+                              ? "#c4a3ff"
+                              : "hsl(0 70% 58%)",
+                            boxShadow: stats?.status.connected ? "0 0 6px hsl(152 65% 50%)" : "none",
+                            flexShrink: 0,
+                          }}
+                        />
+                        {stats?.status.connected
+                          ? "Online"
                           : stats?.status.paired || stats?.status.status === "connecting"
-                          ? "#c4a3ff"
-                          : "hsl(0 70% 58%)",
-                        boxShadow: stats?.status.connected ? "0 0 6px hsl(152 65% 50%)" : "none",
-                      }}
-                    />
-                    {stats?.status.connected
-                      ? "Online"
-                      : stats?.status.paired || stats?.status.status === "connecting"
-                      ? "Reconectando"
-                      : "Conectar"}
-                  </button>
+                          ? "Reconectando"
+                          : "Offline"}
+                      </button>
+                    </div>
+                  </div>
                 </div>
 
                 {/* Right Action Icons (WhatsApp Mobile top-right bar) */}
@@ -2307,6 +2438,7 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
 
             {/* Filter pills with dynamic counts & scrollable without truncation */}
             <div
+              className="no-scrollbar"
               style={{
                 display: "flex",
                 gap: 6,
@@ -2317,6 +2449,9 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
             >
               {[
                 { id: "all", label: isMobile ? `Tudo (${filterCounts.all})` : `Todos (${filterCounts.all})`, icon: null },
+                ...(filterCounts.unread > 0
+                  ? [{ id: "unread", label: `Não lidas (${filterCounts.unread})`, icon: <Bell size={12} /> }]
+                  : []),
                 { id: "replied", label: `Respostas (${filterCounts.replied})`, icon: <MessageSquare size={12} /> },
                 { id: "overdue", label: isMobile ? `Em atraso (${filterCounts.overdue})` : `Em Atraso (${filterCounts.overdue})`, icon: <AlertTriangle size={12} /> },
                 { id: "clients", label: `Clientes (${filterCounts.clients})`, icon: <Users size={12} /> },
@@ -2354,7 +2489,7 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
           </div>
 
           {/* Conversations List Scroll Area */}
-          <div style={{ flex: 1, overflowY: "auto", WebkitOverflowScrolling: "touch" }}>
+          <div style={{ flex: 1, overflowY: "auto", WebkitOverflowScrolling: "touch", paddingBottom: isMobile ? 16 : 0 }}>
             {isLoadingConversations ? (
               <div style={{ padding: 32, textAlign: "center", color: "#666", fontSize: 13 }}>
                 <RefreshCw size={20} className="animate-spin" style={{ margin: "0 auto 8px" }} />
@@ -2364,7 +2499,9 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
               <div style={{ padding: 40, textAlign: "center", color: "#777" }}>
                 <MessageSquare size={36} style={{ margin: "0 auto 12px", opacity: 0.3 }} />
                 <p style={{ fontSize: 14, fontWeight: 600, color: "#aaa", margin: "0 0 4px" }}>
-                  {filter === "partners"
+                  {filter === "unread"
+                    ? "Tudo lido por aqui!"
+                    : filter === "partners"
                     ? "Nenhum sócio encontrado"
                     : filter === "clients"
                     ? "Nenhum cliente encontrado"
@@ -2744,10 +2881,11 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
                   position: "fixed",
                   left: 0,
                   right: 0,
-                  top: mobileViewport ? `${mobileViewport.offsetTop}px` : 0,
-                  height: mobileViewport ? `${mobileViewport.height}px` : "100dvh",
-                  width: "100vw",
-                  background: "#0b0b0e",
+                  top: mobileViewport?.keyboardOpen ? `${mobileViewport.offsetTop}px` : 0,
+                  bottom: mobileViewport?.keyboardOpen ? undefined : 0,
+                  height: mobileViewport?.keyboardOpen ? `${mobileViewport.height}px` : "100%",
+                  width: "100%",
+                  background: "#0d0d11",
                   zIndex: 10000,
                   overflow: "hidden",
                 }
@@ -2912,17 +3050,17 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
                           alignItems: "center",
                           gap: 6,
                           marginTop: 1,
-                          fontSize: 11,
+                          fontSize: 11.5,
                           color: "#9ca3af",
                           whiteSpace: "nowrap",
                           overflow: "hidden",
                           textOverflow: "ellipsis",
                         }}
                       >
-                        <span>{formatPhoneDisplay(activeConversation?.phone || "")}</span>
-                        {isMobile ? (
-                          <span style={{ color: "#71717a" }}>• toque para dados</span>
-                        ) : (
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                          {formatPhoneDisplay(activeConversation?.phone || "")}
+                        </span>
+                        {!isMobile && (
                           <>
                             {activeConversation?.document && <span>• CPF/CNPJ: {activeConversation.document}</span>}
                             {activeConversation?.isPartner && <span>• Canal Direto Teltech</span>}
@@ -3139,19 +3277,22 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
               )}
 
               {/* ─── Chat Messages Timeline ─── */}
-              <div
-                style={{
-                  flex: 1,
-                  overflowY: "auto",
-                  WebkitOverflowScrolling: "touch",
-                  padding: isMobile ? "10px 10px 14px" : "20px 24px",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: isMobile ? 8 : 14,
-                  backgroundImage: `radial-gradient(#1c1c24 1px, transparent 1px)`,
-                  backgroundSize: "20px 20px",
-                }}
-              >
+              <div style={{ flex: 1, minHeight: 0, position: "relative", display: "flex", flexDirection: "column" }}>
+                <div
+                  ref={chatScrollRef}
+                  onScroll={handleChatScroll}
+                  style={{
+                    flex: 1,
+                    overflowY: "auto",
+                    WebkitOverflowScrolling: "touch",
+                    padding: isMobile ? "12px 12px 16px" : "20px 24px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: isMobile ? 8 : 14,
+                    backgroundImage: `radial-gradient(#1c1c24 1px, transparent 1px)`,
+                    backgroundSize: "20px 20px",
+                  }}
+                >
                 {isLoadingMessages ? (
                   <div style={{ textAlign: "center", padding: 40, color: "#666" }}>
                     <RefreshCw size={24} className="animate-spin" style={{ margin: "0 auto 8px" }} />
@@ -3412,21 +3553,62 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
                               </div>
                             )}
 
-                            {/* Bubble Footer: Time + Status ticks */}
+                            {/* Bubble Footer: Time + Status ticks + Retry on failure */}
                             <div
                               style={{
                                 display: "flex",
                                 alignItems: "center",
                                 justifyContent: "flex-end",
-                                gap: 4,
-                                marginTop: 4,
+                                flexWrap: "wrap",
+                                gap: 6,
+                                marginTop: 5,
                                 fontSize: 10,
                                 color: "#8a8a93",
                               }}
                             >
+                              {isOutbound && msg.status === "failed" && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRetryMessage(msg.id)}
+                                  disabled={retryingMessageId === msg.id}
+                                  title={msg.lastError || "Falha no envio. Toque para reenviar."}
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 4,
+                                    padding: "2px 7px",
+                                    borderRadius: 10,
+                                    background: "hsl(0 70% 58% / 0.18)",
+                                    border: "1px solid hsl(0 70% 58% / 0.45)",
+                                    color: "hsl(0 70% 72%)",
+                                    fontSize: 10,
+                                    fontWeight: 700,
+                                    cursor: "pointer",
+                                  }}
+                                >
+                                  <AlertCircle size={11} />
+                                  {retryingMessageId === msg.id ? "Reenviando..." : "Falhou • Reenviar"}
+                                </button>
+                              )}
+                              {isOutbound && (msg.status === "queued" || msg.status === "processing" || msg.status === "retry") && (
+                                <span
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 3,
+                                    color: "#f59e0b",
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  <Clock size={11} /> Na fila
+                                </span>
+                              )}
+                              {isOutbound && msg.status === "skipped" && (
+                                <span style={{ color: "#71717a", fontStyle: "italic" }}>Ignorada</span>
+                              )}
                               <span>{formatTime(msg.sentAt || msg.createdAt)}</span>
-                              {isOutbound && (
-                                <CheckCheck size={13} color={msg.status === "sent" ? "hsl(152 65% 55%)" : "#888"} />
+                              {isOutbound && msg.status === "sent" && (
+                                <CheckCheck size={13} color="hsl(152 65% 55%)" />
                               )}
                             </div>
                           </div>
@@ -3436,15 +3618,57 @@ export function MonitoramentoPage({ onOpenMobileMenu }: { onOpenMobileMenu?: () 
                   })
                 )}
                 <div ref={messagesEndRef} />
+                </div>
+
+                {/* Floating Scroll-to-Bottom Button when reading older messages */}
+                <AnimatePresence>
+                  {showScrollDownBtn && (
+                    <motion.button
+                      initial={{ opacity: 0, scale: 0.85, y: 8 }}
+                      animate={{ opacity: 1, scale: 1, y: 0 }}
+                      exit={{ opacity: 0, scale: 0.85, y: 8 }}
+                      type="button"
+                      onClick={() => {
+                        isNearBottomRef.current = true;
+                        setShowScrollDownBtn(false);
+                        messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+                      }}
+                      title="Ir para última mensagem"
+                      style={{
+                        position: "absolute",
+                        right: 14,
+                        bottom: 14,
+                        width: 38,
+                        height: 38,
+                        borderRadius: "50%",
+                        background: "rgba(24, 24, 32, 0.94)",
+                        backdropFilter: "blur(12px)",
+                        WebkitBackdropFilter: "blur(12px)",
+                        border: "1px solid hsl(265 85% 62% / 0.45)",
+                        color: "#d8c2ff",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        cursor: "pointer",
+                        boxShadow: "0 8px 24px rgba(0,0,0,0.55)",
+                        zIndex: 15,
+                      }}
+                    >
+                      <ChevronDown size={20} />
+                    </motion.button>
+                  )}
+                </AnimatePresence>
               </div>
 
               {/* ─── Chat Input Bar & Quick Replies (WhatsApp Mobile Pill + Circular Send on Mobile) ─── */}
               <div
                 style={{
                   padding: isMobile
-                    ? "6px 8px calc(env(safe-area-inset-bottom, 0px) + 8px)"
+                    ? mobileViewport?.keyboardOpen
+                      ? "7px 10px 8px"
+                      : "7px 10px max(10px, env(safe-area-inset-bottom, 0px))"
                     : "12px 20px 16px",
-                  background: isMobile ? "#121217" : "#16161a",
+                  background: isMobile ? "#14141a" : "#16161a",
                   borderTop: "1px solid #25252e",
                   display: "flex",
                   flexDirection: "column",

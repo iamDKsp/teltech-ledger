@@ -8,8 +8,9 @@ import {
   financialTransactionsTable,
   type SaleItem,
 } from "@workspace/db";
-import { and, eq, gte, isNotNull } from "drizzle-orm";
+import { and, eq, gte, isNotNull, isNull } from "drizzle-orm";
 import { logger } from "../lib/logger";
+import { resolveDefaultAccountId } from "./finance-domain";
 import {
   horizonEndFor,
   listSubscriptionDueDates,
@@ -43,6 +44,7 @@ export async function insertEntryTransactions(
   parcels: EntryParcel[],
 ) {
   if (parcels.length === 0) return [];
+  const defaultAccountId = await resolveDefaultAccountId(ex, ctx.workspaceId);
   const rows = parcels.map((p, i) => ({
     workspaceId: ctx.workspaceId,
     type: "inflow" as const,
@@ -50,7 +52,8 @@ export async function insertEntryTransactions(
     description: `${ctx.clientName} — ${p.label}`,
     amount: p.amount,
     dueDate: p.dueDate,
-    costType: "fixed_operating",
+    accountId: defaultAccountId,
+    costType: null,
     clientId: ctx.clientId,
     projectId: ctx.projectId,
     saleId: ctx.saleId,
@@ -112,6 +115,7 @@ export async function generateSubscriptionCharges(
   if (dueList.length === 0) return 0;
 
   const windows = await loadModuleWindows(ex, item.id);
+  const defaultAccountId = await resolveDefaultAccountId(ex, ctx.workspaceId);
 
   const rows = dueList
     .map(({ dueDate, referenceMonth }) => {
@@ -127,7 +131,8 @@ export async function generateSubscriptionCharges(
       description: `${ctx.clientName} — ${item.label} ${formatMonth(r.referenceMonth)}${r.names.length ? ` (${r.names.join(", ")})` : ""}`,
       amount: r.amount,
       dueDate: r.dueDate,
-      costType: "fixed_operating",
+      accountId: defaultAccountId,
+      costType: null,
       clientId: ctx.clientId,
       projectId: ctx.projectId,
       saleId: ctx.saleId,
@@ -163,6 +168,7 @@ export async function recalcPendingCharges(ex: Executor, item: SaleItem, fromDat
         eq(financialTransactionsTable.status, "pending"),
         eq(financialTransactionsTable.revenueType, "recurring"),
         gte(financialTransactionsTable.dueDate, fromDate),
+        isNull(financialTransactionsTable.deletedAt),
       ),
     );
 

@@ -105,7 +105,7 @@ export function pixSetup(settings: SettingsLike): PixSetup | null {
 }
 
 function pixAttachment(setup: PixSetup, amountCents: number, reference: string, description: string): PixAttachment {
-  const txId = reference.replace(/[^a-zA-Z0-9]/g, "").slice(0, 20) || "***";
+  const referenceId = reference.replace(/[^a-zA-Z0-9]/g, "").toUpperCase().slice(0, 20) || "PAGAMENTO";
   return {
     code: generatePixPayload({
       pixKey: setup.key,
@@ -113,13 +113,13 @@ function pixAttachment(setup: PixSetup, amountCents: number, reference: string, 
       amountCents,
       merchantName: setup.merchantName,
       merchantCity: setup.merchantCity,
-      txId,
+      txId: "***",
     }),
     key: setup.key,
     keyType: PIX_KEY_TYPE_WHATSAPP[setup.type],
     merchantName: setup.merchantName,
     amountCents,
-    reference: txId,
+    reference: referenceId,
     description,
   };
 }
@@ -148,7 +148,7 @@ function assembleBilling(input: BillingInput): ComposedMessage {
   if (!setup) {
     return { templateKind: input.templateKind, text: renderTemplate(body, { ...input.vars, pix: "" }), footer };
   }
-  const mode = settings?.pixDeliveryMode === "native" && setup.valid ? "native" : "text";
+  const mode = settings?.pixDeliveryMode !== "text" && setup.valid ? "native" : "text";
   const textVersion = renderTemplate(body, {
     ...input.vars,
     pix: pixInstructions({ mode: "text", key: setup.keyDisplay, typeLabel: setup.typeLabel }),
@@ -162,6 +162,37 @@ function assembleBilling(input: BillingInput): ComposedMessage {
     fallbackText: mode === "native" ? textVersion : undefined,
     footer,
     pix: pixAttachment(setup, input.amountCents, input.reference, input.description),
+    pixMode: mode,
+  };
+}
+
+export function composeDirectPixMessage(
+  settings: SettingsLike,
+  options?: { amountCents?: number; description?: string; clientName?: string },
+): ComposedMessage | null {
+  const setup = pixSetup(settings);
+  if (!setup) return null;
+  const amountCents = options?.amountCents && options.amountCents > 0 ? options.amountCents : 0;
+  const description = options?.description?.trim() || "Pagamento Pix";
+  const mode = settings?.pixDeliveryMode !== "text" && setup.valid ? "native" : "text";
+  const { company } = persona(settings);
+  const lines = [
+    `Segue a chave Pix da *${company}* para pagamento:`,
+    "",
+    `🔑 *Chave Pix* (${setup.typeLabel}): ${setup.keyDisplay}`,
+    `👤 *Recebedor*: ${setup.merchantName}`,
+    ...(amountCents > 0 ? [`💰 *Valor*: ${money(amountCents)}`] : []),
+    "",
+    mode === "native"
+      ? "Para pagar, toque no botão de *Pix* ou copie o código *Pix Copia e Cola* logo abaixo. 👇"
+      : "O código *Pix Copia e Cola* vai na mensagem a seguir. 👇",
+  ];
+  const text = lines.join("\n");
+  return {
+    templateKind: "billing_due",
+    text,
+    fallbackText: text,
+    pix: pixAttachment(setup, amountCents, "PIXDIRETO", description),
     pixMode: mode,
   };
 }

@@ -4,6 +4,7 @@ import { API } from "../lib/api";
 import { confirmDialog } from "../components/finance-ui";
 import { WhatsAppSettingsPanel } from "../components/WhatsAppSettingsPanel";
 import { WebhookSettingsPanel } from "../components/WebhookSettingsPanel";
+import { McpSettingsPanel } from "../components/McpSettingsPanel";
 import { useAuth } from "../lib/auth-context";
 import { isBiometricsEnabled, registerBiometrics, disableBiometrics } from "../lib/biometrics";
 import { toast } from "sonner";
@@ -193,7 +194,12 @@ export function ConfiguracoesPage({ workspace }: { workspace?: any }) {
       {/* Conteúdo Principal */}
       <div className="min-w-0 flex-1 overflow-y-auto p-4 sm:p-6 md:p-8">
         {activeTab === "whatsapp" && <WhatsAppSettingsPanel />}
-        {activeTab === "integracoes" && <WebhookSettingsPanel workspaceId={workspace?.id} />}
+        {activeTab === "integracoes" && (
+          <div>
+            <WebhookSettingsPanel workspaceId={workspace?.id} />
+            <McpSettingsPanel />
+          </div>
+        )}
         {activeTab === "geral" && (
           <div>
             <h1 style={{ fontSize: 24, fontWeight: 600, marginBottom: 24 }}>Geral</h1>

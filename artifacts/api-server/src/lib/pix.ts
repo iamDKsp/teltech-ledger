@@ -52,7 +52,13 @@ export function detectPixKeyType(raw: string): PixKeyType | null {
   if (!/^[\d\s().\-/]+$/.test(key)) return null;
   const digits = onlyDigits(key);
   if (digits.length === 14) return "cnpj";
-  if (digits.length === 11) return isValidCpf(digits) ? "cpf" : "phone";
+  if (digits.length === 11) {
+    // Se formatado explicitamente como telefone Ex: (14) 99836-4338 ou 14 99836-4338
+    if (/^\(\d{2}\)/.test(key) || /^\d{2}\s+9?\d{4}[-\s]\d{4}$/.test(key)) return "phone";
+    // Se formatado explicitamente com máscara de CPF Ex: 123.456.789-00
+    if (/^\d{3}\.\d{3}\.\d{3}-\d{2}$/.test(key)) return isValidCpf(digits) ? "cpf" : null;
+    return isValidCpf(digits) ? "cpf" : "phone";
+  }
   if (digits.length === 10) return "phone";
   if ((digits.length === 12 || digits.length === 13) && digits.startsWith("55")) return "phone";
   return null;
@@ -94,8 +100,10 @@ function normalizeText(text: string, maxLen: number): string {
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/[^a-zA-Z0-9 ]/g, "")
+    .replace(/\s+/g, " ")
     .trim()
     .slice(0, maxLen)
+    .trim()
     .toUpperCase();
 }
 
@@ -142,12 +150,15 @@ export function generatePixPayload(options: GeneratePixPayloadOptions): string {
   const merchantName = normalizeText(options.merchantName || "TELTECH", 25) || "TELTECH";
   const merchantCity = normalizeText(options.merchantCity || "SAO PAULO", 15) || "SAO PAULO";
 
-  // Limpa txId para caracteres alfanuméricos válidos
-  let txId = (options.txId || "***").replace(/[^a-zA-Z0-9]/g, "").slice(0, 25);
+  // Em QR Code estático padrão BACEN, o txId universal aceito por todos os bancos é "***"
+  const rawTxId = options.txId?.trim();
+  let txId = !rawTxId || rawTxId === "***"
+    ? "***"
+    : rawTxId.replace(/[^a-zA-Z0-9]/g, "").toUpperCase().slice(0, 25);
   if (!txId) txId = "***";
 
-  // Subtags do Campo 26 (Merchant Account Information)
-  const mai00 = formatTLV("00", "BR.GOV.BCB.PIX");
+  // Subtags do Campo 26 (Merchant Account Information) - GUI oficial do BACEN em minúsculas
+  const mai00 = formatTLV("00", "br.gov.bcb.pix");
   const mai01 = formatTLV("01", key);
   const tag26 = formatTLV("26", `${mai00}${mai01}`);
 

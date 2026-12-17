@@ -417,6 +417,8 @@ export const clientsTable = pgTable("clients", {
   notes: text("notes"),
   // Vínculo com Projeto (produto/sistema contratado pelo cliente)
   projectId: uuid("project_id").references(() => projectsTable.id, { onDelete: "set null" }),
+  // Responsável comercial pelo cliente
+  responsibleUserId: uuid("responsible_user_id").references(() => usersTable.id, { onDelete: "set null" }),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
@@ -583,6 +585,7 @@ export const financialAccountsTable = pgTable("financial_accounts", {
   color: text("color").notNull().default("#7C5AC2"),
   initialBalance: integer("initial_balance").notNull().default(0), // em centavos
   currentBalance: integer("current_balance").notNull().default(0), // em centavos
+  isDefault: boolean("is_default").notNull().default(false),
   isActive: boolean("is_active").notNull().default(true),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
@@ -661,10 +664,15 @@ export const financialTransactionsTable = pgTable("financial_transactions", {
   paymentMethod: paymentMethodEnum("payment_method"),
   receiptUrl: text("receipt_url"), // URL do comprovante (via upload existente)
   accountId: uuid("account_id").references(() => financialAccountsTable.id, { onDelete: "set null" }),
+  paymentNotes: text("payment_notes"), // Observação da baixa ou estorno
+  originalAmount: integer("original_amount"), // Valor original antes de baixa parcial (centavos)
+  parentTransactionId: uuid("parent_transaction_id"), // Lançamento pai (saldo restante de baixa parcial)
 
-  // Cost categorization & Partner attribution
-  costType: text("cost_type").notNull().default("fixed_operating"), // 'direct_cogs' | 'fixed_operating' | 'partner_withdrawal' | 'tax' | 'investment'
+  // Cost categorization, Supplier & Partner attribution
+  // Nullable: receitas (inflow) NÃO possuem tipo de custo de despesa
+  costType: text("cost_type"), // 'direct_cogs' | 'fixed_operating' | 'marketing' | 'partner_withdrawal' | 'tax' | 'investment' | null
   partnerId: uuid("partner_id").references(() => usersTable.id, { onDelete: "set null" }),
+  supplierName: text("supplier_name"), // Fornecedor da despesa (ex.: Hostinger, AWS)
 
   // Governance & Approvals
   approvalStatus: text("approval_status").notNull().default("approved"), // 'not_required' | 'pending_approval' | 'approved' | 'rejected'
@@ -697,6 +705,11 @@ export const financialTransactionsTable = pgTable("financial_transactions", {
 
   // Vínculo com membro de equipe / colaborador
   teamMemberId: uuid("team_member_id").references(() => teamMembersTable.id, { onDelete: "set null" }),
+
+  // Soft delete (nunca apagar fisicamente lançamentos financeiros)
+  deletedAt: timestamp("deleted_at"),
+  deletedBy: uuid("deleted_by").references(() => usersTable.id, { onDelete: "set null" }),
+  deletionReason: text("deletion_reason"),
 
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
@@ -738,12 +751,69 @@ export const financialAuditLogsTable = pgTable("financial_audit_logs", {
   workspaceId: uuid("workspace_id").notNull().references(() => workspacesTable.id, { onDelete: "cascade" }),
   transactionId: uuid("transaction_id").references(() => financialTransactionsTable.id, { onDelete: "set null" }),
   userId: uuid("user_id").references(() => usersTable.id, { onDelete: "set null" }),
-  action: text("action").notNull(), // 'created' | 'updated' | 'status_changed' | 'approved' | 'rejected' | 'deleted'
-  details: text("details"), // JSON com diff ou descrição
+  actorType: text("actor_type").notNull().default("ui"), // 'ui' | 'mcp' | 'webhook' | 'system'
+  actorLabel: text("actor_label"), // ex.: 'muse' | 'tarcisio' | 'lucas'
+  toolName: text("tool_name"), // ferramenta MCP ou rota REST
+  entityType: text("entity_type").notNull().default("transaction"),
+  entityId: uuid("entity_id"),
+  action: text("action").notNull(), // 'created' | 'updated' | 'settled' | 'reverted' | 'approved' | 'rejected' | 'deleted' | 'restored' | ...
+  details: text("details"), // JSON com diff ou descrição (legado/compatibilidade)
+  paramsJson: jsonb("params_json").$type<Record<string, unknown> | null>(),
+  beforeJson: jsonb("before_json").$type<Record<string, unknown> | null>(),
+  afterJson: jsonb("after_json").$type<Record<string, unknown> | null>(),
+  idempotencyKey: text("idempotency_key"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
 export type FinancialAuditLog = typeof financialAuditLogsTable.$inferSelect;
+
+// ─── Strategic Goals & Product Pricing Plan (6M) ─────────────────────────────
+
+export const financialStrategicPlansTable = pgTable("financial_strategic_plans", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  workspaceId: uuid("workspace_id").notNull().references(() => workspacesTable.id, { onDelete: "cascade" }).unique(),
+  version: integer("version").notNull().default(2),
+  pricing: jsonb("pricing").$type<Record<string, number>>().notNull(),
+  months: jsonb("months").$type<Array<Record<string, unknown>>>().notNull(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+export type FinancialStrategicPlan = typeof financialStrategicPlansTable.$inferSelect;
+
+// ─── MCP API Keys & Idempotency ──────────────────────────────────────────────
+
+export const mcpApiKeysTable = pgTable("mcp_api_keys", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  workspaceId: uuid("workspace_id").notNull().references(() => workspacesTable.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  actorLabel: text("actor_label").notNull().default("muse"),
+  userId: uuid("user_id").references(() => usersTable.id, { onDelete: "set null" }),
+  keyPrefix: text("key_prefix").notNull(),
+  keyHash: text("key_hash").notNull().unique(),
+  scopes: jsonb("scopes").$type<string[]>().notNull().default(["financeiro:ler"]),
+  isActive: boolean("is_active").notNull().default(true),
+  lastUsedAt: timestamp("last_used_at"),
+  expiresAt: timestamp("expires_at"),
+  createdBy: uuid("created_by").references(() => usersTable.id, { onDelete: "set null" }),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  revokedAt: timestamp("revoked_at"),
+});
+
+export type McpApiKey = typeof mcpApiKeysTable.$inferSelect;
+
+export const mcpIdempotencyKeysTable = pgTable("mcp_idempotency_keys", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  workspaceId: uuid("workspace_id").notNull().references(() => workspacesTable.id, { onDelete: "cascade" }),
+  toolName: text("tool_name").notNull(),
+  idempotencyKey: text("idempotency_key").notNull(),
+  requestHash: text("request_hash").notNull(),
+  responseJson: jsonb("response_json").$type<Record<string, unknown>>().notNull(),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+}, (table) => [
+  uniqueIndex("mcp_idempotency_ws_tool_key_uq").on(table.workspaceId, table.toolName, table.idempotencyKey),
+]);
+
+export type McpIdempotencyKey = typeof mcpIdempotencyKeysTable.$inferSelect;
 
 // IDs externos são separados dos UUIDs internos. Mantemos o vínculo mesmo se
 // alguém apagar o registro interno, para rejeitar recriação acidental em retries.

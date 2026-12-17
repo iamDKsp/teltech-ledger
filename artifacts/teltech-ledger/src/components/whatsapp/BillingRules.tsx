@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
-import { BellRing, CalendarClock, CheckCheck, CircleAlert, Clock3, Flame, QrCode, ShieldCheck, Sparkles, WalletCards } from "lucide-react";
+import { BellRing, CalendarClock, Check, CheckCheck, CircleAlert, Clock3, Copy, Flame, QrCode, ShieldCheck, Sparkles, WalletCards } from "lucide-react";
 import { API } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { PixKeyTypeSetting, WhatsAppSettings } from "./types";
-import { Badge, Card, Field, NumberInput, Segmented, SelectInput, SubHeading, TextInput, ToggleRow } from "./ui";
+import { Badge, Btn, Card, Field, NumberInput, Segmented, SelectInput, SubHeading, TextInput, ToggleRow } from "./ui";
 
 type Patch = (patch: Partial<WhatsAppSettings>) => void;
 
@@ -34,7 +34,8 @@ function TimelineStep({ active, title, subtitle, icon, tone }: { active: boolean
 }
 
 export function BillingRules({ settings, onChange }: { settings: WhatsAppSettings; onChange: Patch }) {
-  const [detected, setDetected] = useState<{ type: string | null; label: string | null } | null>(null);
+  const [detected, setDetected] = useState<{ type: string | null; label: string | null; normalizedKey?: string | null; code?: string | null } | null>(null);
+  const [copiedPixCode, setCopiedPixCode] = useState(false);
 
   useEffect(() => {
     const key = settings.pixKey.trim();
@@ -43,12 +44,24 @@ export function BillingRules({ settings, onChange }: { settings: WhatsAppSetting
       return;
     }
     const timer = window.setTimeout(() => {
-      API.post<{ type: string | null; label: string | null }>("/whatsapp/pix/detect", { key })
+      API.post<{ type: string | null; label: string | null; normalizedKey?: string | null; code?: string | null }>("/whatsapp/pix/detect", {
+        key,
+        keyType: settings.pixKeyType,
+        merchantName: settings.pixMerchantName || settings.companyName || "Teltech",
+        merchantCity: settings.pixMerchantCity || "SAO PAULO",
+      })
         .then(setDetected)
         .catch(() => setDetected(null));
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [settings.pixKey]);
+  }, [settings.pixKey, settings.pixKeyType, settings.pixMerchantName, settings.pixMerchantCity, settings.companyName]);
+
+  const handleCopyStaticPix = () => {
+    if (!detected?.code) return;
+    navigator.clipboard.writeText(detected.code);
+    setCopiedPixCode(true);
+    window.setTimeout(() => setCopiedPixCode(false), 2500);
+  };
 
   const number = (value: string) => (value === "" ? Number.NaN : Number(value));
   const hour = Number.isFinite(settings.dailySendHour) ? `${String(settings.dailySendHour).padStart(2, "0")}:00` : "--:--";
@@ -172,27 +185,48 @@ export function BillingRules({ settings, onChange }: { settings: WhatsAppSetting
             </Field>
           </div>
 
+          {keyFilled && detected?.code && (
+            <div className="rounded-xl border border-primary/30 bg-primary/5 p-3.5">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <QrCode size={15} className="text-primary" />
+                  <span className="text-xs font-semibold text-foreground">Pix Copia e Cola da sua chave (Padrão Banco Central)</span>
+                </div>
+                <Btn
+                  size="sm"
+                  variant={copiedPixCode ? "primary" : "secondary"}
+                  icon={copiedPixCode ? <Check size={13} /> : <Copy size={13} />}
+                  onClick={handleCopyStaticPix}
+                >
+                  {copiedPixCode ? "Código Pix Copiado!" : "Copiar Pix Copia e Cola"}
+                </Btn>
+              </div>
+              <p className="select-all break-all rounded-lg border border-border bg-background/80 px-3 py-2 font-mono text-[11px] text-muted-foreground">
+                {detected.code}
+              </p>
+            </div>
+          )}
+
           <div>
-            <SubHeading hint="Define como o Pix chega no WhatsApp do cliente. Teste na aba “Teste de envio” antes de ativar o botão nativo.">Como enviar o Pix</SubHeading>
+            <SubHeading hint="Define como o Pix chega no WhatsApp do cliente.">Como enviar o Pix</SubHeading>
             <Segmented<WhatsAppSettings["pixDeliveryMode"]>
               value={settings.pixDeliveryMode}
               onChange={(value) => onChange({ pixDeliveryMode: value })}
               options={[
                 {
+                  value: "native",
+                  icon: <Sparkles size={15} />,
+                  label: "Botão de Pix do WhatsApp + Copia e Cola",
+                  badge: <Badge tone="success"><ShieldCheck size={11} /> recomendado</Badge>,
+                  description: "Envia o botão interativo de Pix dentro da conversa no WhatsApp junto com o código Pix Copia e Cola pronto para copiar.",
+                  tip: "Garante que tanto o botão interativo quanto o código Copia e Cola cheguem ao WhatsApp do cliente.",
+                },
+                {
                   value: "text",
                   icon: <QrCode size={15} />,
                   label: "Texto + Copia e Cola",
-                  badge: <Badge tone="success"><ShieldCheck size={11} /> recomendado</Badge>,
-                  description: "Envia a chave e, logo depois, uma mensagem só com o código Pix, fácil de copiar com um toque.",
+                  description: "Envia a chave e, logo depois, uma mensagem só com o código Pix Copia e Cola, fácil de copiar com um toque.",
                   tip: "Funciona em qualquer celular e com qualquer número de WhatsApp.",
-                },
-                {
-                  value: "native",
-                  icon: <Sparkles size={15} />,
-                  label: "Botão de Pix do WhatsApp",
-                  badge: <Badge tone="warning">experimental</Badge>,
-                  description: "Mostra o botão exclusivo de Pix dentro da conversa. Se não puder ser entregue, volta sozinho para texto + Copia e Cola.",
-                  tip: "Recurso nativo e não oficial do WhatsApp: pode não aparecer em todos os aparelhos. Use “Teste de envio” no seu celular para conferir antes de ativar.",
                 },
               ]}
             />

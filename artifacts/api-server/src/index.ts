@@ -4,6 +4,7 @@ import { seedUsers } from "./seed";
 import { startWhatsAppAutomation, stopWhatsAppAutomation } from "./services/whatsapp-automation";
 import { startSalesBillingScheduler, stopSalesBillingScheduler } from "./services/sales-billing";
 import { ensurePushNotificationSchema } from "./services/push-notification";
+import { ensureFinanceAndMcpSchema } from "./services/finance-schema";
 
 const rawPort = process.env["PORT"] || "5000";
 const port = Number(rawPort);
@@ -25,6 +26,13 @@ app.listen(port, async (err) => {
     await ensurePushNotificationSchema();
   } catch (e) {
     logger.error({ err: e }, "Push notification schema check failed");
+  }
+
+  // Ensure Finance Hardening & MCP schema exists
+  try {
+    await ensureFinanceAndMcpSchema();
+  } catch (e) {
+    logger.error({ err: e }, "Finance & MCP schema check failed");
   }
 
   // Seed preset users on startup

@@ -13,25 +13,53 @@ import {
   financialBudgetsTable,
   financialAuditLogsTable,
   financialSettingsTable,
+  financialStrategicPlansTable,
+  mcpApiKeysTable,
   whatsappMessagesTable,
   clientSalesTable,
   saleItemsTable,
   saleModulesTable,
+  saasModulesTable,
   teamCommissionsTable,
   tasksTable,
   workspacesTable,
 } from "@workspace/db";
-import { eq, and, or, lt, desc, sql, inArray, isNotNull } from "drizzle-orm";
+import { eq, and, or, lt, desc, sql, inArray, isNotNull, isNull } from "drizzle-orm";
 import { requireAuth, type AuthenticatedRequest } from "../middlewares/auth";
 import {
   enqueueExpenseAlert,
   enqueueMovementAlert,
   enqueuePaymentReceipt,
   enqueueWithdrawalAlert,
+  triggerImmediateWorker,
 } from "../services/whatsapp-automation";
 import { normalizeWhatsAppPhone } from "../services/whatsapp-session";
 import { syncAllSubscriptions } from "../services/sales-billing";
-import { randomUUID } from "node:crypto";
+import {
+  FinanceDomainError,
+  computeOverdueInfo,
+  formatDateISO,
+  normalizeCostTypeToDb,
+  normalizePaymentMethodToDb,
+  parseIsoDateToNoonUtc,
+  todaySaoPauloISO,
+} from "../services/finance-format";
+import {
+  getMonthlyDre,
+  getProductProfitability,
+  getStrategicPlan,
+  reconcileOrphanTransactions,
+  recordFinanceAudit,
+  resolveDefaultAccountId,
+  restoreTransaction,
+  revertTransactionSettlement,
+  runFinancialDiagnostics,
+  saveStrategicPlan,
+  settleTransaction,
+  softDeleteTransaction,
+  type AuditActor,
+} from "../services/finance-domain";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 const router: IRouter = Router();
 
@@ -93,9 +121,32 @@ export async function getUserInfo(req: Request, wsId?: string | null): Promise<{
 }
 
 function computeStatus(tx: { status: string; dueDate: Date }): string {
-  if (tx.status !== "pending") return tx.status;
-  if (new Date(tx.dueDate) < new Date()) return "overdue";
-  return "pending";
+  return computeOverdueInfo(tx).computedStatus;
+}
+
+function buildUiActor(req: Request, userInfo: { userId: string; role: string } | null, toolName?: string): AuditActor {
+  const email = (req as AuthenticatedRequest).user?.email;
+  const label = email ? email.split("@")[0] : "usuario";
+  return {
+    actorType: "ui",
+    actorLabel: label,
+    userId: userInfo?.userId ?? null,
+    toolName: toolName ?? `${req.method} ${req.path}`,
+  };
+}
+
+function sendDomainError(res: Response, err: unknown): void {
+  if (err instanceof FinanceDomainError) {
+    res.status(err.httpStatus).json({
+      error: err.message,
+      message: err.message,
+      ...err.toStructuredError(),
+    });
+    return;
+  }
+  console.error(err);
+  const msg = err instanceof Error ? err.message : "Internal server error";
+  res.status(500).json({ error: msg, message: msg });
 }
 
 function addMonthsClamped(date: Date, months: number): Date {
@@ -161,7 +212,7 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
     try { await syncAllSubscriptions(workspaceId); } catch (e) { /* non-blocking */ }
 
     const [transactions, accounts, categories, settingsList, budgets, users, clients, projects, saleItems, sales, saleModules] = await Promise.all([
-      db.select().from(financialTransactionsTable).where(eq(financialTransactionsTable.workspaceId, workspaceId)),
+      db.select().from(financialTransactionsTable).where(and(eq(financialTransactionsTable.workspaceId, workspaceId), isNull(financialTransactionsTable.deletedAt))),
       db.select().from(financialAccountsTable).where(and(eq(financialAccountsTable.workspaceId, workspaceId), eq(financialAccountsTable.isActive, true))),
       db.select().from(financialCategoriesTable).where(eq(financialCategoriesTable.workspaceId, workspaceId)),
       db.select().from(financialSettingsTable).where(eq(financialSettingsTable.workspaceId, workspaceId)).limit(1),
@@ -186,7 +237,7 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
     const monthInflowPending = monthTxs.filter(t => t.type === "inflow" && t.status === "pending").reduce((s, t) => s + t.amount, 0);
     const monthOutflow = monthTxs.filter(t => t.type === "outflow" && t.status === "paid").reduce((s, t) => s + t.amount, 0);
     const monthOutflowPending = monthTxs.filter(t => t.type === "outflow" && t.status === "pending").reduce((s, t) => s + t.amount, 0);
-    const monthBalance = monthInflow - monthOutflow;
+    const monthGrossBalance = monthInflow - monthOutflow;
 
     // ── Contracted MRR: Soma real de todas as mensalidades recorrentes contratadas de clientes ativos
     const activeClientIds = new Set(clients.filter(c => c.status === "active").map(c => c.id));
@@ -241,11 +292,32 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
 
     const cashRealizedBalance = cashRealizedInflow - cashRealizedOutflow;
 
-    // ── Overdue: pending transactions with dueDate < now
-    const overdueAmount = transactions
-      .filter(t => t.status === "pending" && new Date(t.dueDate) < now)
-      .reduce((s, t) => s + t.amount, 0);
-    const overdueCount = transactions.filter(t => t.status === "pending" && new Date(t.dueDate) < now).length;
+    // ── Time markers (America/Sao_Paulo calendar day for zero Cockpit vs Central 360 drift)
+    const todayISO = todaySaoPauloISO(now);
+
+    // ── Overdue RECEIVABLES ONLY (type === "inflow", strictly dueDate < todayISO)
+    const overdueInflowTxs = transactions.filter(t => {
+      if (t.type !== "inflow" || t.status !== "pending") return false;
+      const due = formatDateISO(t.dueDate);
+      return Boolean(due && due < todayISO);
+    });
+    const overdueAmount = overdueInflowTxs.reduce((s, t) => s + t.amount, 0);
+    const overdueCount = overdueInflowTxs.length;
+
+    // ── Overdue PAYABLES (tracked separately, never mixed with receivables!)
+    const overdueOutflowTxs = transactions.filter(t => {
+      if (t.type !== "outflow" || t.status !== "pending") return false;
+      const due = formatDateISO(t.dueDate);
+      return Boolean(due && due < todayISO);
+    });
+    const overduePayablesAmount = overdueOutflowTxs.reduce((s, t) => s + t.amount, 0);
+    const overduePayablesCount = overdueOutflowTxs.length;
+
+    // ── Orphan Account ("Conta Geral") count
+    const activeAccountIds = new Set(accounts.map(a => a.id));
+    const orphanTxs = transactions.filter(t => t.status !== "cancelled" && (!t.accountId || !activeAccountIds.has(t.accountId)));
+    const orphanAccountTransactionsCount = orphanTxs.length;
+    const orphanAccountPaidCount = orphanTxs.filter(t => t.status === "paid").length;
 
     // ── Total Cash in Bank Accounts
     const totalCash = accounts.reduce((acc, a) => acc + a.currentBalance, 0);
@@ -253,8 +325,10 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
     // ── Emergency Reserve
     const isBelowReserve = totalCash < settings.emergencyReserveTarget;
 
-    // ── Tax Provision for the month
+    // ── Tax Provision for the month (DAS) & Net Result subtracting DAS
     const taxProvision = Math.round((monthInflow * settings.taxRatePercent) / 10000);
+    const monthNetProfit = monthInflow - taxProvision - monthOutflow;
+    const monthBalance = monthNetProfit;
 
     // ── Burn Rate & Runway Calculation (based on last 3 months paid outflows)
     const threeMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 3, 1);
@@ -263,9 +337,7 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
     const burnRate = Math.round(pastTotalOutflow / 3) || monthOutflow || 0;
     const runwayMonths = burnRate > 0 ? Number((totalCash / burnRate).toFixed(1)) : null;
 
-    // ── Time markers for daily & overdue boundaries
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+    const todayNoonMs = Date.parse(`${todayISO}T12:00:00Z`);
 
     // ── Pending Approvals Count & List
     const pendingApprovals = transactions.filter(t => t.approvalStatus === "pending_approval");
@@ -282,20 +354,18 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
       }))
       .slice(0, 20);
 
-    // ── Overdue Inflows (customers to charge)
-    const overdueInflowsList = transactions
-      .filter(t => t.type === "inflow" && t.status === "pending" && new Date(t.dueDate) < todayStart)
+    // ── Overdue Inflows (customers to charge) — exact same source as overdueAmount/overdueCount
+    const overdueInflowsList = overdueInflowTxs
       .sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime())
       .map(t => {
         const client = clients.find(c => c.id === t.clientId);
-        const dueTime = new Date(t.dueDate).getTime();
-        const daysOverdue = Math.max(1, Math.floor((todayStart.getTime() - dueTime) / (1000 * 60 * 60 * 24)));
+        const { dias_atraso } = computeOverdueInfo(t, todayISO);
         return {
           id: t.id,
           description: t.description,
           amount: t.amount,
           dueDate: t.dueDate,
-          daysOverdue,
+          daysOverdue: dias_atraso,
           clientId: t.clientId,
           clientName: client?.name ?? "Cliente Teltech",
           clientPhone: client?.phone ?? null,
@@ -311,7 +381,7 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
 
     // ── Today Due Inflows
     const todayDueInflowsList = transactions
-      .filter(t => t.type === "inflow" && t.status === "pending" && new Date(t.dueDate) >= todayStart && new Date(t.dueDate) <= todayEnd)
+      .filter(t => t.type === "inflow" && t.status === "pending" && formatDateISO(t.dueDate) === todayISO)
       .sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime())
       .map(t => {
         const client = clients.find(c => c.id === t.clientId);
@@ -335,13 +405,17 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
 
     // ── Upcoming Inflows (today and future pending receivables)
     const upcomingInflowsList = transactions
-      .filter(t => t.type === "inflow" && t.status === "pending" && new Date(t.dueDate) >= todayStart)
+      .filter(t => {
+        if (t.type !== "inflow" || t.status !== "pending") return false;
+        const due = formatDateISO(t.dueDate);
+        return Boolean(due && due >= todayISO);
+      })
       .sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime())
       .map(t => {
         const client = clients.find(c => c.id === t.clientId);
-        const dueTime = new Date(t.dueDate).getTime();
-        const isToday = dueTime >= todayStart.getTime() && dueTime <= todayEnd.getTime();
-        const diffDays = Math.ceil((dueTime - todayStart.getTime()) / (1000 * 60 * 60 * 24));
+        const dueISO = formatDateISO(t.dueDate) ?? todayISO;
+        const isToday = dueISO === todayISO;
+        const diffDays = Math.round((Date.parse(`${dueISO}T12:00:00Z`) - todayNoonMs) / (1000 * 60 * 60 * 24));
         return {
           id: t.id,
           description: t.description,
@@ -363,8 +437,7 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
       .slice(0, 50);
 
     // ── Overdue Outflows (bills overdue)
-    const overdueOutflowsList = transactions
-      .filter(t => t.type === "outflow" && t.status === "pending" && new Date(t.dueDate) < todayStart)
+    const overdueOutflowsList = overdueOutflowTxs
       .sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime())
       .map(t => ({
         id: t.id,
@@ -372,12 +445,13 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
         amount: t.amount,
         dueDate: t.dueDate,
         costType: t.costType,
+        supplierName: t.supplierName,
       }))
       .slice(0, 30);
 
     // ── Today Due Outflows
     const todayDueOutflowsList = transactions
-      .filter(t => t.type === "outflow" && t.status === "pending" && new Date(t.dueDate) >= todayStart && new Date(t.dueDate) <= todayEnd)
+      .filter(t => t.type === "outflow" && t.status === "pending" && formatDateISO(t.dueDate) === todayISO)
       .sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime())
       .map(t => ({
         id: t.id,
@@ -385,12 +459,17 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
         amount: t.amount,
         dueDate: t.dueDate,
         costType: t.costType,
+        supplierName: t.supplierName,
       }))
       .slice(0, 30);
 
     // ── Upcoming Outflows (future bills)
     const upcomingOutflowsList = transactions
-      .filter(t => t.type === "outflow" && t.status === "pending" && new Date(t.dueDate) > todayEnd)
+      .filter(t => {
+        if (t.type !== "outflow" || t.status !== "pending") return false;
+        const due = formatDateISO(t.dueDate);
+        return Boolean(due && due > todayISO);
+      })
       .sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime())
       .map(t => ({
         id: t.id,
@@ -398,6 +477,7 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
         amount: t.amount,
         dueDate: t.dueDate,
         costType: t.costType,
+        supplierName: t.supplierName,
       }))
       .slice(0, 30);
 
@@ -679,9 +759,13 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
         contractedReceivable,
         monthInflow, monthInflowPending,
         monthOutflow, monthOutflowPending,
+        monthGrossBalance,
+        monthNetProfit,
         monthBalance,
         cashRealizedInflow, cashRealizedOutflow, cashRealizedBalance,
         overdueAmount, overdueCount,
+        overduePayablesAmount, overduePayablesCount,
+        orphanAccountTransactionsCount, orphanAccountPaidCount,
         totalCash,
         emergencyReserveTarget: settings.emergencyReserveTarget,
         isBelowReserve,
@@ -721,13 +805,29 @@ router.get("/accounts", requireAuth, async (req: Request, res: Response) => {
     const workspaceId = await getWorkspaceId(req);
     if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
 
-    const accounts = await db
-      .select()
-      .from(financialAccountsTable)
-      .where(and(eq(financialAccountsTable.workspaceId, workspaceId), eq(financialAccountsTable.isActive, true)))
-      .orderBy(financialAccountsTable.name);
+    const [accounts, orphanRows] = await Promise.all([
+      db
+        .select()
+        .from(financialAccountsTable)
+        .where(and(eq(financialAccountsTable.workspaceId, workspaceId), eq(financialAccountsTable.isActive, true)))
+        .orderBy(desc(financialAccountsTable.isDefault), financialAccountsTable.name),
+      db
+        .select({ status: financialTransactionsTable.status, amount: financialTransactionsTable.amount, type: financialTransactionsTable.type })
+        .from(financialTransactionsTable)
+        .where(and(
+          eq(financialTransactionsTable.workspaceId, workspaceId),
+          isNull(financialTransactionsTable.accountId),
+          isNull(financialTransactionsTable.deletedAt),
+        )),
+    ]);
 
-    res.json({ accounts });
+    const orphanSummary = {
+      totalCount: orphanRows.length,
+      paidCount: orphanRows.filter((r) => r.status === "paid").length,
+      pendingCount: orphanRows.filter((r) => r.status === "pending").length,
+    };
+
+    res.json({ accounts, orphanSummary });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Internal server error" });
@@ -738,22 +838,51 @@ router.post("/accounts", requireAuth, async (req: Request, res: Response) => {
   try {
     const workspaceId = await getWorkspaceId(req);
     if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
 
-    const { name, type, color, initialBalance } = req.body;
+    const { name, type, color, initialBalance, isDefault } = req.body;
     if (!name) { res.status(400).json({ error: "name is required" }); return; }
 
     const bal = initialBalance ?? 0;
-    const [account] = await db
-      .insert(financialAccountsTable)
-      .values({
+    const account = await db.transaction(async (tx) => {
+      const existing = await tx
+        .select({ id: financialAccountsTable.id })
+        .from(financialAccountsTable)
+        .where(and(eq(financialAccountsTable.workspaceId, workspaceId), eq(financialAccountsTable.isActive, true)))
+        .limit(1);
+
+      const shouldBeDefault = Boolean(isDefault) || existing.length === 0;
+      if (shouldBeDefault) {
+        await tx
+          .update(financialAccountsTable)
+          .set({ isDefault: false, updatedAt: new Date() })
+          .where(eq(financialAccountsTable.workspaceId, workspaceId));
+      }
+
+      const [created] = await tx
+        .insert(financialAccountsTable)
+        .values({
+          workspaceId,
+          name,
+          type: type ?? "checking",
+          color: color ?? "#7C5AC2",
+          initialBalance: bal,
+          currentBalance: bal,
+          isDefault: shouldBeDefault,
+        })
+        .returning();
+
+      await recordFinanceAudit(tx, {
         workspaceId,
-        name,
-        type: type ?? "checking",
-        color: color ?? "#7C5AC2",
-        initialBalance: bal,
-        currentBalance: bal,
-      })
-      .returning();
+        actor: buildUiActor(req, userInfo, "POST /finance/accounts"),
+        action: "created",
+        entityType: "account",
+        entityId: created.id,
+        afterJson: created as unknown as Record<string, unknown>,
+      });
+
+      return created;
+    });
 
     res.status(201).json({ account });
   } catch (err) {
@@ -766,25 +895,81 @@ router.put("/accounts/:id", requireAuth, async (req: Request, res: Response) => 
   try {
     const workspaceId = await getWorkspaceId(req);
     if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
     const id = req.params.id as string;
 
-    const { name, type, color } = req.body;
-    const [account] = await db
-      .update(financialAccountsTable)
-      .set({
-        ...(name ? { name } : {}),
-        ...(type ? { type } : {}),
-        ...(color ? { color } : {}),
-        updatedAt: new Date(),
-      })
-      .where(and(eq(financialAccountsTable.id, id), eq(financialAccountsTable.workspaceId, workspaceId)))
-      .returning();
+    const { name, type, color, isDefault, initialBalance } = req.body;
+    const account = await db.transaction(async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(financialAccountsTable)
+        .where(and(eq(financialAccountsTable.id, id), eq(financialAccountsTable.workspaceId, workspaceId)))
+        .limit(1);
+      if (!existing) return null;
+
+      if (isDefault === true) {
+        await tx
+          .update(financialAccountsTable)
+          .set({ isDefault: false, updatedAt: new Date() })
+          .where(eq(financialAccountsTable.workspaceId, workspaceId));
+      }
+
+      const patch: Record<string, unknown> = { updatedAt: new Date() };
+      if (name) patch.name = name;
+      if (type) patch.type = type;
+      if (color) patch.color = color;
+      if (isDefault !== undefined) patch.isDefault = Boolean(isDefault);
+      if (typeof initialBalance === "number" && Number.isFinite(initialBalance)) {
+        const diff = Math.round(initialBalance) - existing.initialBalance;
+        patch.initialBalance = Math.round(initialBalance);
+        patch.currentBalance = existing.currentBalance + diff;
+      }
+
+      const [updated] = await tx
+        .update(financialAccountsTable)
+        .set(patch)
+        .where(and(eq(financialAccountsTable.id, id), eq(financialAccountsTable.workspaceId, workspaceId)))
+        .returning();
+
+      await recordFinanceAudit(tx, {
+        workspaceId,
+        actor: buildUiActor(req, userInfo, "PUT /finance/accounts/:id"),
+        action: "updated",
+        entityType: "account",
+        entityId: updated.id,
+        beforeJson: existing as unknown as Record<string, unknown>,
+        afterJson: updated as unknown as Record<string, unknown>,
+      });
+
+      return updated;
+    });
 
     if (!account) { res.status(404).json({ error: "Account not found" }); return; }
     res.json({ account });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+router.post("/accounts/:id/reconcile-orphans", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
+    const id = req.params.id as string;
+    const recalculateBalance = req.body?.recalculateBalance !== false;
+
+    const result = await reconcileOrphanTransactions({
+      workspaceId,
+      targetAccountId: id,
+      recalculateBalance,
+      actor: buildUiActor(req, userInfo, "POST /finance/accounts/:id/reconcile-orphans"),
+    });
+
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    sendDomainError(res, err);
   }
 });
 
@@ -798,7 +983,7 @@ router.delete("/accounts/:id", requireAuth, async (req: Request, res: Response) 
     const [txCount] = await db
       .select({ count: sql<number>`count(*)::int` })
       .from(financialTransactionsTable)
-      .where(eq(financialTransactionsTable.accountId, id));
+      .where(and(eq(financialTransactionsTable.accountId, id), isNull(financialTransactionsTable.deletedAt)));
 
     if (txCount && txCount.count > 0) {
       // Se possui lançamentos, NUNCA exclui fisicamente para manter o histórico e a auditoria
@@ -917,7 +1102,7 @@ router.post("/clients", requireAuth, async (req: Request, res: Response) => {
     const workspaceId = await getWorkspaceId(req);
     if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
 
-    const { name, document, email, phone, notes, whatsappOptIn, projectId } = req.body;
+    const { name, document, email, phone, notes, whatsappOptIn, projectId, responsibleUserId } = req.body;
     if (!name) { res.status(400).json({ error: "name is required" }); return; }
     if (whatsappOptIn !== undefined && typeof whatsappOptIn !== "boolean") {
       res.status(400).json({ error: "whatsappOptIn must be a boolean" }); return;
@@ -930,6 +1115,7 @@ router.post("/clients", requireAuth, async (req: Request, res: Response) => {
         whatsappOptIn: whatsappOptIn === true,
         whatsappOptInAt: whatsappOptIn === true ? new Date() : null,
         projectId: projectId || null,
+        responsibleUserId: responsibleUserId || null,
       })
       .returning();
 
@@ -946,7 +1132,7 @@ router.put("/clients/:id", requireAuth, async (req: Request, res: Response) => {
     if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
     const id = req.params.id as string;
 
-    const { name, document, email, phone, notes, status, whatsappOptIn, projectId } = req.body;
+    const { name, document, email, phone, notes, status, whatsappOptIn, projectId, responsibleUserId } = req.body;
     if (whatsappOptIn !== undefined && typeof whatsappOptIn !== "boolean") {
       res.status(400).json({ error: "whatsappOptIn must be a boolean" }); return;
     }
@@ -972,6 +1158,7 @@ router.put("/clients/:id", requireAuth, async (req: Request, res: Response) => {
       .set({
         name, document, email, phone, notes, status,
         projectId: projectId ?? undefined,
+        ...(responsibleUserId !== undefined ? { responsibleUserId: responsibleUserId || null } : {}),
         ...optInUpdate,
         updatedAt: new Date(),
       })
@@ -1004,7 +1191,7 @@ router.delete("/clients/:id", requireAuth, async (req: Request, res: Response) =
     const [txCount] = await db
       .select({ count: sql<number>`count(*)::int` })
       .from(financialTransactionsTable)
-      .where(and(eq(financialTransactionsTable.clientId, id), eq(financialTransactionsTable.workspaceId, workspaceId)));
+      .where(and(eq(financialTransactionsTable.clientId, id), eq(financialTransactionsTable.workspaceId, workspaceId), isNull(financialTransactionsTable.deletedAt)));
 
     const hasTransactions = Boolean(txCount && txCount.count > 0);
 
@@ -1147,6 +1334,7 @@ router.get("/projects/:projectId/clients", requireAuth, async (req: Request, res
         eq(financialTransactionsTable.workspaceId, workspaceId),
         eq(financialTransactionsTable.type, "inflow"),
         eq(financialTransactionsTable.status, "pending"),
+        isNull(financialTransactionsTable.deletedAt),
         lt(financialTransactionsTable.dueDate, new Date())
       ));
 
@@ -1165,21 +1353,99 @@ router.get("/projects/:projectId/clients", requireAuth, async (req: Request, res
   }
 });
 
-// GET /finance/clients/:id/contract — contrato vigente de um cliente
+// GET /finance/clients/:id/contract — contrato vigente de um cliente (legado + vendas/assinaturas modernas)
 router.get("/clients/:id/contract", requireAuth, async (req: Request, res: Response) => {
   try {
     const workspaceId = await getWorkspaceId(req);
     if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
     const id = req.params.id as string;
 
-    const [contract] = await db
-      .select()
-      .from(clientContractsTable)
-      .where(and(eq(clientContractsTable.clientId, id), eq(clientContractsTable.workspaceId, workspaceId)))
-      .orderBy(desc(clientContractsTable.createdAt))
-      .limit(1);
+    const [[contract], sales] = await Promise.all([
+      db
+        .select()
+        .from(clientContractsTable)
+        .where(and(eq(clientContractsTable.clientId, id), eq(clientContractsTable.workspaceId, workspaceId)))
+        .orderBy(desc(clientContractsTable.createdAt))
+        .limit(1),
+      db
+        .select({
+          sale: clientSalesTable,
+          projectName: projectsTable.name,
+        })
+        .from(clientSalesTable)
+        .leftJoin(projectsTable, eq(clientSalesTable.projectId, projectsTable.id))
+        .where(and(eq(clientSalesTable.clientId, id), eq(clientSalesTable.workspaceId, workspaceId)))
+        .orderBy(desc(clientSalesTable.createdAt)),
+    ]);
 
-    res.json({ contract: contract ?? null });
+    const saleIds = sales.map((s) => s.sale.id);
+    const items = saleIds.length
+      ? await db.select().from(saleItemsTable).where(inArray(saleItemsTable.saleId, saleIds))
+      : [];
+    const mods = saleIds.length
+      ? await db
+          .select({
+            saleItemId: saleModulesTable.saleItemId,
+            price: saleModulesTable.price,
+            endDate: saleModulesTable.endDate,
+            moduleName: saasModulesTable.name,
+          })
+          .from(saleModulesTable)
+          .innerJoin(saasModulesTable, eq(saleModulesTable.moduleId, saasModulesTable.id))
+          .innerJoin(saleItemsTable, eq(saleModulesTable.saleItemId, saleItemsTable.id))
+          .where(inArray(saleItemsTable.saleId, saleIds))
+      : [];
+
+    const activeSales = sales.map(({ sale, projectName }) => {
+      const saleItemsList = items
+        .filter((i) => i.saleId === sale.id)
+        .map((item) => {
+          const itemMods = mods.filter((m) => m.saleItemId === item.id && !m.endDate);
+          const monthlyAmount =
+            item.kind === "subscription"
+              ? itemMods.length > 0
+                ? itemMods.reduce((s, m) => s + m.price, 0)
+                : (item.fixedAmount ?? 0)
+              : 0;
+          return {
+            ...item,
+            monthlyAmount,
+            modules: itemMods,
+          };
+        });
+      return {
+        ...sale,
+        projectName,
+        items: saleItemsList,
+      };
+    });
+
+    // If no legacy contract exists, synthesize a prefill view from the active subscription so the modal never opens empty!
+    let resolvedContract: any = contract ?? null;
+    if (!resolvedContract) {
+      const activeSubSale = activeSales.find((s) => s.status === "active" && s.items.some((i) => i.kind === "subscription"));
+      const activeSubItem = activeSubSale?.items.find((i) => i.kind === "subscription");
+      if (activeSubSale && activeSubItem) {
+        resolvedContract = {
+          id: activeSubItem.id,
+          source: "client_sales",
+          saleId: activeSubSale.id,
+          clientId: id,
+          projectId: activeSubSale.projectId,
+          monthlyAmount: activeSubItem.monthlyAmount,
+          billingDay: activeSubItem.billingDay,
+          billingCycleMonths: 1,
+          contractStartDate: activeSubItem.startDate,
+          contractEndDate: activeSubItem.endDate,
+          totalInstallments: null,
+          installmentsPaid: 0,
+          status: activeSubItem.status,
+          notes: activeSubSale.notes,
+        };
+      }
+    }
+
+    res.json({ contract: resolvedContract, activeSales });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Internal server error" });
@@ -1288,17 +1554,18 @@ router.post("/clients/:id/contract/generate-installments", requireAuth, async (r
       .where(eq(clientsTable.id, clientId))
       .limit(1);
 
+    const defaultAccountId = await resolveDefaultAccountId(db, workspaceId);
     const created: any[] = [];
     const now = new Date();
 
     for (let i = 0; i < months; i++) {
-      const dueDate = new Date(now.getFullYear(), now.getMonth() + i, contract.billingDay);
+      const dueDate = new Date(Date.UTC(now.getFullYear(), now.getMonth() + i, contract.billingDay, 12, 0, 0));
       // Ajusta para dia válido no mês
-      while (dueDate.getDate() !== contract.billingDay) {
-        dueDate.setDate(dueDate.getDate() - 1);
+      while (dueDate.getUTCDate() !== contract.billingDay && dueDate.getUTCDate() > 28) {
+        dueDate.setUTCDate(dueDate.getUTCDate() - 1);
       }
 
-      const description = `${clientData?.name ?? "Cliente"} — Mensalidade ${String(dueDate.getMonth() + 1).padStart(2, "0")}/${dueDate.getFullYear()}`;
+      const description = `${clientData?.name ?? "Cliente"} — Mensalidade ${String(dueDate.getUTCMonth() + 1).padStart(2, "0")}/${dueDate.getUTCFullYear()}`;
 
       const [tx] = await db
         .insert(financialTransactionsTable)
@@ -1309,7 +1576,8 @@ router.post("/clients/:id/contract/generate-installments", requireAuth, async (r
           description,
           amount: contract.monthlyAmount,
           dueDate,
-          costType: "fixed_operating",
+          accountId: defaultAccountId,
+          costType: null,
           clientId,
           projectId: contract.projectId,
           isRecurring: contract.totalInstallments === null,
@@ -1339,6 +1607,15 @@ router.get("/transactions", requireAuth, async (req: Request, res: Response) => 
     const workspaceId = await getWorkspaceId(req);
     if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
 
+    const includeDeleted = req.query.includeDeleted === "true";
+    const onlyDeleted = req.query.onlyDeleted === "true";
+
+    const baseCondition = onlyDeleted
+      ? and(eq(financialTransactionsTable.workspaceId, workspaceId), isNotNull(financialTransactionsTable.deletedAt))
+      : includeDeleted
+        ? eq(financialTransactionsTable.workspaceId, workspaceId)
+        : and(eq(financialTransactionsTable.workspaceId, workspaceId), isNull(financialTransactionsTable.deletedAt));
+
     const transactions = await db
       .select({
         transaction: financialTransactionsTable,
@@ -1357,21 +1634,74 @@ router.get("/transactions", requireAuth, async (req: Request, res: Response) => 
       .leftJoin(projectsTable, eq(financialTransactionsTable.projectId, projectsTable.id))
       .leftJoin(financialAccountsTable, eq(financialTransactionsTable.accountId, financialAccountsTable.id))
       .leftJoin(usersTable, eq(financialTransactionsTable.partnerId, usersTable.id))
-      .where(eq(financialTransactionsTable.workspaceId, workspaceId))
+      .where(baseCondition)
       .orderBy(desc(financialTransactionsTable.dueDate));
 
-    const enriched = transactions.map(row => ({
-      ...row.transaction,
-      computedStatus: computeStatus(row.transaction),
-      categoryName: row.categoryName,
-      categoryColor: row.categoryColor,
-      clientName: row.clientName,
-      projectName: row.projectName,
-      projectColor: row.projectColor,
-      accountName: row.accountName,
-      accountColor: row.accountColor,
-      partnerName: row.partnerName,
-    }));
+    const todayISO = todaySaoPauloISO();
+    let enriched = transactions.map(row => {
+      const overdue = computeOverdueInfo(row.transaction, todayISO);
+      return {
+        ...row.transaction,
+        computedStatus: overdue.computedStatus,
+        daysOverdue: overdue.dias_atraso,
+        categoryName: row.categoryName,
+        categoryColor: row.categoryColor,
+        clientName: row.clientName,
+        projectName: row.projectName,
+        projectColor: row.projectColor,
+        accountName: row.accountName,
+        accountColor: row.accountColor,
+        partnerName: row.partnerName,
+      };
+    });
+
+    // Optional server-side filtering
+    const qType = typeof req.query.type === "string" ? req.query.type : null;
+    const qStatus = typeof req.query.status === "string" ? req.query.status : null;
+    const qOverdue = req.query.overdue === "true";
+    const qFrom = typeof req.query.from === "string" ? req.query.from : null;
+    const qTo = typeof req.query.to === "string" ? req.query.to : null;
+    const qClientId = typeof req.query.clientId === "string" ? req.query.clientId : null;
+    const qPartnerId = typeof req.query.partnerId === "string" ? req.query.partnerId : null;
+    const qProjectId = typeof req.query.projectId === "string" ? req.query.projectId : null;
+    const qAccountId = typeof req.query.accountId === "string" ? req.query.accountId : null;
+    const qSearch = typeof req.query.search === "string" ? req.query.search.trim().toLowerCase() : null;
+
+    if (qType) enriched = enriched.filter((t) => t.type === qType);
+    if (qStatus) enriched = enriched.filter((t) => t.status === qStatus || t.computedStatus === qStatus);
+    if (qOverdue) enriched = enriched.filter((t) => t.computedStatus === "overdue");
+    if (qFrom) enriched = enriched.filter((t) => (formatDateISO(t.dueDate) ?? "") >= qFrom);
+    if (qTo) enriched = enriched.filter((t) => (formatDateISO(t.dueDate) ?? "") <= qTo);
+    if (qClientId) enriched = enriched.filter((t) => t.clientId === qClientId);
+    if (qPartnerId) enriched = enriched.filter((t) => t.partnerId === qPartnerId);
+    if (qProjectId) enriched = enriched.filter((t) => t.projectId === qProjectId);
+    if (qAccountId) enriched = enriched.filter((t) => (qAccountId === "none" ? !t.accountId : t.accountId === qAccountId));
+    if (qSearch) {
+      enriched = enriched.filter((t) =>
+        t.description.toLowerCase().includes(qSearch) ||
+        (t.clientName ?? "").toLowerCase().includes(qSearch) ||
+        (t.partnerName ?? "").toLowerCase().includes(qSearch) ||
+        (t.supplierName ?? "").toLowerCase().includes(qSearch) ||
+        (t.categoryName ?? "").toLowerCase().includes(qSearch)
+      );
+    }
+
+    if (req.query.sort === "dueDate_asc") {
+      enriched.sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime());
+    }
+
+    if (req.query.page || req.query.limit) {
+      const page = Math.max(1, parseInt(String(req.query.page ?? "1"), 10) || 1);
+      const limit = Math.min(100, Math.max(1, parseInt(String(req.query.limit ?? "50"), 10) || 50));
+      const total = enriched.length;
+      const pages = total === 0 ? 0 : Math.ceil(total / limit);
+      const start = (page - 1) * limit;
+      res.json({
+        transactions: enriched.slice(start, start + limit),
+        pagination: { page, limit, total, pages },
+      });
+      return;
+    }
 
     res.json({ transactions: enriched });
   } catch (err) {
@@ -1388,8 +1718,8 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
 
     const {
       type, description, amount, dueDate,
-      categoryId, clientId, projectId, accountId, partnerId,
-      costType, notes, status, paymentMethod, paidAt, receiptUrl,
+      categoryId, clientId, projectId, accountId, partnerId, supplierName,
+      costType, notes, status, paymentMethod, paidAt, receiptUrl, paymentNotes,
       isReimbursement, isRecurring, recurringInterval,
       installmentsTotal, isInstallmentBatch, installmentMode,
       pauseBilling,
@@ -1399,6 +1729,14 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
       res.status(400).json({ error: "type, description, amount, dueDate are required" });
       return;
     }
+
+    const normalizedCostType = normalizeCostTypeToDb(costType, type);
+    const normalizedPaymentMethod = normalizePaymentMethodToDb(paymentMethod);
+    const parsedDueDate =
+      typeof dueDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dueDate.trim())
+        ? parseIsoDateToNoonUtc(dueDate, "dueDate")
+        : new Date(dueDate);
+    const actor = buildUiActor(req, userInfo, "POST /finance/transactions");
 
     const [rule] = await db
       .select()
@@ -1413,13 +1751,14 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
     if (isInstallmentBatch && installmentsTotal && Number(installmentsTotal) > 1) {
       const n = parseInt(installmentsTotal);
       const groupId = randomUUID();
-      const baseDueDate = new Date(dueDate);
+      const baseDueDate = parsedDueDate;
 
       const isPerInstallment = installmentMode === "per_installment";
       const perInstallment = isPerInstallment ? amount : Math.floor(amount / n);
       const remainder = isPerInstallment ? 0 : amount - perInstallment * n;
 
       const createdList = await db.transaction(async (tx) => {
+        const effectiveAccountId = accountId || (await resolveDefaultAccountId(tx, workspaceId));
         const list = [];
         for (let i = 1; i <= n; i++) {
           const instDueDate = addMonthsClamped(baseDueDate, i - 1);
@@ -1440,14 +1779,16 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
               categoryId: categoryId || null,
               clientId: clientId || null,
               projectId: projectId || null,
-              accountId: accountId || null,
+              accountId: effectiveAccountId,
               partnerId: partnerId || null,
-              costType: costType || "fixed_operating",
+              supplierName: type === "outflow" ? (supplierName?.trim() || null) : null,
+              costType: normalizedCostType,
               notes: notes || null,
               status: isFirstPaid ? "paid" : "pending",
-              paymentMethod: paymentMethod || null,
+              paymentMethod: normalizedPaymentMethod,
               paidAt: isFirstPaid && paidAt ? new Date(paidAt) : isFirstPaid ? new Date() : null,
               receiptUrl: receiptUrl || null,
+              paymentNotes: paymentNotes?.trim() || null,
               approvalStatus,
               isReimbursement: isReimbursement ?? false,
               reimbursementStatus: isReimbursement ? "pending" : null,
@@ -1461,22 +1802,31 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
 
           list.push(txRecord);
 
-          if (isFirstPaid && accountId) {
+          if (isFirstPaid && effectiveAccountId) {
             const delta = type === "inflow" ? instAmount : -instAmount;
-            await updateAccountBalance(tx, accountId, delta);
+            await updateAccountBalance(tx, effectiveAccountId, delta);
           }
 
-          await logAudit(tx, workspaceId, txRecord.id, userInfo?.userId ?? null, "created", { batch: true, installment: i, total: n });
+          await recordFinanceAudit(tx, {
+            workspaceId,
+            actor,
+            action: "created",
+            entityType: "transaction",
+            entityId: txRecord.id,
+            transactionId: txRecord.id,
+            afterJson: txRecord as unknown as Record<string, unknown>,
+            details: { batch: true, installment: i, total: n },
+          });
           if (txRecord.type === "outflow") {
             if (txRecord.costType === "partner_withdrawal" && txRecord.status === "paid") {
               await enqueueWithdrawalAlert(tx, workspaceId, txRecord, userInfo?.userId ?? null);
-            } else {
+            } else if (i === 1 || txRecord.status === "paid") {
               await enqueueExpenseAlert(tx, workspaceId, txRecord, userInfo?.userId ?? null, true);
             }
           } else if (txRecord.type === "inflow") {
             if (txRecord.status === "paid" && txRecord.clientId) {
               await enqueuePaymentReceipt(tx, workspaceId, txRecord);
-            } else {
+            } else if (i === 1 || txRecord.status === "paid") {
               await enqueueMovementAlert(tx, workspaceId, txRecord, userInfo?.userId ?? null, txRecord.status === "paid" ? "paid" : "registered");
             }
           }
@@ -1484,6 +1834,7 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
         return list;
       });
 
+      triggerImmediateWorker();
       res.status(201).json({ transactions: createdList });
       return;
     }
@@ -1495,6 +1846,7 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
     const isPaid = effectiveStatus === "paid";
 
     const transaction = await db.transaction(async (tx) => {
+      const effectiveAccountId = accountId || (await resolveDefaultAccountId(tx, workspaceId));
       const [record] = await tx
         .insert(financialTransactionsTable)
         .values({
@@ -1502,18 +1854,20 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
           type,
           description,
           amount,
-          dueDate: new Date(dueDate),
+          dueDate: parsedDueDate,
           categoryId: categoryId || null,
           clientId: clientId || null,
           projectId: projectId || null,
-          accountId: accountId || null,
+          accountId: effectiveAccountId,
           partnerId: partnerId || null,
-          costType: costType || "fixed_operating",
+          supplierName: type === "outflow" ? (supplierName?.trim() || null) : null,
+          costType: normalizedCostType,
           notes: notes || null,
           status: effectiveStatus,
-          paymentMethod: paymentMethod || null,
+          paymentMethod: normalizedPaymentMethod,
           paidAt: isPaid && paidAt ? new Date(paidAt) : isPaid ? new Date() : null,
           receiptUrl: receiptUrl || null,
+          paymentNotes: paymentNotes?.trim() || null,
           approvalStatus,
           isReimbursement: isReimbursement ?? false,
           reimbursementStatus: isReimbursement ? "pending" : null,
@@ -1525,12 +1879,20 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
         })
         .returning();
 
-      if (isPaid && accountId) {
+      if (isPaid && effectiveAccountId) {
         const delta = type === "inflow" ? amount : -amount;
-        await updateAccountBalance(tx, accountId, delta);
+        await updateAccountBalance(tx, effectiveAccountId, delta);
       }
 
-      await logAudit(tx, workspaceId, record.id, userInfo?.userId ?? null, "created", record);
+      await recordFinanceAudit(tx, {
+        workspaceId,
+        actor,
+        action: "created",
+        entityType: "transaction",
+        entityId: record.id,
+        transactionId: record.id,
+        afterJson: record as unknown as Record<string, unknown>,
+      });
       if (record.type === "outflow") {
         if (record.costType === "partner_withdrawal" && record.status === "paid") {
           await enqueueWithdrawalAlert(tx, workspaceId, record, userInfo?.userId ?? null);
@@ -1547,10 +1909,10 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
       return record;
     });
 
+    triggerImmediateWorker();
     res.status(201).json({ transaction: { ...transaction, computedStatus: computeStatus(transaction) } });
   } catch (err: any) {
-    console.error("Transaction create error:", err);
-    res.status(500).json({ error: err.message || "Internal server error" });
+    sendDomainError(res, err);
   }
 });
 
@@ -1564,15 +1926,15 @@ router.put("/transactions/:id", requireAuth, async (req: Request, res: Response)
     const [existing] = await db
       .select()
       .from(financialTransactionsTable)
-      .where(and(eq(financialTransactionsTable.id, id), eq(financialTransactionsTable.workspaceId, workspaceId)))
+      .where(and(eq(financialTransactionsTable.id, id), eq(financialTransactionsTable.workspaceId, workspaceId), isNull(financialTransactionsTable.deletedAt)))
       .limit(1);
 
     if (!existing) { res.status(404).json({ error: "Transaction not found" }); return; }
 
     const {
       type, description, amount, dueDate,
-      categoryId, clientId, projectId, accountId, partnerId,
-      costType, notes, status, paymentMethod, paidAt, receiptUrl,
+      categoryId, clientId, projectId, accountId, partnerId, supplierName,
+      costType, notes, status, paymentMethod, paidAt, receiptUrl, paymentNotes,
       isReimbursement, reimbursementStatus,
       isRecurring, recurringInterval, installmentNumber, installmentsTotal,
       pauseBilling,
@@ -1588,22 +1950,41 @@ router.put("/transactions/:id", requireAuth, async (req: Request, res: Response)
       return;
     }
 
+    const effectiveType = (type ?? existing.type) as "inflow" | "outflow";
     const updateData: Record<string, any> = { updatedAt: new Date() };
     if (type !== undefined) updateData.type = type;
     if (description !== undefined) updateData.description = description;
     if (amount !== undefined) updateData.amount = amount;
-    if (dueDate !== undefined) updateData.dueDate = new Date(dueDate);
+    if (dueDate !== undefined) {
+      updateData.dueDate =
+        typeof dueDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dueDate.trim())
+          ? parseIsoDateToNoonUtc(dueDate, "dueDate")
+          : new Date(dueDate);
+    }
     if (categoryId !== undefined) updateData.categoryId = categoryId || null;
     if (clientId !== undefined) updateData.clientId = clientId || null;
     if (projectId !== undefined) updateData.projectId = projectId || null;
     if (accountId !== undefined) updateData.accountId = accountId || null;
     if (partnerId !== undefined) updateData.partnerId = partnerId || null;
-    if (costType !== undefined) updateData.costType = costType;
+    if (supplierName !== undefined) updateData.supplierName = effectiveType === "outflow" ? (supplierName?.trim() || null) : null;
+    // CRITICAL FIX: inflows MUST always store costType = null (never fails NOT NULL, never inherits expense cost type)
+    if (effectiveType === "inflow") {
+      updateData.costType = null;
+    } else if (costType !== undefined) {
+      updateData.costType = normalizeCostTypeToDb(costType, "outflow");
+    }
     if (notes !== undefined) updateData.notes = notes;
     if (status !== undefined) updateData.status = status;
-    if (paymentMethod !== undefined) updateData.paymentMethod = paymentMethod || null;
-    if (paidAt !== undefined) updateData.paidAt = paidAt ? new Date(paidAt) : null;
+    if (paymentMethod !== undefined) updateData.paymentMethod = normalizePaymentMethodToDb(paymentMethod);
+    if (paidAt !== undefined) {
+      updateData.paidAt = paidAt ? new Date(paidAt) : null;
+    } else if (status === "pending" && existing.status === "paid") {
+      updateData.paidAt = null;
+    } else if (status === "paid" && existing.status !== "paid" && !existing.paidAt) {
+      updateData.paidAt = new Date();
+    }
     if (receiptUrl !== undefined) updateData.receiptUrl = receiptUrl || null;
+    if (paymentNotes !== undefined) updateData.paymentNotes = paymentNotes?.trim() || null;
     if (isReimbursement !== undefined) updateData.isReimbursement = isReimbursement;
     if (reimbursementStatus !== undefined) updateData.reimbursementStatus = reimbursementStatus;
     if (isRecurring !== undefined) updateData.isRecurring = isRecurring;
@@ -1611,6 +1992,8 @@ router.put("/transactions/:id", requireAuth, async (req: Request, res: Response)
     if (installmentNumber !== undefined) updateData.installmentNumber = installmentNumber;
     if (installmentsTotal !== undefined) updateData.installmentsTotal = installmentsTotal;
     if (pauseBilling !== undefined) updateData.pauseBilling = Boolean(pauseBilling);
+
+    const actor = buildUiActor(req, userInfo, "PUT /finance/transactions/:id");
 
     const updated = await db.transaction(async (tx) => {
       const [transaction] = await tx
@@ -1649,9 +2032,15 @@ router.put("/transactions/:id", requireAuth, async (req: Request, res: Response)
         if (newAccId) await updateAccountBalance(tx, newAccId, applyNewDelta);
       }
 
-      await logAudit(tx, workspaceId, transaction.id, userInfo?.userId ?? null, "updated", {
-        before: existing,
-        after: transaction,
+      await recordFinanceAudit(tx, {
+        workspaceId,
+        actor,
+        action: existing.status === "paid" && transaction.status === "pending" ? "settlement_reverted" : "updated",
+        entityType: "transaction",
+        entityId: transaction.id,
+        transactionId: transaction.id,
+        beforeJson: existing as unknown as Record<string, unknown>,
+        afterJson: transaction as unknown as Record<string, unknown>,
       });
 
       if (existing.status !== "paid" && transaction.status === "paid") {
@@ -1673,42 +2062,116 @@ router.put("/transactions/:id", requireAuth, async (req: Request, res: Response)
       return transaction;
     });
 
+    if (existing.status !== "paid" && updated.status === "paid") {
+      triggerImmediateWorker();
+    }
+
     res.json({ transaction: { ...updated, computedStatus: computeStatus(updated) } });
   } catch (err: any) {
-    console.error("Transaction update error:", err);
-    res.status(500).json({ error: err.message || "Internal server error" });
+    sendDomainError(res, err);
   }
 });
 
+// Structured settlement (full or partial) with account, paymentMethod, receiptUrl & audit
+router.post("/transactions/:id/settle", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
+    const id = req.params.id as string;
+
+    const { paidAt, receivedAmount, accountId, paymentMethod, receiptUrl, paymentNotes } = req.body ?? {};
+    const result = await settleTransaction({
+      workspaceId,
+      transactionId: id,
+      paidAt: paidAt ?? new Date(),
+      receivedAmountCents: receivedAmount !== undefined && receivedAmount !== null ? Math.round(Number(receivedAmount)) : null,
+      accountId: accountId || null,
+      paymentMethod: paymentMethod ?? undefined,
+      receiptUrl: receiptUrl ?? undefined,
+      paymentNotes: paymentNotes ?? undefined,
+      actor: buildUiActor(req, userInfo, "POST /finance/transactions/:id/settle"),
+    });
+
+    res.json({
+      ok: true,
+      partial: result.partial,
+      transaction: { ...result.transaction, computedStatus: computeStatus(result.transaction) },
+      remainderTransaction: result.remainderTransaction
+        ? { ...result.remainderTransaction, computedStatus: computeStatus(result.remainderTransaction) }
+        : null,
+    });
+  } catch (err) {
+    sendDomainError(res, err);
+  }
+});
+
+// Safe settlement reversal (undo "Baixar") with reason, balance reversal & audit
+router.post("/transactions/:id/revert-settlement", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
+    const id = req.params.id as string;
+
+    const reason = String(req.body?.reason ?? req.body?.motivo ?? "");
+    const result = await revertTransactionSettlement({
+      workspaceId,
+      transactionId: id,
+      reason,
+      actor: buildUiActor(req, userInfo, "POST /finance/transactions/:id/revert-settlement"),
+    });
+
+    res.json({
+      ok: true,
+      transaction: { ...result.transaction, computedStatus: computeStatus(result.transaction) },
+      revertedAmountCents: result.revertedAmountCents,
+      removedRemainderIds: result.removedRemainderIds,
+    });
+  } catch (err) {
+    sendDomainError(res, err);
+  }
+});
+
+// Soft delete (never physically deletes accounting rows)
 router.delete("/transactions/:id", requireAuth, async (req: Request, res: Response) => {
   try {
     const workspaceId = await getWorkspaceId(req);
     if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
     const userInfo = await getUserInfo(req, workspaceId);
-
     const id = req.params.id as string;
-    const [existing] = await db
-      .select()
-      .from(financialTransactionsTable)
-      .where(and(eq(financialTransactionsTable.id, id), eq(financialTransactionsTable.workspaceId, workspaceId)))
-      .limit(1);
+    const reason = (req.body?.reason ?? req.query.reason ?? null) as string | null;
 
-    if (!existing) { res.status(404).json({ error: "Transaction not found" }); return; }
-
-    await db.transaction(async (tx) => {
-      if (existing.status === "paid" && existing.accountId) {
-        const delta = existing.type === "inflow" ? -existing.amount : existing.amount;
-        await updateAccountBalance(tx, existing.accountId, delta);
-      }
-
-      await tx.delete(financialTransactionsTable).where(eq(financialTransactionsTable.id, id));
-      await logAudit(tx, workspaceId, id, userInfo?.userId ?? null, "deleted", existing);
+    const deleted = await softDeleteTransaction({
+      workspaceId,
+      transactionId: id,
+      reason,
+      actor: buildUiActor(req, userInfo, "DELETE /finance/transactions/:id"),
     });
 
-    res.json({ ok: true });
+    res.json({ ok: true, softDeleted: true, transaction: deleted });
   } catch (err: any) {
-    console.error("Transaction delete error:", err);
-    res.status(500).json({ error: err.message || "Internal server error" });
+    sendDomainError(res, err);
+  }
+});
+
+// Restore soft-deleted transaction
+router.post("/transactions/:id/restore", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
+    const id = req.params.id as string;
+
+    const restored = await restoreTransaction({
+      workspaceId,
+      transactionId: id,
+      actor: buildUiActor(req, userInfo, "POST /finance/transactions/:id/restore"),
+    });
+
+    res.json({ ok: true, transaction: { ...restored, computedStatus: computeStatus(restored) } });
+  } catch (err) {
+    sendDomainError(res, err);
   }
 });
 
@@ -1735,7 +2198,7 @@ router.get("/approvals", requireAuth, async (req: Request, res: Response) => {
       .leftJoin(projectsTable, eq(financialTransactionsTable.projectId, projectsTable.id))
       .leftJoin(clientsTable, eq(financialTransactionsTable.clientId, clientsTable.id))
       .leftJoin(usersTable, eq(financialTransactionsTable.partnerId, usersTable.id))
-      .where(and(eq(financialTransactionsTable.workspaceId, workspaceId), eq(financialTransactionsTable.approvalStatus, "pending_approval")))
+      .where(and(eq(financialTransactionsTable.workspaceId, workspaceId), eq(financialTransactionsTable.approvalStatus, "pending_approval"), isNull(financialTransactionsTable.deletedAt)))
       .orderBy(desc(financialTransactionsTable.amount));
 
     const enriched = pending.map(p => ({
@@ -1863,91 +2326,12 @@ router.get("/dre", requireAuth, async (req: Request, res: Response) => {
     if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
 
     const now = new Date();
-    const reqMonth = req.query.month ? parseInt(req.query.month as string) - 1 : now.getMonth();
+    const reqMonth = req.query.month ? parseInt(req.query.month as string) : now.getMonth() + 1;
     const reqYear = req.query.year ? parseInt(req.query.year as string) : now.getFullYear();
+    const regime = req.query.regime === "competencia" ? "competencia" : "caixa";
 
-    const start = new Date(reqYear, reqMonth, 1);
-    const end = new Date(reqYear, reqMonth + 1, 0, 23, 59, 59);
-
-    const [transactions, settingsList, projects] = await Promise.all([
-      db.select().from(financialTransactionsTable).where(eq(financialTransactionsTable.workspaceId, workspaceId)),
-      db.select().from(financialSettingsTable).where(eq(financialSettingsTable.workspaceId, workspaceId)).limit(1),
-      db.select().from(projectsTable).where(eq(projectsTable.workspaceId, workspaceId)),
-    ]);
-
-    const settings = settingsList[0] ?? { taxRatePercent: 600 };
-    const monthTxs = transactions.filter(t => {
-      const d = new Date(t.dueDate);
-      return d >= start && d <= end && t.status === "paid";
-    });
-
-    // 1. Receita Bruta
-    const grossRevenue = monthTxs.filter(t => t.type === "inflow").reduce((s, t) => s + t.amount, 0);
-
-    // 1.1 Composição da receita por natureza (recorrente x pontual x avulsa)
-    const inflowTxs = monthTxs.filter(t => t.type === "inflow");
-    const recurringRevenue = inflowTxs.filter(t => t.revenueType === "recurring").reduce((s, t) => s + t.amount, 0);
-    const oneTimeRevenue = inflowTxs.filter(t => t.revenueType === "one_time").reduce((s, t) => s + t.amount, 0);
-    const otherRevenue = grossRevenue - recurringRevenue - oneTimeRevenue;
-
-    // 2. Impostos Provisionados
-    const taxDeductions = Math.round((grossRevenue * settings.taxRatePercent) / 10000);
-
-    // 3. Receita Líquida
-    const netRevenue = grossRevenue - taxDeductions;
-
-    // 4. Custos Diretos (COGS) por Projeto
-    const projectMap = new Map(projects.map(p => [p.id, { name: p.name, color: p.color, cogs: 0 }]));
-    let unallocatedCOGS = 0;
-
-    for (const t of monthTxs.filter(t => t.type === "outflow" && t.costType === "direct_cogs")) {
-      if (t.projectId && projectMap.has(t.projectId)) {
-        projectMap.get(t.projectId)!.cogs += t.amount;
-      } else {
-        unallocatedCOGS += t.amount;
-      }
-    }
-
-    const cogsByProject = Array.from(projectMap.values()).filter(p => p.cogs > 0);
-    const totalCOGS = cogsByProject.reduce((s, p) => s + p.cogs, 0) + unallocatedCOGS;
-
-    // 5. Lucro Bruto / Margem de Contribuição
-    const grossProfit = netRevenue - totalCOGS;
-
-    // 6. Despesas Operacionais Fixas
-    const fixedExpenses = monthTxs
-      .filter(t => t.type === "outflow" && (t.costType === "fixed_operating" || t.costType === "tax"))
-      .reduce((s, t) => s + t.amount, 0);
-
-    // 7. Retiradas de Sócios (Pró-labore e Dividendos)
-    const partnerWithdrawals = monthTxs
-      .filter(t => t.type === "outflow" && t.costType === "partner_withdrawal")
-      .reduce((s, t) => s + t.amount, 0);
-
-    // 8. Lucro Líquido / Resultado
-    const netProfit = grossProfit - fixedExpenses - partnerWithdrawals;
-
-    res.json({
-      dre: {
-        month: reqMonth + 1,
-        year: reqYear,
-        grossRevenue,
-        recurringRevenue,
-        oneTimeRevenue,
-        otherRevenue,
-        taxDeductions,
-        netRevenue,
-        totalCOGS,
-        cogsByProject,
-        unallocatedCOGS,
-        grossProfit,
-        fixedExpenses,
-        partnerWithdrawals,
-        netProfit,
-        grossMarginPercent: grossRevenue > 0 ? Math.round((grossProfit / grossRevenue) * 100) : 0,
-        netMarginPercent: grossRevenue > 0 ? Math.round((netProfit / grossRevenue) * 100) : 0,
-      }
-    });
+    const dre = await getMonthlyDre(workspaceId, reqYear, reqMonth, regime);
+    res.json({ dre });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Internal server error" });
@@ -1963,30 +2347,13 @@ router.get("/project-profitability", requireAuth, async (req: Request, res: Resp
     const workspaceId = await getWorkspaceId(req);
     if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
 
-    const [projects, transactions] = await Promise.all([
-      db.select().from(projectsTable).where(eq(projectsTable.workspaceId, workspaceId)),
-      db.select().from(financialTransactionsTable).where(and(eq(financialTransactionsTable.workspaceId, workspaceId), eq(financialTransactionsTable.status, "paid"))),
-    ]);
+    const scopeParam = req.query.scope as string | undefined;
+    const month = scopeParam === "accumulated" ? null : req.query.month ? parseInt(req.query.month as string) : null;
+    const year = scopeParam === "accumulated" ? null : req.query.year ? parseInt(req.query.year as string) : null;
+    const regime = req.query.regime === "competencia" ? "competencia" : "caixa";
 
-    const profitability = projects.map(p => {
-      const projTxs = transactions.filter(t => t.projectId === p.id);
-      const revenue = projTxs.filter(t => t.type === "inflow").reduce((s, t) => s + t.amount, 0);
-      const cogs = projTxs.filter(t => t.type === "outflow").reduce((s, t) => s + t.amount, 0);
-      const margin = revenue - cogs;
-      const marginPercent = revenue > 0 ? Math.round((margin / revenue) * 100) : 0;
-
-      return {
-        id: p.id,
-        name: p.name,
-        color: p.color,
-        revenue,
-        cogs,
-        margin,
-        marginPercent,
-      };
-    });
-
-    res.json({ profitability });
+    const result = await getProductProfitability(workspaceId, { month, year, regime });
+    res.json(result);
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Internal server error" });
@@ -2013,7 +2380,7 @@ router.get("/partners", requireAuth, async (req: Request, res: Response) => {
         .from(usersTable)
         .leftJoin(workspaceMembersTable, eq(usersTable.id, workspaceMembersTable.userId))
         .where(eq(workspaceMembersTable.workspaceId, workspaceId)),
-      db.select().from(financialTransactionsTable).where(eq(financialTransactionsTable.workspaceId, workspaceId)),
+      db.select().from(financialTransactionsTable).where(and(eq(financialTransactionsTable.workspaceId, workspaceId), isNull(financialTransactionsTable.deletedAt))),
     ]);
 
     const PARTNER_COLORS: Record<string, string> = {
@@ -2123,6 +2490,7 @@ router.get("/export", requireAuth, async (req: Request, res: Response) => {
         projectName: projectsTable.name,
         accountName: financialAccountsTable.name,
         partnerName: usersTable.name,
+        supplierName: financialTransactionsTable.supplierName,
         notes: financialTransactionsTable.notes,
       })
       .from(financialTransactionsTable)
@@ -2131,7 +2499,7 @@ router.get("/export", requireAuth, async (req: Request, res: Response) => {
       .leftJoin(projectsTable, eq(financialTransactionsTable.projectId, projectsTable.id))
       .leftJoin(financialAccountsTable, eq(financialTransactionsTable.accountId, financialAccountsTable.id))
       .leftJoin(usersTable, eq(financialTransactionsTable.partnerId, usersTable.id))
-      .where(eq(financialTransactionsTable.workspaceId, workspaceId))
+      .where(and(eq(financialTransactionsTable.workspaceId, workspaceId), isNull(financialTransactionsTable.deletedAt)))
       .orderBy(desc(financialTransactionsTable.dueDate));
 
     const header = [
@@ -2149,6 +2517,7 @@ router.get("/export", requireAuth, async (req: Request, res: Response) => {
       "Projeto",
       "Conta Bancaria",
       "Socio",
+      "Fornecedor",
       "Notas",
     ].join(";");
 
@@ -2169,6 +2538,7 @@ router.get("/export", requireAuth, async (req: Request, res: Response) => {
         escape(t.projectName),
         escape(t.accountName),
         escape(t.partnerName),
+        escape(t.supplierName),
         escape(t.notes),
       ].join(";");
     });
@@ -2254,6 +2624,276 @@ router.put("/settings", requireAuth, async (req: Request, res: Response) => {
   } catch (err) {
     console.error("Erro ao atualizar configurações financeiras:", err);
     res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ─── Plano Estratégico (Metas 6M & Preços por Produto) ────────────────────────
+
+router.get("/strategic-plan", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const plan = await getStrategicPlan(workspaceId);
+    res.json({ plan });
+  } catch (err) {
+    sendDomainError(res, err);
+  }
+});
+
+router.put("/strategic-plan", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
+    const { pricing, months } = req.body ?? {};
+    const plan = await saveStrategicPlan(workspaceId, {
+      pricing,
+      months,
+      actor: buildUiActor(req, userInfo, "PUT /finance/strategic-plan"),
+    });
+    res.json({ ok: true, plan });
+  } catch (err) {
+    sendDomainError(res, err);
+  }
+});
+
+// ─── Diagnóstico de Inconsistências & Auditoria ───────────────────────────────
+
+router.get("/diagnostics", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const report = await runFinancialDiagnostics(workspaceId);
+    res.json(report);
+  } catch (err) {
+    sendDomainError(res, err);
+  }
+});
+
+router.get("/audit-logs", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const limit = Math.min(200, Math.max(1, parseInt(String(req.query.limit ?? "50"), 10) || 50));
+
+    const logs = await db
+      .select({
+        log: financialAuditLogsTable,
+        userName: usersTable.name,
+      })
+      .from(financialAuditLogsTable)
+      .leftJoin(usersTable, eq(financialAuditLogsTable.userId, usersTable.id))
+      .where(eq(financialAuditLogsTable.workspaceId, workspaceId))
+      .orderBy(desc(financialAuditLogsTable.createdAt))
+      .limit(limit);
+
+    res.json({
+      logs: logs.map((r) => ({ ...r.log, userName: r.userName })),
+    });
+  } catch (err) {
+    sendDomainError(res, err);
+  }
+});
+
+// ─── Gestão de Chaves de API MCP (Muse / Agentes) ─────────────────────────────
+
+const ALLOWED_MCP_SCOPES = [
+  "financeiro:ler",
+  "financeiro:escrever",
+  "clientes:escrever",
+  "cobranca:enviar",
+] as const;
+
+router.get("/mcp-keys", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
+    if (!userInfo || !["owner", "admin", "ceo", "cto"].includes(userInfo.role)) {
+      res.status(403).json({ error: "Apenas sócios/administradores podem gerenciar chaves MCP." });
+      return;
+    }
+
+    const keys = await db
+      .select({
+        id: mcpApiKeysTable.id,
+        name: mcpApiKeysTable.name,
+        actorLabel: mcpApiKeysTable.actorLabel,
+        userId: mcpApiKeysTable.userId,
+        keyPrefix: mcpApiKeysTable.keyPrefix,
+        scopes: mcpApiKeysTable.scopes,
+        isActive: mcpApiKeysTable.isActive,
+        lastUsedAt: mcpApiKeysTable.lastUsedAt,
+        expiresAt: mcpApiKeysTable.expiresAt,
+        createdAt: mcpApiKeysTable.createdAt,
+        revokedAt: mcpApiKeysTable.revokedAt,
+      })
+      .from(mcpApiKeysTable)
+      .where(eq(mcpApiKeysTable.workspaceId, workspaceId))
+      .orderBy(desc(mcpApiKeysTable.createdAt));
+
+    res.json({ keys, availableScopes: ALLOWED_MCP_SCOPES });
+  } catch (err) {
+    sendDomainError(res, err);
+  }
+});
+
+router.post("/mcp-keys", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
+    if (!userInfo || !["owner", "admin", "ceo", "cto"].includes(userInfo.role)) {
+      res.status(403).json({ error: "Apenas sócios/administradores podem criar chaves MCP." });
+      return;
+    }
+
+    const name = String(req.body?.name ?? "").trim();
+    const actorLabel = String(req.body?.actorLabel ?? "muse").trim().toLowerCase() || "muse";
+    const requestedScopes: string[] = Array.isArray(req.body?.scopes) && req.body.scopes.length > 0
+      ? req.body.scopes
+      : ["financeiro:ler"];
+    const validScopes = requestedScopes.filter((s): s is (typeof ALLOWED_MCP_SCOPES)[number] =>
+      (ALLOWED_MCP_SCOPES as readonly string[]).includes(s),
+    );
+    if (!name) {
+      res.status(400).json({ error: "Informe um nome para a chave MCP (ex.: Muse - Tarcísio)." });
+      return;
+    }
+    if (validScopes.length === 0) {
+      res.status(400).json({ error: "Selecione ao menos um escopo válido." });
+      return;
+    }
+
+    const rawSecret = `ttm_${randomBytes(32).toString("hex")}`;
+    const keyHash = createHash("sha256").update(rawSecret).digest("hex");
+    const keyPrefix = `${rawSecret.slice(0, 12)}...${rawSecret.slice(-4)}`;
+    const expiresAt = req.body?.expiresAt ? new Date(req.body.expiresAt) : null;
+
+    const [created] = await db
+      .insert(mcpApiKeysTable)
+      .values({
+        workspaceId,
+        name,
+        actorLabel,
+        userId: req.body?.userId || userInfo.userId,
+        keyPrefix,
+        keyHash,
+        scopes: validScopes,
+        isActive: true,
+        expiresAt,
+        createdBy: userInfo.userId,
+      })
+      .returning({
+        id: mcpApiKeysTable.id,
+        name: mcpApiKeysTable.name,
+        actorLabel: mcpApiKeysTable.actorLabel,
+        userId: mcpApiKeysTable.userId,
+        keyPrefix: mcpApiKeysTable.keyPrefix,
+        scopes: mcpApiKeysTable.scopes,
+        isActive: mcpApiKeysTable.isActive,
+        expiresAt: mcpApiKeysTable.expiresAt,
+        createdAt: mcpApiKeysTable.createdAt,
+      });
+
+    await recordFinanceAudit(db, {
+      workspaceId,
+      actor: buildUiActor(req, userInfo, "POST /finance/mcp-keys"),
+      action: "mcp_key_created",
+      entityType: "mcp_api_key",
+      entityId: created.id,
+      afterJson: created as unknown as Record<string, unknown>,
+    });
+
+    // Return plaintext token ONCE — never stored or retrievable again!
+    res.status(201).json({ key: created, token: rawSecret });
+  } catch (err) {
+    sendDomainError(res, err);
+  }
+});
+
+router.put("/mcp-keys/:id", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
+    if (!userInfo || !["owner", "admin", "ceo", "cto"].includes(userInfo.role)) {
+      res.status(403).json({ error: "Apenas sócios/administradores podem editar chaves MCP." });
+      return;
+    }
+
+    const id = req.params.id as string;
+    const patch: Record<string, unknown> = {};
+    if (req.body?.name) patch.name = String(req.body.name).trim();
+    if (Array.isArray(req.body?.scopes)) {
+      const validScopes = req.body.scopes.filter((s: unknown) =>
+        typeof s === "string" && (ALLOWED_MCP_SCOPES as readonly string[]).includes(s),
+      );
+      if (validScopes.length === 0) {
+        res.status(400).json({ error: "Selecione ao menos um escopo válido." });
+        return;
+      }
+      patch.scopes = validScopes;
+    }
+    if (typeof req.body?.isActive === "boolean") {
+      patch.isActive = req.body.isActive;
+      if (!req.body.isActive) patch.revokedAt = new Date();
+      else patch.revokedAt = null;
+    }
+
+    const [updated] = await db
+      .update(mcpApiKeysTable)
+      .set(patch)
+      .where(and(eq(mcpApiKeysTable.id, id), eq(mcpApiKeysTable.workspaceId, workspaceId)))
+      .returning({
+        id: mcpApiKeysTable.id,
+        name: mcpApiKeysTable.name,
+        actorLabel: mcpApiKeysTable.actorLabel,
+        keyPrefix: mcpApiKeysTable.keyPrefix,
+        scopes: mcpApiKeysTable.scopes,
+        isActive: mcpApiKeysTable.isActive,
+        lastUsedAt: mcpApiKeysTable.lastUsedAt,
+        createdAt: mcpApiKeysTable.createdAt,
+        revokedAt: mcpApiKeysTable.revokedAt,
+      });
+
+    if (!updated) { res.status(404).json({ error: "Chave MCP não encontrada" }); return; }
+    res.json({ key: updated });
+  } catch (err) {
+    sendDomainError(res, err);
+  }
+});
+
+router.delete("/mcp-keys/:id", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
+    if (!userInfo || !["owner", "admin", "ceo", "cto"].includes(userInfo.role)) {
+      res.status(403).json({ error: "Apenas sócios/administradores podem revogar chaves MCP." });
+      return;
+    }
+
+    const id = req.params.id as string;
+    const [revoked] = await db
+      .update(mcpApiKeysTable)
+      .set({ isActive: false, revokedAt: new Date() })
+      .where(and(eq(mcpApiKeysTable.id, id), eq(mcpApiKeysTable.workspaceId, workspaceId)))
+      .returning({ id: mcpApiKeysTable.id, name: mcpApiKeysTable.name });
+
+    if (!revoked) { res.status(404).json({ error: "Chave MCP não encontrada" }); return; }
+
+    await recordFinanceAudit(db, {
+      workspaceId,
+      actor: buildUiActor(req, userInfo, "DELETE /finance/mcp-keys/:id"),
+      action: "mcp_key_revoked",
+      entityType: "mcp_api_key",
+      entityId: revoked.id,
+    });
+
+    res.json({ ok: true, revoked: true });
+  } catch (err) {
+    sendDomainError(res, err);
   }
 });
 

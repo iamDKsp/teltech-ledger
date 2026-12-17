@@ -1,6 +1,7 @@
 # ==========================================
 # Teltech Ledger - Web Frontend Dockerfile
 # Multi-stage: Build with Node 22, Serve with Nginx Alpine
+# Compatible with Railway (dynamic PORT + IPv6 private DNS) & Portainer/Docker
 # ==========================================
 
 # ─── Stage 1: Builder ──────────────────────
@@ -36,17 +37,24 @@ RUN pnpm --filter @workspace/teltech-ledger run build
 # ─── Stage 2: Production Nginx ─────────────
 FROM nginx:alpine AS runner
 
+# Default values (Portainer uses PORT=80 & API_UPSTREAM=http://api:5000; Railway overrides both)
+ENV PORT=80
+ENV API_UPSTREAM=http://api:5000
+
 # Remove default Nginx site
 RUN rm -rf /usr/share/nginx/html/*
 
 # Copy compiled SPA from builder stage
 COPY --from=builder /app/artifacts/teltech-ledger/dist/public /usr/share/nginx/html
 
-# Copy custom Nginx configuration
-COPY nginx.conf /etc/nginx/nginx.conf
+# Copy Nginx template and dynamic startup script (strip CRLF safely for Windows commits)
+COPY nginx.conf /etc/nginx/nginx.conf.template
+COPY docker-nginx-entrypoint.sh /usr/local/bin/start-nginx.sh
+RUN sed -i 's/\r$//' /usr/local/bin/start-nginx.sh /etc/nginx/nginx.conf.template \
+    && chmod +x /usr/local/bin/start-nginx.sh
 
-# Expose HTTP port
+# Expose default HTTP port (Railway injects PORT dynamically)
 EXPOSE 80
 
-# Run Nginx in foreground
-CMD ["nginx", "-g", "daemon off;"]
+# Render nginx.conf from env + container DNS resolver and start Nginx in foreground
+ENTRYPOINT ["/usr/local/bin/start-nginx.sh"]

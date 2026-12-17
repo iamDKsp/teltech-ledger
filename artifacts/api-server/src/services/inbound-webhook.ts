@@ -2,7 +2,7 @@ import {
   db, clientsTable, clientSalesTable, clientContractsTable, saleItemsTable, projectsTable, financialAccountsTable,
   financialTransactionsTable, financialAuditLogsTable, inboundWebhookEntitiesTable, inboundWebhookEventsTable,
 } from "@workspace/db";
-import { and, eq, gte, sql } from "drizzle-orm";
+import { and, eq, gte, isNull, sql } from "drizzle-orm";
 import { enqueuePaymentReceipt, triggerImmediateWorker } from "./whatsapp-automation";
 import { enqueueDueLeadCadenceMessages, markMatchingLeadsConverted, upsertDemoLeadFromWebhook } from "./lead-cadence";
 import { parseDay } from "./sales-schedule";
@@ -252,7 +252,7 @@ class WebhookSync {
     if (row && row.item.fixedAmount !== data.monthlyAmount && data.monthlyAmount > 0) {
       const changed = await this.tx.update(financialTransactionsTable).set({ amount: data.monthlyAmount, updatedAt: new Date() })
         .where(and(eq(financialTransactionsTable.workspaceId, this.config.workspaceId), eq(financialTransactionsTable.saleItemId, item.id),
-          eq(financialTransactionsTable.status, "pending"), gte(financialTransactionsTable.dueDate, parseDay(data.effectiveDate)!)))
+          eq(financialTransactionsTable.status, "pending"), gte(financialTransactionsTable.dueDate, parseDay(data.effectiveDate)!), isNull(financialTransactionsTable.deletedAt)))
         .returning({ id: financialTransactionsTable.id });
       for (const charge of changed) await this.audit("webhook_price_changed", data.externalId, charge.id, { amount: data.monthlyAmount, effectiveDate: data.effectiveDate });
     }
@@ -288,6 +288,7 @@ class WebhookSync {
       const candidates = await this.tx.select().from(financialTransactionsTable).where(and(
         eq(financialTransactionsTable.workspaceId, this.config.workspaceId), eq(financialTransactionsTable.saleItemId, item.id),
         eq(financialTransactionsTable.type, "inflow"), eq(financialTransactionsTable.referenceMonth, data.referenceMonth),
+        isNull(financialTransactionsTable.deletedAt),
       )).for("update");
       if (candidates.length > 1) throw new WebhookError(409, "invoice_match_ambiguous", "Mais de uma fatura neste contrato e competência. Reconcile as cobranças antes de integrar.");
       if (candidates.length === 1) {

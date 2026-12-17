@@ -49,7 +49,7 @@ export const emptySettings: WhatsAppSettings = {
   pixKeyType: "auto",
   pixMerchantName: "",
   pixMerchantCity: "",
-  pixDeliveryMode: "text",
+  pixDeliveryMode: "native",
   withdrawalAlertsEnabled: false,
   expenseAlertsEnabled: true,
   movementAlertsEnabled: true,

@@ -10,7 +10,7 @@ import makeWASocket, {
   downloadContentFromMessage,
 } from "@whiskeysockets/baileys";
 import { db, clientsTable, demoLeadsTable, financialTransactionsTable, whatsappConnectionsTable, whatsappMessagesTable, whatsappContactsTable, usersTable, workspaceMembersTable } from "@workspace/db";
-import { and, desc, eq, inArray, isNotNull, or } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, or } from "drizzle-orm";
 import pino from "pino";
 import QRCode from "qrcode";
 import { logger } from "../lib/logger";
@@ -90,24 +90,43 @@ export function canonicalBrazilianPhone(raw: string | null | undefined): string 
   return normalized;
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Tempo esgotado (${label})`)), ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 /**
  * Checks whether two phone numbers refer to the exact same WhatsApp contact,
  * factoring in Brazilian 9th digit variations and country codes.
+ * Rejects short/malformed numbers so partial strings never falsely match.
  */
 export function phonesMatch(a: string | null | undefined, b: string | null | undefined): boolean {
   if (!a || !b) return false;
   const canA = canonicalBrazilianPhone(a);
   const canB = canonicalBrazilianPhone(b);
-  if (canA && canB && canA === canB) return true;
+  if (canA && canB) {
+    if (canA === canB) return true;
+    // Two valid normalized E.164 numbers that differ canonically are different phones
+    return false;
+  }
 
   const normA = normalizeWhatsAppPhone(a);
   const normB = normalizeWhatsAppPhone(b);
-  if (normA && normB && normA === normB) return true;
+  if (normA && normB) return normA === normB;
 
   const digA = a.replace(/\D/g, "");
   const digB = b.replace(/\D/g, "");
-  if (digA && digB && (digA === digB || digA.endsWith(digB) || digB.endsWith(digA))) {
-    return true;
+  // Only allow exact or country-code-stripped suffix match on full phone lengths (>= 10 digits)
+  if (digA.length >= 10 && digB.length >= 10) {
+    if (digA === digB) return true;
+    if (digA.length >= 12 && digA.startsWith("55") && digA.slice(2) === digB) return true;
+    if (digB.length >= 12 && digB.startsWith("55") && digB.slice(2) === digA) return true;
   }
   return false;
 }
@@ -121,7 +140,7 @@ export async function resolveDestinationJid(session: Session, phone: string): Pr
   if (!normalized) throw new Error("Telefone de destino inválido");
 
   try {
-    const [result] = (await session.socket.onWhatsApp(normalized).catch(() => [])) ?? [];
+    const [result] = (await withTimeout(session.socket.onWhatsApp(normalized), 8_000, "onWhatsApp").catch(() => [])) ?? [];
     if (result?.exists && result.jid) {
       return result.jid;
     }
@@ -129,7 +148,7 @@ export async function resolveDestinationJid(session: Session, phone: string): Pr
     // If Brazilian 13 digits (with 9), try 12 digits (without 9)
     if (normalized.startsWith("55") && normalized.length === 13) {
       const without9 = `55${normalized.slice(2, 4)}${normalized.slice(5)}`;
-      const [alt] = (await session.socket.onWhatsApp(without9).catch(() => [])) ?? [];
+      const [alt] = (await withTimeout(session.socket.onWhatsApp(without9), 8_000, "onWhatsApp").catch(() => [])) ?? [];
       if (alt?.exists && alt.jid) {
         return alt.jid;
       }
@@ -138,7 +157,7 @@ export async function resolveDestinationJid(session: Session, phone: string): Pr
     // If Brazilian 12 digits (without 9), try 13 digits (with 9)
     if (normalized.startsWith("55") && normalized.length === 12) {
       const with9 = `55${normalized.slice(2, 4)}9${normalized.slice(4)}`;
-      const [alt] = (await session.socket.onWhatsApp(with9).catch(() => [])) ?? [];
+      const [alt] = (await withTimeout(session.socket.onWhatsApp(with9), 8_000, "onWhatsApp").catch(() => [])) ?? [];
       if (alt?.exists && alt.jid) {
         return alt.jid;
       }
@@ -416,14 +435,65 @@ export async function downloadAndStoreMedia(
   };
 }
 
-async function processIncomingMessages(workspaceId: string, session: Session, messages: any[]): Promise<void> {
-  for (const item of messages) {
-    // Determine counterparty JID from all available Baileys key fields
-    const rawJid = item.key?.remoteJidAlt || item.key?.participantPn || item.key?.remoteJid || item.key?.participant;
-    if (!rawJid) continue;
+/**
+ * Extracts a real phone-based JID (`@s.whatsapp.net`) from a Baileys v7 message key.
+ * In Baileys v7, `remoteJidAlt` can be an opaque `@lid` when `remoteJid` is already `@s.whatsapp.net`,
+ * so we ALWAYS prefer `@s.whatsapp.net` candidates first and only fall back to LID->PN mapping.
+ */
+async function resolveCounterpartyPhoneJid(session: Session, key: any): Promise<string | null> {
+  const candidates = [
+    key?.remoteJid,
+    key?.remoteJidAlt,
+    key?.participantPn,
+    key?.participant,
+  ].filter((v): v is string => typeof v === "string" && v.length > 0);
 
-    // Ignore group chats and status broadcasts
-    if (rawJid.endsWith("@g.us") || rawJid.includes("status@broadcast")) continue;
+  if (candidates.length === 0) return null;
+
+  // Ignore groups, status broadcasts, and WhatsApp channels/newsletters
+  if (
+    candidates.some(
+      (j) => j.endsWith("@g.us") || j.includes("status@broadcast") || j.endsWith("@newsletter"),
+    )
+  ) {
+    return null;
+  }
+
+  // 1. Prefer an explicit phone JID (@s.whatsapp.net or @c.us)
+  const pnJid = candidates.find((j) => j.endsWith("@s.whatsapp.net") || j.endsWith("@c.us"));
+  if (pnJid) return pnJid;
+
+  // 2. If only a @lid JID was provided, resolve via Baileys v7 signalRepository.lidMapping
+  const lidJid = candidates.find((j) => j.endsWith("@lid"));
+  if (lidJid) {
+    try {
+      const lidMapping = (session.socket as any)?.signalRepository?.lidMapping;
+      if (typeof lidMapping?.getPNForLID === "function") {
+        const mapped = await lidMapping.getPNForLID(lidJid);
+        if (typeof mapped === "string" && mapped.length > 0) {
+          return mapped.includes("@") ? mapped : `${mapped}@s.whatsapp.net`;
+        }
+      }
+    } catch {
+      // ignore mapping error
+    }
+    // Never treat an unresolved opaque @lid as a phone number!
+    return null;
+  }
+
+  return null;
+}
+
+async function processIncomingMessages(
+  workspaceId: string,
+  session: Session,
+  messages: any[],
+  upsertType: string = "notify",
+): Promise<void> {
+  for (const item of messages) {
+    // Resolve real phone JID (never confuse Baileys v7 @lid with a phone number)
+    const rawJid = await resolveCounterpartyPhoneJid(session, item.key);
+    if (!rawJid) continue;
 
     const jidClean = rawJid.split("@")[0].split(":")[0];
     const normalizedSender = normalizeWhatsAppPhone(jidClean);
@@ -434,31 +504,69 @@ async function processIncomingMessages(workspaceId: string, session: Session, me
     if (!text) continue;
 
     const isFromMe = Boolean(item.key?.fromMe);
+    const waId: string | null = item.key?.id ?? null;
 
-    // If outbound, check if already recorded by sendManualTextMessage or queue to prevent duplicates
-    if (isFromMe && item.key?.id) {
-      if (systemSentMessageIds.has(item.key.id)) {
+    // If outbound, rigorously check if already recorded by sendWhatsAppMessage / sendManualTextMessage to prevent duplicates
+    if (isFromMe) {
+      if (waId && systemSentMessageIds.has(waId)) {
         continue;
       }
       try {
-        const [existing] = await db.select({ id: whatsappMessagesTable.id })
+        if (waId) {
+          const [existingById] = await db.select({ id: whatsappMessagesTable.id })
+            .from(whatsappMessagesTable)
+            .where(and(
+              eq(whatsappMessagesTable.workspaceId, workspaceId),
+              or(
+                eq(whatsappMessagesTable.waMessageId, waId),
+                eq(whatsappMessagesTable.dedupeKey, `outbound:${workspaceId}:${waId}`),
+                eq(whatsappMessagesTable.dedupeKey, `manual:${workspaceId}:${waId}`),
+              ),
+            ))
+            .limit(1);
+
+          if (existingById) {
+            continue;
+          }
+        }
+
+        // Also check recent outbound messages to this same phone (handles Pix BTTN/C0DE sub-messages & reconnect echoes)
+        const recentWindow = new Date(Date.now() - 3 * 60_000);
+        const recentOutbound = await db.select({
+          id: whatsappMessagesTable.id,
+          recipient: whatsappMessagesTable.recipient,
+          body: whatsappMessagesTable.body,
+          waMessageId: whatsappMessagesTable.waMessageId,
+        })
           .from(whatsappMessagesTable)
           .where(and(
             eq(whatsappMessagesTable.workspaceId, workspaceId),
-            or(
-              eq(whatsappMessagesTable.waMessageId, item.key.id),
-              eq(whatsappMessagesTable.dedupeKey, `outbound:${workspaceId}:${item.key.id}`),
-              eq(whatsappMessagesTable.dedupeKey, `manual:${workspaceId}:${item.key.id}`)
-            )
-          ))
-          .limit(1);
+            eq(whatsappMessagesTable.direction, "outbound"),
+            gte(whatsappMessagesTable.createdAt, recentWindow),
+          ));
 
-        if (existing) {
-          // Message already persisted when sent from web cockpit
+        const trimmedText = text.trim();
+        const isPixBrCode = /^000201/.test(trimmedText);
+        const isSubMessageId = Boolean(waId && (waId.endsWith("BTTN") || waId.endsWith("C0DE")));
+        const idPrefix = waId && isSubMessageId ? waId.slice(0, 28) : null;
+
+        const alreadyRecorded = recentOutbound.some((row) => {
+          if (!phonesMatch(row.recipient, canonicalSender || normalizedSender || jidClean)) return false;
+          if (idPrefix && row.waMessageId && row.waMessageId.startsWith(idPrefix)) return true;
+          const rowBody = row.body.trim();
+          if (rowBody === trimmedText) return true;
+          if (isPixBrCode && rowBody.includes(trimmedText)) return true;
+          // Outbound interactive Pix card echo ("💰 *Valor*: ...")
+          if (trimmedText.includes("🔑 *Chave (") && rowBody.includes("Pix Copia e Cola")) return true;
+          return false;
+        });
+
+        if (alreadyRecorded) {
+          if (waId) rememberSystemSentId(waId);
           continue;
         }
       } catch (err) {
-        logger.warn({ err, workspaceId, waId: item.key.id }, "Error checking existing message deduplication");
+        logger.warn({ err, workspaceId, waId }, "Error checking existing message deduplication");
       }
     }
 
@@ -635,23 +743,26 @@ async function processIncomingMessages(workspaceId: string, session: Session, me
         // Selecionar foto do contato/cliente caso cadastrado, ou fallback para ícone do sistema
         const contactPhoto = matchingClient?.photoUrl || matchingMember?.avatarUrl || "/apple-touch-icon.png";
 
-        // Enviar notificação push imediata para os celulares (iPhone/Android) e navegadores inscritos
-        void sendPushNotificationToWorkspace(workspaceId, {
-          title: resolvedSenderName,
-          body: previewText,
-          icon: contactPhoto,
-          badge: "/favicon-32x32.png",
-          tag: `wa-${cleanSender}`,
-          data: {
-            url: `/monitoramento?phone=${encodeURIComponent(cleanSender)}`,
-            senderPhone: cleanSender,
-            senderName: resolvedSenderName,
-            isPartner,
-            type: "whatsapp_incoming",
-          },
-        }).catch((pushErr) => {
-          logger.warn({ pushErr, workspaceId }, "Falha ao disparar push notification de mensagem recebida");
-        });
+        // Enviar notificação push imediata apenas para mensagens novas em tempo real (não histórico/reconexão)
+        const isFreshMessage = Math.abs(Date.now() - sentAt.getTime()) < 10 * 60_000;
+        if (upsertType === "notify" && isFreshMessage) {
+          void sendPushNotificationToWorkspace(workspaceId, {
+            title: resolvedSenderName,
+            body: previewText,
+            icon: contactPhoto,
+            badge: "/favicon-32x32.png",
+            tag: `wa-${cleanSender}`,
+            data: {
+              url: `/monitoramento?phone=${encodeURIComponent(cleanSender)}`,
+              senderPhone: cleanSender,
+              senderName: resolvedSenderName,
+              isPartner,
+              type: "whatsapp_incoming",
+            },
+          }).catch((pushErr) => {
+            logger.warn({ pushErr, workspaceId }, "Falha ao disparar push notification de mensagem recebida");
+          });
+        }
       }
     } catch (err) {
       logger.error({ err, workspaceId, jidClean }, "Failed to persist WhatsApp message from messages.upsert");
@@ -663,15 +774,16 @@ function disconnectedReason(error: unknown): number | undefined {
   return (error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
 }
 
-function scheduleReconnect(workspaceId: string, session: Session, immediate = false): void {
+function scheduleReconnect(workspaceId: string, session: Session, immediate = false, minDelayMs = 0): void {
   if (session.stopped || sessions.get(workspaceId) !== session) return;
   if (session.reconnectTimer) {
     clearTimeout(session.reconnectTimer);
     session.reconnectTimer = null;
   }
-  const delay = immediate
+  const baseDelay = immediate
     ? 500
-    : Math.min(25_000, 1_500 * 2 ** Math.min(session.reconnectAttempt, 4));
+    : Math.min(30_000, 1_500 * 2 ** Math.min(session.reconnectAttempt, 4));
+  const delay = Math.max(baseDelay, minDelayMs);
   session.reconnectAttempt += 1;
   session.reconnectTimer = setTimeout(() => {
     session.reconnectTimer = null;
@@ -761,12 +873,12 @@ async function createSocket(workspaceId: string): Promise<void> {
     });
   });
 
-  socket.ev.on("messages.upsert", ({ messages }) => {
+  socket.ev.on("messages.upsert", ({ messages, type }) => {
     if (sessions.get(workspaceId) !== session || session.stopped) return;
     void processOptOut(workspaceId, messages).catch((error) => {
       logger.error({ err: error, workspaceId }, "WhatsApp opt-out processing failed");
     });
-    void processIncomingMessages(workspaceId, session, messages).catch((error) => {
+    void processIncomingMessages(workspaceId, session, messages, type ?? "notify").catch((error) => {
       logger.error({ err: error, workspaceId }, "WhatsApp incoming message processing failed");
     });
   });
@@ -839,11 +951,16 @@ async function createSocket(workspaceId: string): Promise<void> {
           if (finalizing.get(workspaceId) === cleanup) finalizing.delete(workspaceId);
         });
       } else {
+        const isReplaced = reason === DisconnectReason.connectionReplaced;
         if (reason !== DisconnectReason.restartRequired) {
-          session.lastError = reason ? `Reconectando sessão (${reason})…` : null;
+          session.lastError = isReplaced
+            ? "Sessão substituída por outra conexão; aguardando para reconectar…"
+            : reason
+            ? `Reconectando sessão (${reason})…`
+            : null;
         }
         const immediate = reason === DisconnectReason.restartRequired;
-        scheduleReconnect(workspaceId, session, immediate);
+        scheduleReconnect(workspaceId, session, immediate, isReplaced ? 25_000 : 0);
       }
       logger.warn({ workspaceId, reason }, "WhatsApp disconnected");
     }
@@ -901,14 +1018,11 @@ export async function getWhatsAppStatus(workspaceId: string): Promise<{
 
   const isActivelyConnectingOrConnected =
     session && !session.stopped && ["connecting", "qr", "connected"].includes(session.status);
+  const hasScheduledReconnect = Boolean(session && !session.stopped && session.reconnectTimer);
 
-  // Auto-connect whenever a paired session is found in "disconnected" or missing state
-  if (configured && stored.paired && !isActivelyConnectingOrConnected && session?.status !== "logged_out") {
+  // Auto-connect whenever a paired session is missing or disconnected WITHOUT a pending backoff timer
+  if (configured && stored.paired && !isActivelyConnectingOrConnected && !hasScheduledReconnect && session?.status !== "logged_out") {
     if (!connecting.has(workspaceId) && !finalizing.has(workspaceId)) {
-      if (session?.reconnectTimer) {
-        clearTimeout(session.reconnectTimer);
-        session.reconnectTimer = null;
-      }
       void connectWhatsApp(workspaceId).catch((error) => {
         logger.error({ err: error, workspaceId }, "WhatsApp auto-connect from status check failed");
       });
@@ -975,11 +1089,14 @@ export async function sendWhatsAppText(workspaceId: string, recipient: string, b
   const session = await ensureConnectedSession(workspaceId);
   const phone = normalizeWhatsAppPhone(recipient);
   if (!phone) throw new Error("Telefone de destino inválido");
+  const target = await resolveDestinationJid(session, phone);
   const id = stableMessageId(messageId);
   rememberSystemSentId(id);
-  const result = await session.socket.sendMessage(`${phone}@s.whatsapp.net`, { text: body }, {
-    messageId: id,
-  });
+  const result = await withTimeout(
+    session.socket.sendMessage(target, { text: body }, { messageId: id }),
+    25_000,
+    "sendMessage",
+  );
   rememberSystemSentId(result?.key?.id);
   return result?.key?.id ?? null;
 }
@@ -993,8 +1110,21 @@ export async function checkWhatsAppNumber(workspaceId: string, recipient: string
   const session = await ensureConnectedSession(workspaceId);
   const phone = normalizeWhatsAppPhone(recipient);
   if (!phone) throw new Error("Telefone de destino inválido");
-  const [result] = (await session.socket.onWhatsApp(phone)) ?? [];
-  return { phone, exists: Boolean(result?.exists), jid: result?.exists ? result.jid : null };
+  const [result] = (await withTimeout(session.socket.onWhatsApp(phone), 10_000, "onWhatsApp")) ?? [];
+  if (result?.exists && result.jid) {
+    return { phone, exists: true, jid: result.jid };
+  }
+  if (phone.startsWith("55") && phone.length === 13) {
+    const without9 = `55${phone.slice(2, 4)}${phone.slice(5)}`;
+    const [alt] = (await withTimeout(session.socket.onWhatsApp(without9), 10_000, "onWhatsApp").catch(() => [])) ?? [];
+    if (alt?.exists && alt.jid) return { phone, exists: true, jid: alt.jid };
+  }
+  if (phone.startsWith("55") && phone.length === 12) {
+    const with9 = `55${phone.slice(2, 4)}9${phone.slice(4)}`;
+    const [alt] = (await withTimeout(session.socket.onWhatsApp(with9), 10_000, "onWhatsApp").catch(() => [])) ?? [];
+    if (alt?.exists && alt.jid) return { phone, exists: true, jid: alt.jid };
+  }
+  return { phone, exists: false, jid: null };
 }
 
 export interface PixAttachment {
@@ -1101,36 +1231,41 @@ async function sendNativePix(session: Session, jid: string, message: OutboundMes
   const relayId = generated.key.id ?? messageId;
   rememberSystemSentId(relayId);
 
-  await session.socket.relayMessage(jid, generated.message!, {
-    messageId: relayId,
-    additionalNodes: [
-      {
-        tag: "biz",
-        attrs: {},
-        content: [
-          {
-            tag: "interactive",
-            attrs: { type: "native_flow", v: "1" },
-            content: [
-              {
-                tag: "native_flow",
-                attrs: { v: "9", name: "payment_info" },
-              },
-            ],
-          },
-        ],
-      },
-    ],
-  });
+  await withTimeout(
+    session.socket.relayMessage(jid, generated.message!, {
+      messageId: relayId,
+      additionalNodes: [
+        {
+          tag: "biz",
+          attrs: {},
+          content: [
+            {
+              tag: "interactive",
+              attrs: { type: "native_flow", v: "1" },
+              content: [
+                {
+                  tag: "native_flow",
+                  attrs: { v: "9", name: "payment_info" },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }),
+    20_000,
+    "relayNativePix",
+  );
   return relayId;
 }
 
 /**
  * Envia uma mensagem completa. Com Pix:
  *  - envia o texto principal da cobrança (com a chave Pix);
- *  - envia o cartão interativo com botão de Pix do WhatsApp (payment_info + cta_copy);
- *  - envia em seguida a mensagem limpa somente com o código Pix Copia e Cola (fácil de copiar com 1 toque em qualquer aparelho).
- * `jid` opcional permite usar o JID já confirmado por checkWhatsAppNumber.
+ *  - quando pixMode === "native", envia o cartão interativo com botão de Pix do WhatsApp;
+ *  - envia em seguida a mensagem limpa somente com o código Pix Copia e Cola.
+ * Após o envio confirmado do texto principal, falhas nos anexos Pix secundários NÃO
+ * relançam erro para evitar reenvio duplicado da cobrança inteira.
  */
 export async function sendWhatsAppMessage(
   workspaceId: string,
@@ -1147,7 +1282,11 @@ export async function sendWhatsAppMessage(
 
   const text = withFooter(message.text, message.footer);
   rememberSystemSentId(id);
-  const sent = await session.socket.sendMessage(target, { text }, { messageId: id });
+  const sent = await withTimeout(
+    session.socket.sendMessage(target, { text }, { messageId: id }),
+    25_000,
+    "sendMessage",
+  );
   const primaryWaId = sent?.key?.id ?? id;
   rememberSystemSentId(primaryWaId);
 
@@ -1157,11 +1296,12 @@ export async function sendWhatsAppMessage(
 
   let fallbackReason: string | undefined;
   let nativeSent = false;
-  if (message.pix.code) {
+  if (message.pix.code && message.pixMode === "native") {
     try {
       const btnId = `${id.slice(0, 28)}BTTN`;
       rememberSystemSentId(btnId);
-      await sendNativePix(session, target, { ...message, pix: message.pix }, btnId);
+      const relayId = await sendNativePix(session, target, { ...message, pix: message.pix }, btnId);
+      rememberSystemSentId(relayId);
       nativeSent = true;
     } catch (error) {
       fallbackReason = error instanceof Error ? error.message : "Falha no botão de Pix";
@@ -1170,10 +1310,20 @@ export async function sendWhatsAppMessage(
   }
 
   if (message.pix.code) {
-    const codeId = `${id.slice(0, 28)}C0DE`;
-    rememberSystemSentId(codeId);
-    const codeSent = await session.socket.sendMessage(target, { text: message.pix.code }, { messageId: codeId });
-    rememberSystemSentId(codeSent?.key?.id);
+    try {
+      const codeId = `${id.slice(0, 28)}C0DE`;
+      rememberSystemSentId(codeId);
+      const codeSent = await withTimeout(
+        session.socket.sendMessage(target, { text: message.pix.code }, { messageId: codeId }),
+        20_000,
+        "sendPixCode",
+      );
+      rememberSystemSentId(codeSent?.key?.id);
+    } catch (error) {
+      const codeErr = error instanceof Error ? error.message : "Falha no código Pix Copia e Cola";
+      fallbackReason = fallbackReason ? `${fallbackReason}; ${codeErr}` : codeErr;
+      logger.warn({ workspaceId, reason: codeErr }, "WhatsApp Copia e Cola follow-up failed after primary message sent");
+    }
   }
 
   return {
@@ -1194,15 +1344,12 @@ export async function restoreWhatsAppSessions(): Promise<void> {
   for (const row of rows) {
     const existing = sessions.get(row.workspaceId);
     const isActive = existing && !existing.stopped && ["connecting", "qr", "connected"].includes(existing.status);
-    if (isActive || connecting.has(row.workspaceId) || finalizing.has(row.workspaceId)) {
+    const hasScheduledReconnect = Boolean(existing && !existing.stopped && existing.reconnectTimer);
+    if (isActive || hasScheduledReconnect || connecting.has(row.workspaceId) || finalizing.has(row.workspaceId)) {
       continue;
     }
     const stored = await readStoredWhatsAppCredsInfo(row.workspaceId);
     if (!stored.paired) continue;
-    if (existing?.reconnectTimer) {
-      clearTimeout(existing.reconnectTimer);
-      existing.reconnectTimer = null;
-    }
     void connectWhatsApp(row.workspaceId).catch((error) => {
       logger.error({ err: error, workspaceId: row.workspaceId }, "WhatsApp session restore failed");
     });
@@ -1232,13 +1379,18 @@ export async function sendManualTextMessage(
   const session = await ensureConnectedSession(workspaceId);
   const phone = normalizeWhatsAppPhone(recipient);
   if (!phone) throw new Error("Telefone de destino inválido");
+  const canonicalRecipient = canonicalBrazilianPhone(phone) || phone;
 
   const messageId = randomUUID();
   const id = stableMessageId(messageId);
   const target = await resolveDestinationJid(session, phone);
 
   rememberSystemSentId(id);
-  const sent = await session.socket.sendMessage(target, { text }, { messageId: id });
+  const sent = await withTimeout(
+    session.socket.sendMessage(target, { text }, { messageId: id }),
+    25_000,
+    "sendManualText",
+  );
   const waMessageId = sent?.key?.id ?? id;
   rememberSystemSentId(waMessageId);
 
@@ -1251,7 +1403,7 @@ export async function sendManualTextMessage(
     transactionId: options?.transactionId ?? null,
     dedupeKey,
     kind: "manual_chat",
-    recipient: phone,
+    recipient: canonicalRecipient,
     senderPhone: session.phone ?? null,
     senderName: options?.senderName ?? "Nexus",
     direction: "outbound",
@@ -1321,30 +1473,46 @@ export async function sendManualMediaMessage(
   let sent: any;
   rememberSystemSentId(id);
   if (media.mediaType === "image") {
-    sent = await session.socket.sendMessage(target, {
-      image: media.buffer,
-      caption: media.caption || undefined,
-      mimetype: media.mimetype,
-    }, { messageId: id });
+    sent = await withTimeout(
+      session.socket.sendMessage(target, {
+        image: media.buffer,
+        caption: media.caption || undefined,
+        mimetype: media.mimetype,
+      }, { messageId: id }),
+      35_000,
+      "sendManualImage",
+    );
   } else if (media.mediaType === "audio") {
-    sent = await session.socket.sendMessage(target, {
-      audio: media.buffer,
-      mimetype: media.mimetype || "audio/mp4",
-      ptt: true,
-    }, { messageId: id });
+    sent = await withTimeout(
+      session.socket.sendMessage(target, {
+        audio: media.buffer,
+        mimetype: media.mimetype || "audio/mp4",
+        ptt: true,
+      }, { messageId: id }),
+      35_000,
+      "sendManualAudio",
+    );
   } else if (media.mediaType === "video") {
-    sent = await session.socket.sendMessage(target, {
-      video: media.buffer,
-      caption: media.caption || undefined,
-      mimetype: media.mimetype || "video/mp4",
-    }, { messageId: id });
+    sent = await withTimeout(
+      session.socket.sendMessage(target, {
+        video: media.buffer,
+        caption: media.caption || undefined,
+        mimetype: media.mimetype || "video/mp4",
+      }, { messageId: id }),
+      45_000,
+      "sendManualVideo",
+    );
   } else {
-    sent = await session.socket.sendMessage(target, {
-      document: media.buffer,
-      mimetype: media.mimetype,
-      fileName: media.filename || "documento.pdf",
-      caption: media.caption || undefined,
-    }, { messageId: id });
+    sent = await withTimeout(
+      session.socket.sendMessage(target, {
+        document: media.buffer,
+        mimetype: media.mimetype,
+        fileName: media.filename || "documento.pdf",
+        caption: media.caption || undefined,
+      }, { messageId: id }),
+      35_000,
+      "sendManualDocument",
+    );
   }
 
   const waMessageId = sent?.key?.id ?? id;
@@ -1366,7 +1534,7 @@ export async function sendManualMediaMessage(
     transactionId: options?.transactionId ?? null,
     dedupeKey,
     kind: "manual_chat",
-    recipient: phone,
+    recipient: canonicalBrazilianPhone(phone) || phone,
     senderPhone: session.phone ?? null,
     senderName: options?.senderName ?? "Operador (Celular)",
     direction: "outbound",

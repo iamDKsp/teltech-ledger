@@ -360,7 +360,12 @@ export interface PixTextOptions {
 
 /** Bloco {pix}: instrução curta que acompanha o botão ou o código Copia e Cola. */
 export function pixInstructions(options: PixTextOptions): string {
-  if (options.mode === "native") return "Para pagar, toque no botão de *Pix* logo abaixo. 👇";
+  if (options.mode === "native") {
+    return [
+      `🔑 *Chave Pix* (${options.typeLabel}): ${options.key}`,
+      "Para pagar, toque no botão de *Pix* ou copie o código *Pix Copia e Cola* logo abaixo. 👇",
+    ].join("\n");
+  }
   return [
     `🔑 *Chave Pix* (${options.typeLabel}): ${options.key}`,
     "O código *Pix Copia e Cola* vai na mensagem a seguir. 👇",

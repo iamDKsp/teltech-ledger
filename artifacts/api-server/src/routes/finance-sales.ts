@@ -10,7 +10,7 @@ import {
   workspaceMembersTable,
   financialTransactionsTable,
 } from "@workspace/db";
-import { and, eq, gte, inArray, desc } from "drizzle-orm";
+import { and, eq, gte, inArray, desc, isNull } from "drizzle-orm";
 import { requireAuth } from "../middlewares/auth";
 import type { AuthenticatedRequest } from "../middlewares/auth";
 import {
@@ -563,7 +563,7 @@ router.get("/sales", requireAuth, async (req: Request, res: Response) => {
           dueDate: financialTransactionsTable.dueDate,
         })
         .from(financialTransactionsTable)
-        .where(and(eq(financialTransactionsTable.workspaceId, workspaceId), inArray(financialTransactionsTable.saleId, saleIds))),
+        .where(and(eq(financialTransactionsTable.workspaceId, workspaceId), inArray(financialTransactionsTable.saleId, saleIds), isNull(financialTransactionsTable.deletedAt))),
     ]);
 
     const now = new Date();
@@ -822,6 +822,7 @@ router.put("/sales/:id/status", requireAuth, async (req: Request, res: Response)
               eq(financialTransactionsTable.saleId, id),
               eq(financialTransactionsTable.status, "pending"),
               gte(financialTransactionsTable.dueDate, todayNoonUTC()),
+              isNull(financialTransactionsTable.deletedAt),
             ),
           )
           .returning({ id: financialTransactionsTable.id });
