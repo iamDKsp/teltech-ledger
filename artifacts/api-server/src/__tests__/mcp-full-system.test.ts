@@ -290,3 +290,52 @@ test("biblioteca dinâmica de API & MCP (/mcp-docs) gera payloads, boas prática
   assert.equal(baixa.examples.confirmedArgs?.confirmado, true);
   assert.ok(typeof baixa.examples.confirmedArgs?.idempotency_key === "string");
 });
+
+test("migração histórica MCP: venda_criar (gerar_cobrancas=false), lancamento_criar (data_pagamento + external_id), lancamentos_listar (external_id) e importacao_lote atômica", async () => {
+  const { ALL_MCP_TOOLS } = await loadMcpV2();
+  const { buildFullMcpDocsPayload } = await import("../mcp/docs");
+
+  assert.ok(ALL_MCP_TOOLS.length >= 97, `Esperado >= 97 tools (com importacao_lote), obtido ${ALL_MCP_TOOLS.length}`);
+
+  const vendaCriar = ALL_MCP_TOOLS.find((t) => t.name === "venda_criar");
+  assert.ok(vendaCriar, "venda_criar deve estar registrada");
+  assert.ok(vendaCriar.inputSchema.properties?.gerar_cobrancas, "venda_criar deve aceitar gerar_cobrancas");
+  assert.equal(vendaCriar.inputSchema.properties?.gerar_cobrancas.default, true);
+  assert.ok(vendaCriar.inputSchema.properties?.gerado_ate, "venda_criar deve aceitar gerado_ate");
+
+  const lancCriar = ALL_MCP_TOOLS.find((t) => t.name === "lancamento_criar");
+  assert.ok(lancCriar, "lancamento_criar deve estar registrada");
+  for (const field of [
+    "data_pagamento",
+    "external_id",
+    "contrato_id",
+    "item_contrato_id",
+    "competencia",
+    "atualizar_saldo_conta",
+    "silenciar_notificacoes",
+  ]) {
+    assert.ok(lancCriar.inputSchema.properties?.[field], `lancamento_criar deve aceitar ${field}`);
+  }
+
+  const lancListar = ALL_MCP_TOOLS.find((t) => t.name === "lancamentos_listar");
+  assert.ok(lancListar?.inputSchema.properties?.external_id, "lancamentos_listar deve aceitar filtro external_id");
+
+  const impLote = ALL_MCP_TOOLS.find((t) => t.name === "importacao_lote");
+  assert.ok(impLote, "importacao_lote deve estar registrada");
+  assert.equal(impLote.module, "financeiro");
+  assert.equal(impLote.requiredScope, "financeiro:escrever");
+  assert.equal(impLote.isWrite, true);
+  assert.notEqual(impLote.requiresConfirmation, false, "importacao_lote deve ser Tier 2 com dry_run obrigatório");
+  assert.ok(impLote.inputSchema.properties?.lancamentos, "importacao_lote deve exigir array lancamentos");
+  assert.ok(impLote.inputSchema.properties?.atualizar_saldo_conta);
+  assert.ok(impLote.inputSchema.properties?.ignorar_duplicados_external_id);
+  assert.ok(impLote.inputSchema.properties?.silenciar_notificacoes);
+
+  const docs = buildFullMcpDocsPayload("https://leadger.teltech.com.br");
+  assert.ok(docs.totals.tools >= 97);
+  const impDoc = docs.tools.find((t) => t.name === "importacao_lote");
+  assert.ok(impDoc, "importacao_lote deve aparecer automaticamente na Biblioteca de API");
+  assert.equal(impDoc.riskTier, "tier2_confirmed");
+  assert.equal(impDoc.examples.dryRunArgs.confirmado, false);
+  assert.equal(impDoc.examples.confirmedArgs?.confirmado, true);
+});

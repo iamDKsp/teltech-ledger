@@ -37,9 +37,13 @@ export function ensureFinanceAndMcpSchema(): Promise<void> {
       ALTER TABLE financial_transactions ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP;
       ALTER TABLE financial_transactions ADD COLUMN IF NOT EXISTS deleted_by UUID REFERENCES users(id) ON DELETE SET NULL;
       ALTER TABLE financial_transactions ADD COLUMN IF NOT EXISTS deletion_reason TEXT;
+      ALTER TABLE financial_transactions ADD COLUMN IF NOT EXISTS external_id TEXT;
 
       CREATE INDEX IF NOT EXISTS idx_financial_transactions_deleted_at ON financial_transactions (workspace_id, deleted_at);
       CREATE INDEX IF NOT EXISTS idx_financial_transactions_parent ON financial_transactions (parent_transaction_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_financial_transactions_ws_external_id_uq
+        ON financial_transactions (workspace_id, external_id)
+        WHERE external_id IS NOT NULL AND deleted_at IS NULL;
 
       ALTER TABLE financial_audit_logs ADD COLUMN IF NOT EXISTS actor_type TEXT NOT NULL DEFAULT 'ui';
       ALTER TABLE financial_audit_logs ADD COLUMN IF NOT EXISTS actor_label TEXT;

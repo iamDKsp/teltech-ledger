@@ -78,12 +78,26 @@ const WRITE_BASE_PROPS: Record<string, JsonSchemaProperty> = {
 
 export { buildRecurringSaleSchedule };
 
+function parseOptionalPaymentDate(value: unknown, fieldName = "data_pagamento"): Date | null {
+  if (value === undefined || value === null || value === "") return null;
+  const raw = String(value).trim();
+  if (!raw) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    return parseIsoDateToNoonUtc(raw, fieldName);
+  }
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new FinanceDomainError("validacao", `${fieldName} inválida ("${raw}"). Use YYYY-MM-DD ou ISO-8601.`);
+  }
+  return parsed;
+}
+
 export const WRITE_TOOLS: McpToolDefinition[] = [
   // 1. lancamento_criar
   {
     name: "lancamento_criar",
     description:
-      "Cria lançamento de entrada ou saída (único ou parcelado em lote até 48x). Despesas acima da alçada entram automaticamente como pendentes de aprovação. Requer confirmado=true para gravar.",
+      "Cria lançamento de entrada ou saída (único ou parcelado em lote até 48x). Aceita status_inicial='liquidado' com data_pagamento histórica (YYYY-MM-DD ou ISO), external_id único para evitar duplicação em retries, vínculo a contrato/competência e silenciamento de notificações em migração. Requer confirmado=true para gravar.",
     requiredScope: "financeiro:escrever",
     isWrite: true,
     inputSchema: {
@@ -97,18 +111,43 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         vencimento: { type: "string", description: "Data YYYY-MM-DD" },
         conta_id: { type: "string", description: "UUID da conta (padrão: conta principal)" },
         status_inicial: { type: "string", enum: ["pendente", "liquidado"], default: "pendente" },
+        data_pagamento: {
+          type: "string",
+          description: "Data/hora real do pagamento (YYYY-MM-DD ou ISO-8601) quando status_inicial='liquidado'. Permite importar pagamentos históricos antigos preservando a data original.",
+        },
+        external_id: {
+          type: "string",
+          description: "ID externo/legado único por workspace (evita duplicação em retries ou migração de base antiga).",
+        },
         projeto: { type: "string" },
         cliente_id: { type: "string" },
         socio_id: { type: "string" },
         fornecedor: { type: "string" },
         categoria_id: { type: "string" },
+        contrato_id: { type: "string", description: "UUID opcional da venda/contrato (client_sales.id)." },
+        item_contrato_id: { type: "string", description: "UUID opcional do item do contrato (sale_items.id)." },
+        competencia: { type: "string", description: "Mês de competência YYYY-MM (ex.: 2026-10)." },
+        natureza_receita: { type: "string", enum: ["recorrente", "pontual"] },
+        parcela_atual: { type: "integer", minimum: 1 },
+        parcela_total: { type: "integer", minimum: 1 },
         tipo_custo_dre: {
           type: "string",
           enum: ["operacional_fixa", "cpv", "investimento", "pro_labore_dividendos", "marketing", "impostos_taxas"],
         },
         forma_pagamento: { type: "string", enum: ["pix", "boleto", "cartao", "transferencia", "dinheiro"] },
+        comprovante_url: { type: "string" },
         observacao: { type: "string" },
+        observacao_baixa: { type: "string" },
         pausar_regua_whatsapp: { type: "boolean", default: false },
+        atualizar_saldo_conta: {
+          type: "boolean",
+          default: true,
+          description: "true (padrão) credita/debita a conta quando status_inicial='liquidado'; false mantém o saldo da conta inalterado (útil se o saldo inicial da conta já inclui o histórico).",
+        },
+        silenciar_notificacoes: {
+          type: "boolean",
+          description: "true evita enfileirar recibos/alertas no WhatsApp (ativado automaticamente quando data_pagamento é anterior a hoje).",
+        },
         parcelas: {
           type: "object",
           properties: {
@@ -131,6 +170,15 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       });
       const dueDate = parseIsoDateToNoonUtc(args.vencimento, "vencimento");
       const statusDb = args.status_inicial ? normalizeTxStatusToDb(String(args.status_inicial)) : "pending";
+      const explicitPaidAt = parseOptionalPaymentDate(args.data_pagamento, "data_pagamento");
+      const todayISO = todaySaoPauloISO();
+      const paidAtDateISO = explicitPaidAt ? formatDateISO(explicitPaidAt) : null;
+      const isHistoricalPaid = statusDb === "paid" && Boolean(paidAtDateISO && paidAtDateISO < todayISO);
+      const rawExternalId = typeof args.external_id === "string" && args.external_id.trim() ? args.external_id.trim() : null;
+      const atualizarSaldoConta = args.atualizar_saldo_conta !== false;
+      const silenciarNotificacoes =
+        args.silenciar_notificacoes === true || (args.silenciar_notificacoes !== false && (isHistoricalPaid || Boolean(rawExternalId)));
+
       const costTypeDb = normalizeCostTypeToDb(args.tipo_custo_dre as string | undefined, dbType);
       const paymentMethodDb = normalizePaymentMethodToDb(args.forma_pagamento as string | undefined);
       const { projectId, projectName } = await resolveProjectId(wsId, args.projeto);
@@ -162,6 +210,35 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       }
       const modo = parcelasObj?.modo === "valor_total" ? "valor_total" : "valor_por_parcela";
 
+      // Deduplication check by external_id
+      const candidateExternalIds = rawExternalId
+        ? qty === 1
+          ? [rawExternalId]
+          : Array.from({ length: qty }, (_, idx) => `${rawExternalId}-p${idx + 1}`)
+        : [];
+      if (candidateExternalIds.length > 0) {
+        const existingByExt = await db
+          .select({ id: financialTransactionsTable.id, externalId: financialTransactionsTable.externalId })
+          .from(financialTransactionsTable)
+          .where(
+            and(
+              eq(financialTransactionsTable.workspaceId, wsId),
+              inArray(financialTransactionsTable.externalId, candidateExternalIds),
+              isNull(financialTransactionsTable.deletedAt),
+            ),
+          );
+        if (existingByExt.length > 0) {
+          throw new FinanceDomainError(
+            "conflito_estado",
+            `Já existe lançamento ativo com external_id "${existingByExt[0].externalId}".`,
+            {
+              external_id: existingByExt[0].externalId,
+              lancamento_existente_id: existingByExt[0].id,
+            },
+          );
+        }
+      }
+
       const [rule] = await db
         .select()
         .from(financialApprovalRulesTable)
@@ -177,14 +254,20 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
 
       const planned = amounts.map((amt, idx) => {
         const instDue = addMonthsClamped(dueDate, idx);
-        // Via MCP: despesas acima da alçada SEMPRE caem em aprovação cruzada!
-        const requiresApproval = dbType === "outflow" && amt > maxAuto;
-        const effectiveStatus = requiresApproval ? "pending" : idx === 0 ? statusDb : "pending";
+        // Despesas novas acima da alçada caem em aprovação cruzada; pagamentos históricos já liquidados (com data_pagamento passada) entram aprovados.
+        const isPaidItem = idx === 0 && statusDb === "paid";
+        const bypassAlcadaHistorico = isPaidItem && isHistoricalPaid;
+        const requiresApproval = dbType === "outflow" && amt > maxAuto && !bypassAlcadaHistorico;
+        const effectiveStatus = requiresApproval ? "pending" : isPaidItem ? "paid" : "pending";
+        const effectivePaidAt = effectiveStatus === "paid" ? (explicitPaidAt ?? new Date()) : null;
         return {
           parcela: qty > 1 ? `${idx + 1}/${qty}` : "única",
           descricao: qty > 1 ? `${description} (${idx + 1}/${qty})` : description,
           vencimento: formatDateISO(instDue)!,
           dueDate: instDue,
+          pago_em: effectivePaidAt ? formatTimestampSaoPaulo(effectivePaidAt) : null,
+          paidAtDate: effectivePaidAt,
+          external_id: candidateExternalIds[idx] ?? null,
           ...moneyFields(amt),
           status_inicial: effectiveStatus === "paid" ? "liquidado" : "pendente",
           exige_alcada: requiresApproval,
@@ -196,6 +279,12 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       if (planned.some((p) => p.exige_alcada)) {
         avisos.push(`Despesa acima do limite de alçada (${formatBRL(maxAuto)}): será criada aguardando aprovação do outro sócio.`);
       }
+      if (isHistoricalPaid) {
+        avisos.push(`Pagamento histórico detectado (${paidAtDateISO}): entrará liquidado na data informada e notificações WhatsApp serão silenciadas.`);
+      }
+      if (!atualizarSaldoConta && statusDb === "paid") {
+        avisos.push("atualizar_saldo_conta=false: o saldo da conta bancária não será alterado.");
+      }
       if (!accountId) {
         avisos.push("Nenhuma conta bancária ativa encontrada; o lançamento ficará sem conta vinculada.");
       }
@@ -206,19 +295,38 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           `Criar ${qty} lançamento(s) de ${args.tipo} totalizando ${formatBRL(totalCents)} (${description}).`,
           {
             tipo: args.tipo,
+            external_id: rawExternalId,
+            data_pagamento: paidAtDateISO,
+            atualizar_saldo_conta: atualizarSaldoConta,
+            silenciar_notificacoes: silenciarNotificacoes,
             projeto: projectName,
             cliente: clientName,
             socio: partnerName,
             fornecedor: dbType === "outflow" ? (args.fornecedor ?? null) : null,
             conta_id: accountId,
+            contrato_id: isUuid(args.contrato_id) ? args.contrato_id : null,
+            item_contrato_id: isUuid(args.item_contrato_id) ? args.item_contrato_id : null,
+            competencia: typeof args.competencia === "string" ? args.competencia : null,
             total: moneyFields(totalCents),
-            lancamentos_a_gerar: planned.map(({ dueDate: _d, ...rest }) => rest),
+            lancamentos_a_gerar: planned.map(({ dueDate: _d, paidAtDate: _p, ...rest }) => rest),
           },
           avisos,
         );
       }
 
       const groupId = qty > 1 ? randomUUID() : null;
+      const explicitInstNum = args.parcela_atual !== undefined ? Math.max(1, Math.trunc(Number(args.parcela_atual))) : null;
+      const explicitInstTot = args.parcela_total !== undefined ? Math.max(1, Math.trunc(Number(args.parcela_total))) : null;
+      const revenueType =
+        args.natureza_receita === "recorrente"
+          ? "recurring"
+          : args.natureza_receita === "pontual"
+            ? "one_time"
+            : null;
+      const referenceMonth = typeof args.competencia === "string" && /^\d{4}-\d{2}$/.test(args.competencia.trim())
+        ? args.competencia.trim()
+        : null;
+
       const created = await db.transaction(async (tx) => {
         const list = [];
         for (let i = 0; i < planned.length; i++) {
@@ -233,25 +341,34 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
               description: item.descricao,
               amount: item.valor_centavos,
               dueDate: item.dueDate,
-              paidAt: isPaid ? new Date() : null,
+              paidAt: isPaid ? (item.paidAtDate ?? new Date()) : null,
               accountId,
               paymentMethod: paymentMethodDb,
+              receiptUrl: typeof args.comprovante_url === "string" && args.comprovante_url.trim() ? args.comprovante_url.trim() : null,
+              paymentNotes: typeof args.observacao_baixa === "string" && args.observacao_baixa.trim() ? args.observacao_baixa.trim() : null,
+              externalId: item.external_id,
               costType: costTypeDb,
               categoryId: isUuid(args.categoria_id) ? args.categoria_id : null,
               clientId,
               partnerId,
               supplierName: dbType === "outflow" && args.fornecedor ? String(args.fornecedor).trim() : null,
               projectId,
+              saleId: isUuid(args.contrato_id) ? args.contrato_id : null,
+              saleItemId: isUuid(args.item_contrato_id) ? args.item_contrato_id : null,
+              revenueType,
+              referenceMonth,
+              isRecurring: revenueType === "recurring",
+              recurringInterval: revenueType === "recurring" ? "monthly" : null,
               notes: args.observacao ? String(args.observacao).trim() : null,
               approvalStatus: item.exige_alcada ? "pending_approval" : "approved",
-              installmentNumber: qty > 1 ? i + 1 : null,
-              installmentsTotal: qty > 1 ? qty : null,
+              installmentNumber: qty > 1 ? i + 1 : explicitInstNum,
+              installmentsTotal: qty > 1 ? qty : explicitInstTot,
               installmentGroupId: groupId,
               pauseBilling: dbType === "inflow" && args.pausar_regua_whatsapp === true,
             })
             .returning();
 
-          if (isPaid && accountId) {
+          if (isPaid && accountId && atualizarSaldoConta) {
             await updateAccountBalance(tx, accountId, dbType === "inflow" ? row.amount : -row.amount);
           }
 
@@ -266,17 +383,19 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
             afterJson: row as unknown as Record<string, unknown>,
           });
 
-          if (row.type === "outflow") {
-            if (row.costType === "partner_withdrawal" && row.status === "paid") {
-              await enqueueWithdrawalAlert(tx, wsId, row, ctx.actor.userId ?? null);
-            } else if (i === 0 || row.status === "paid") {
-              await enqueueExpenseAlert(tx, wsId, row, ctx.actor.userId ?? null, true);
-            }
-          } else if (row.type === "inflow") {
-            if (row.status === "paid" && row.clientId) {
-              await enqueuePaymentReceipt(tx, wsId, row);
-            } else if (i === 0 || row.status === "paid") {
-              await enqueueMovementAlert(tx, wsId, row, ctx.actor.userId ?? null, row.status === "paid" ? "paid" : "registered");
+          if (!silenciarNotificacoes) {
+            if (row.type === "outflow") {
+              if (row.costType === "partner_withdrawal" && row.status === "paid") {
+                await enqueueWithdrawalAlert(tx, wsId, row, ctx.actor.userId ?? null);
+              } else if (i === 0 || row.status === "paid") {
+                await enqueueExpenseAlert(tx, wsId, row, ctx.actor.userId ?? null, true);
+              }
+            } else if (row.type === "inflow") {
+              if (row.status === "paid" && row.clientId) {
+                await enqueuePaymentReceipt(tx, wsId, row);
+              } else if (i === 0 || row.status === "paid") {
+                await enqueueMovementAlert(tx, wsId, row, ctx.actor.userId ?? null, row.status === "paid" ? "paid" : "registered");
+              }
             }
           }
           list.push(row);
@@ -284,8 +403,9 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         return list;
       });
 
-      triggerImmediateWorker();
-      const todayISO = todaySaoPauloISO();
+      if (!silenciarNotificacoes) {
+        triggerImmediateWorker();
+      }
       return {
         dry_run: false,
         confirmado: true,
@@ -965,6 +1085,15 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         dia_vencimento: { type: "integer", minimum: 1, maximum: 31 },
         data_inicio: { type: "string", description: "YYYY-MM-DD (padrão: hoje)" },
         duracao_meses: { type: "integer", minimum: 1, maximum: 60, default: 6 },
+        gerar_cobrancas: {
+          type: "boolean",
+          default: true,
+          description: "true (padrão) gera cobranças no Livro Caixa; false cria apenas o contrato/venda e seus itens sem gerar lançamentos (ideal para migração histórica sem duplicar mensalidades).",
+        },
+        gerado_ate: {
+          type: "string",
+          description: "Competência YYYY-MM até a qual o agendador automático NÃO deve regerar mensalidades quando gerar_cobrancas=false (padrão: último mês da agenda ou mês atual).",
+        },
         observacoes: { type: "string" },
       },
       required: ["tipo_venda"],
@@ -1053,26 +1182,46 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       const totalSetupCents = entryParcels.reduce((s, p) => s + p.amount, 0);
       const totalMensalidadesCents = monthlySchedule.reduce((s, m) => s + m.valor_centavos, 0);
       const totalContratoCents = totalSetupCents + totalMensalidadesCents;
+      const gerarCobrancas = args.gerar_cobrancas !== false;
+      const explicitGeradoAte =
+        typeof args.gerado_ate === "string" && /^\d{4}-\d{2}$/.test(args.gerado_ate.trim())
+          ? args.gerado_ate.trim()
+          : null;
+      const effectiveGeneratedThrough =
+        explicitGeradoAte ??
+        (monthlySchedule.length > 0 ? monthlySchedule[monthlySchedule.length - 1].competencia : todaySaoPauloISO().slice(0, 7));
 
       if (!ctx.confirmed) {
         return buildDryRunResponse(
           "venda_criar",
-          `Criar venda (${tipoVenda}) para ${clientName}${projectName ? ` — ${projectName}` : ""}: total do contrato ${formatBRL(totalContratoCents)} (${entryParcels.length} parcela(s) de setup + ${monthlySchedule.length} mensalidade(s)).`,
+          gerarCobrancas
+            ? `Criar venda (${tipoVenda}) para ${clientName}${projectName ? ` — ${projectName}` : ""}: total do contrato ${formatBRL(totalContratoCents)} (${entryParcels.length} parcela(s) de setup + ${monthlySchedule.length} mensalidade(s)).`
+            : `Cadastrar APENAS contrato (${tipoVenda}) para ${clientName}${projectName ? ` — ${projectName}` : ""} SEM gerar cobranças (gerar_cobrancas=false, gerado_ate=${effectiveGeneratedThrough}).`,
           {
             cliente: existingClient ? { id: existingClient.id, nome: existingClient.name, novo: false } : { nome: clientName, novo: true },
             produto: projectName,
             tipo_venda: tipoVenda,
+            gerar_cobrancas: gerarCobrancas,
+            gerado_ate: effectiveGeneratedThrough,
+            quantidade_cobrancas_a_gerar: gerarCobrancas ? entryParcels.length + monthlySchedule.length : 0,
             total_setup: moneyFields(totalSetupCents),
             total_mensalidades: moneyFields(totalMensalidadesCents),
             total_contrato: moneyFields(totalContratoCents),
-            parcelas_setup: entryParcels.map((p) => ({ descricao: p.label, vencimento: formatDateISO(p.dueDate), ...moneyFields(p.amount) })),
-            mensalidades: monthlySchedule.map((m) => ({
-              parcela: `${m.parcela}/${m.total}`,
-              competencia: m.competencia,
-              vencimento: formatDateISO(m.vencimento),
-              ...moneyFields(m.valor_centavos),
-            })),
+            parcelas_setup: gerarCobrancas
+              ? entryParcels.map((p) => ({ descricao: p.label, vencimento: formatDateISO(p.dueDate), ...moneyFields(p.amount) }))
+              : [],
+            mensalidades: gerarCobrancas
+              ? monthlySchedule.map((m) => ({
+                  parcela: `${m.parcela}/${m.total}`,
+                  competencia: m.competencia,
+                  vencimento: formatDateISO(m.vencimento),
+                  ...moneyFields(m.valor_centavos),
+                }))
+              : [],
           },
+          gerarCobrancas
+            ? []
+            : ["gerar_cobrancas=false: nenhum lançamento financeiro será criado agora. Use lancamento_criar ou importacao_lote com contrato_id/item_contrato_id para importar o histórico sem duplicação."],
         );
       }
 
@@ -1113,6 +1262,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           .returning();
 
         const createdTransactions = [];
+        const createdItems: Array<{ id: string; tipo: string; rotulo: string; gerado_ate: string | null }> = [];
 
         if (entryParcels.length > 0) {
           const [entryItem] = await tx
@@ -1128,33 +1278,36 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
               paymentMode: formaSetup === "marcos" ? "milestones" : "installments",
             })
             .returning();
+          createdItems.push({ id: entryItem.id, tipo: "setup", rotulo: entryItem.label, gerado_ate: null });
 
-          const insertedEntry = await tx
-            .insert(financialTransactionsTable)
-            .values(
-              entryParcels.map((p, idx) => ({
-                workspaceId: wsId,
-                type: "inflow" as const,
-                status: "pending" as const,
-                description: `${clientName} — ${p.label}`,
-                amount: p.amount,
-                dueDate: p.dueDate,
-                accountId: defaultAccountId,
-                costType: null,
-                clientId,
-                projectId,
-                saleId: sale.id,
-                saleItemId: entryItem.id,
-                revenueType: "one_time",
-                isRecurring: false,
-                installmentNumber: idx + 1,
-                installmentsTotal: entryParcels.length,
-                installmentGroupId: entryItem.id,
-                approvalStatus: "approved",
-              })),
-            )
-            .returning();
-          createdTransactions.push(...insertedEntry);
+          if (gerarCobrancas) {
+            const insertedEntry = await tx
+              .insert(financialTransactionsTable)
+              .values(
+                entryParcels.map((p, idx) => ({
+                  workspaceId: wsId,
+                  type: "inflow" as const,
+                  status: "pending" as const,
+                  description: `${clientName} — ${p.label}`,
+                  amount: p.amount,
+                  dueDate: p.dueDate,
+                  accountId: defaultAccountId,
+                  costType: null,
+                  clientId,
+                  projectId,
+                  saleId: sale.id,
+                  saleItemId: entryItem.id,
+                  revenueType: "one_time",
+                  isRecurring: false,
+                  installmentNumber: idx + 1,
+                  installmentsTotal: entryParcels.length,
+                  installmentGroupId: entryItem.id,
+                  approvalStatus: "approved",
+                })),
+              )
+              .returning();
+            createdTransactions.push(...insertedEntry);
+          }
         }
 
         if (monthlySchedule.length > 0) {
@@ -1172,42 +1325,45 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
               startDate: firstDue,
               endDate: lastDue,
               fixedAmount: valorMensalidadeCents,
-              generatedThrough: monthlySchedule[monthlySchedule.length - 1].competencia,
+              generatedThrough: effectiveGeneratedThrough,
               status: "active",
             })
             .returning();
+          createdItems.push({ id: subItem.id, tipo: "mensalidade", rotulo: subItem.label, gerado_ate: subItem.generatedThrough });
 
-          const insertedSubs = await tx
-            .insert(financialTransactionsTable)
-            .values(
-              monthlySchedule.map((m) => {
-                const [y, mo] = m.competencia.split("-");
-                return {
-                  workspaceId: wsId,
-                  type: "inflow" as const,
-                  status: "pending" as const,
-                  description: `${clientName} — Mensalidade ${mo}/${y}`,
-                  amount: m.valor_centavos,
-                  dueDate: m.vencimento,
-                  accountId: defaultAccountId,
-                  costType: null,
-                  clientId,
-                  projectId,
-                  saleId: sale.id,
-                  saleItemId: subItem.id,
-                  revenueType: "recurring",
-                  referenceMonth: m.competencia,
-                  isRecurring: true,
-                  recurringInterval: "monthly",
-                  installmentNumber: m.parcela,
-                  installmentsTotal: m.total,
-                  installmentGroupId: subItem.id,
-                  approvalStatus: "approved",
-                };
-              }),
-            )
-            .returning();
-          createdTransactions.push(...insertedSubs);
+          if (gerarCobrancas) {
+            const insertedSubs = await tx
+              .insert(financialTransactionsTable)
+              .values(
+                monthlySchedule.map((m) => {
+                  const [y, mo] = m.competencia.split("-");
+                  return {
+                    workspaceId: wsId,
+                    type: "inflow" as const,
+                    status: "pending" as const,
+                    description: `${clientName} — Mensalidade ${mo}/${y}`,
+                    amount: m.valor_centavos,
+                    dueDate: m.vencimento,
+                    accountId: defaultAccountId,
+                    costType: null,
+                    clientId,
+                    projectId,
+                    saleId: sale.id,
+                    saleItemId: subItem.id,
+                    revenueType: "recurring",
+                    referenceMonth: m.competencia,
+                    isRecurring: true,
+                    recurringInterval: "monthly",
+                    installmentNumber: m.parcela,
+                    installmentsTotal: m.total,
+                    installmentGroupId: subItem.id,
+                    approvalStatus: "approved",
+                  };
+                }),
+              )
+              .returning();
+            createdTransactions.push(...insertedSubs);
+          }
         }
 
         await recordFinanceAudit(tx, {
@@ -1217,10 +1373,10 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           entityType: "sale",
           entityId: sale.id,
           paramsJson: args,
-          afterJson: { sale, transactionsCreated: createdTransactions.length },
+          afterJson: { sale, gerarCobrancas, items: createdItems, transactionsCreated: createdTransactions.length },
         });
 
-        return { sale, clientId, createdTransactions };
+        return { sale, clientId, createdItems, createdTransactions };
       });
 
       const todayISO = todaySaoPauloISO();
@@ -1229,6 +1385,8 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         confirmado: true,
         venda_id: result.sale.id,
         cliente_id: result.clientId,
+        gerar_cobrancas: gerarCobrancas,
+        itens_contrato: result.createdItems,
         total_contrato: moneyFields(totalContratoCents),
         quantidade_cobrancas_geradas: result.createdTransactions.length,
         lancamentos: result.createdTransactions.map((t) => formatTransactionMcp({ transaction: t }, todayISO)),
@@ -2667,6 +2825,453 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         confirmado: true,
         total_executado: relatorio.length,
         relatorio,
+      };
+    },
+  },
+
+  // 24. importacao_lote (Importação histórica atômica com prévia, data_pagamento antiga, external_id e dedupe)
+  {
+    name: "importacao_lote",
+    description:
+      "Importa até 200 lançamentos financeiros (entradas e saídas, pendentes ou liquidados com data_pagamento histórica) em uma única transação atômica com prévia dry_run, deduplicação automática por external_id, silenciamento de WhatsApp e projeção de saldo por conta.",
+    requiredScope: "financeiro:escrever",
+    isWrite: true,
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...WRITE_BASE_PROPS,
+        atualizar_saldo_conta: {
+          type: "boolean",
+          default: true,
+          description: "true (padrão) aplica o impacto líquido dos lançamentos liquidados no saldo das contas; false importa apenas histórico sem alterar saldo atual.",
+        },
+        ignorar_duplicados_external_id: {
+          type: "boolean",
+          default: true,
+          description: "true (padrão) ignora itens cujo external_id já exista no banco (seguro em retries); false aborta o lote em caso de duplicidade.",
+        },
+        silenciar_notificacoes: {
+          type: "boolean",
+          default: true,
+          description: "true (padrão) nunca envia alertas/recibos de WhatsApp para itens importados.",
+        },
+        lancamentos: {
+          type: "array",
+          description: "Lista de até 200 lançamentos para importar.",
+          items: {
+            type: "object",
+            properties: {
+              external_id: { type: "string", description: "ID único legado/externo para idempotência e dedupe." },
+              tipo: { type: "string", enum: ["entrada", "saida"] },
+              descricao: { type: "string" },
+              valor: { type: ["number", "string"] },
+              valor_centavos: { type: "integer" },
+              vencimento: { type: "string", description: "YYYY-MM-DD" },
+              status: { type: "string", enum: ["pendente", "liquidado", "cancelado"], default: "pendente" },
+              data_pagamento: { type: "string", description: "YYYY-MM-DD ou ISO-8601 (usado quando status='liquidado')." },
+              conta_id: { type: "string", description: "UUID da conta (padrão: conta principal)." },
+              cliente_id: { type: "string" },
+              socio_id: { type: "string" },
+              fornecedor: { type: "string" },
+              projeto: { type: "string" },
+              categoria_id: { type: "string" },
+              tipo_custo_dre: {
+                type: "string",
+                enum: ["operacional_fixa", "cpv", "investimento", "pro_labore_dividendos", "marketing", "impostos_taxas"],
+              },
+              forma_pagamento: { type: "string", enum: ["pix", "boleto", "cartao", "transferencia", "dinheiro"] },
+              comprovante_url: { type: "string" },
+              contrato_id: { type: "string" },
+              item_contrato_id: { type: "string" },
+              competencia: { type: "string", description: "YYYY-MM" },
+              natureza_receita: { type: "string", enum: ["recorrente", "pontual"] },
+              parcela_atual: { type: "integer", minimum: 1 },
+              parcela_total: { type: "integer", minimum: 1 },
+              observacao: { type: "string" },
+              observacao_baixa: { type: "string" },
+              pausar_regua_whatsapp: { type: "boolean", default: false },
+            },
+            required: ["tipo", "descricao", "vencimento"],
+          },
+        },
+      },
+      required: ["lancamentos"],
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      const rawItems = Array.isArray(args.lancamentos) ? (args.lancamentos as Record<string, unknown>[]) : [];
+      if (rawItems.length === 0) {
+        throw new FinanceDomainError("validacao", "Informe ao menos 1 item em 'lancamentos'.");
+      }
+      if (rawItems.length > 200) {
+        throw new FinanceDomainError("validacao", "Limite máximo de 200 lançamentos por chamada em importacao_lote (divida em lotes de até 200).");
+      }
+
+      const atualizarSaldo = args.atualizar_saldo_conta !== false;
+      const ignorarDuplicados = args.ignorar_duplicados_external_id !== false;
+
+      // Preload accounts, projects, clients, and existing external_ids once for fast, exact validation
+      const [accounts, defaultAccId] = await Promise.all([
+        db.select().from(financialAccountsTable).where(and(eq(financialAccountsTable.workspaceId, wsId), eq(financialAccountsTable.isActive, true))),
+        resolveDefaultAccountId(db, wsId),
+      ]);
+      const accountMap = new Map(accounts.map((a) => [a.id, a]));
+
+      const incomingExtIds = rawItems
+        .map((it) => (typeof it.external_id === "string" ? it.external_id.trim() : ""))
+        .filter(Boolean);
+      const existingExtRows =
+        incomingExtIds.length > 0
+          ? await db
+              .select({ id: financialTransactionsTable.id, externalId: financialTransactionsTable.externalId })
+              .from(financialTransactionsTable)
+              .where(
+                and(
+                  eq(financialTransactionsTable.workspaceId, wsId),
+                  inArray(financialTransactionsTable.externalId, incomingExtIds),
+                  isNull(financialTransactionsTable.deletedAt),
+                ),
+              )
+          : [];
+      const existingExtMap = new Map(existingExtRows.map((r) => [r.externalId!, r.id]));
+
+      const seenBatchExt = new Set<string>();
+      const projectCache = new Map<string, string | null>();
+      const duplicatedItems: Array<{ indice: number; external_id: string; lancamento_existente_id: string | null; motivo: string }> = [];
+
+      interface PreparedImportRow {
+        index: number;
+        externalId: string | null;
+        type: "inflow" | "outflow";
+        status: "pending" | "paid" | "cancelled";
+        description: string;
+        amount: number;
+        dueDate: Date;
+        paidAt: Date | null;
+        accountId: string | null;
+        paymentMethod: ReturnType<typeof normalizePaymentMethodToDb>;
+        costType: ReturnType<typeof normalizeCostTypeToDb>;
+        categoryId: string | null;
+        clientId: string | null;
+        partnerId: string | null;
+        supplierName: string | null;
+        projectId: string | null;
+        saleId: string | null;
+        saleItemId: string | null;
+        revenueType: string | null;
+        referenceMonth: string | null;
+        installmentNumber: number | null;
+        installmentsTotal: number | null;
+        receiptUrl: string | null;
+        notes: string | null;
+        paymentNotes: string | null;
+        pauseBilling: boolean;
+      }
+
+      const prepared: PreparedImportRow[] = [];
+
+      for (let i = 0; i < rawItems.length; i++) {
+        const it = rawItems[i];
+        const idxLabel = `lancamentos[${i}]`;
+        const extId = typeof it.external_id === "string" && it.external_id.trim() ? it.external_id.trim() : null;
+
+        if (extId) {
+          if (existingExtMap.has(extId)) {
+            if (!ignorarDuplicados) {
+              throw new FinanceDomainError("conflito_estado", `${idxLabel}: external_id "${extId}" já existe no banco.`, {
+                external_id: extId,
+                lancamento_existente_id: existingExtMap.get(extId),
+              });
+            }
+            duplicatedItems.push({ indice: i + 1, external_id: extId, lancamento_existente_id: existingExtMap.get(extId)!, motivo: "ja_existe_no_banco" });
+            continue;
+          }
+          if (seenBatchExt.has(extId)) {
+            if (!ignorarDuplicados) {
+              throw new FinanceDomainError("conflito_estado", `${idxLabel}: external_id "${extId}" repetido dentro do próprio lote.`);
+            }
+            duplicatedItems.push({ indice: i + 1, external_id: extId, lancamento_existente_id: null, motivo: "duplicado_no_lote" });
+            continue;
+          }
+          seenBatchExt.add(extId);
+        }
+
+        const dbType = normalizeTxTypeToDb(String(it.tipo ?? ""));
+        const description = String(it.descricao ?? "").trim();
+        if (!description) throw new FinanceDomainError("validacao", `${idxLabel}.descricao é obrigatória.`);
+
+        const amount = parseMoneyToCents({
+          valor: it.valor as any,
+          valor_centavos: it.valor_centavos as any,
+          fieldName: `${idxLabel}.valor`,
+        });
+        const dueDate = parseIsoDateToNoonUtc(it.vencimento, `${idxLabel}.vencimento`);
+        const statusDb = it.status ? normalizeTxStatusToDb(String(it.status)) : "pending";
+        const parsedPaidAt = parseOptionalPaymentDate(it.data_pagamento, `${idxLabel}.data_pagamento`);
+        const paidAt = statusDb === "paid" ? (parsedPaidAt ?? dueDate) : null;
+
+        let accountId: string | null = defaultAccId;
+        if (it.conta_id !== undefined && it.conta_id !== null && String(it.conta_id).trim() !== "") {
+          const accIdStr = String(it.conta_id).trim();
+          if (accIdStr === "conta_geral" || accIdStr === "sem_conta") {
+            accountId = null;
+          } else if (!accountMap.has(accIdStr)) {
+            throw new FinanceDomainError("nao_encontrado", `${idxLabel}.conta_id não encontrada ou inativa: ${accIdStr}`);
+          } else {
+            accountId = accIdStr;
+          }
+        }
+
+        let projectId: string | null = null;
+        if (it.projeto !== undefined && it.projeto !== null && String(it.projeto).trim() !== "") {
+          const pKey = String(it.projeto).trim();
+          if (projectCache.has(pKey)) {
+            projectId = projectCache.get(pKey)!;
+          } else {
+            const resolved = await resolveProjectId(wsId, pKey);
+            projectId = resolved.projectId;
+            projectCache.set(pKey, projectId);
+          }
+        }
+
+        let clientId: string | null = null;
+        if (dbType === "inflow" && it.cliente_id) {
+          if (!isUuid(it.cliente_id)) throw new FinanceDomainError("validacao", `${idxLabel}.cliente_id deve ser UUID.`);
+          clientId = it.cliente_id;
+        }
+
+        let partnerId: string | null = null;
+        if (dbType === "outflow" && it.socio_id) {
+          if (!isUuid(it.socio_id)) throw new FinanceDomainError("validacao", `${idxLabel}.socio_id deve ser UUID.`);
+          partnerId = it.socio_id;
+        }
+
+        let categoryId: string | null = null;
+        if (it.categoria_id !== undefined && it.categoria_id !== null && String(it.categoria_id).trim() !== "") {
+          if (!isUuid(it.categoria_id)) throw new FinanceDomainError("validacao", `${idxLabel}.categoria_id deve ser UUID.`);
+          categoryId = it.categoria_id;
+        }
+
+        let saleId: string | null = null;
+        if (it.contrato_id !== undefined && it.contrato_id !== null && String(it.contrato_id).trim() !== "") {
+          if (!isUuid(it.contrato_id)) throw new FinanceDomainError("validacao", `${idxLabel}.contrato_id deve ser UUID.`);
+          saleId = it.contrato_id;
+        }
+
+        let saleItemId: string | null = null;
+        if (it.item_contrato_id !== undefined && it.item_contrato_id !== null && String(it.item_contrato_id).trim() !== "") {
+          if (!isUuid(it.item_contrato_id)) throw new FinanceDomainError("validacao", `${idxLabel}.item_contrato_id deve ser UUID.`);
+          saleItemId = it.item_contrato_id;
+        }
+
+        const revenueType =
+          it.natureza_receita === "recorrente"
+            ? "recurring"
+            : it.natureza_receita === "pontual"
+              ? "one_time"
+              : null;
+        let referenceMonth: string | null = null;
+        if (it.competencia !== undefined && it.competencia !== null && String(it.competencia).trim() !== "") {
+          const comp = String(it.competencia).trim();
+          if (!/^\d{4}-\d{2}$/.test(comp)) {
+            throw new FinanceDomainError("validacao", `${idxLabel}.competencia deve estar no formato YYYY-MM.`);
+          }
+          referenceMonth = comp;
+        }
+
+        prepared.push({
+          index: i + 1,
+          externalId: extId,
+          type: dbType,
+          status: statusDb,
+          description,
+          amount,
+          dueDate,
+          paidAt,
+          accountId,
+          paymentMethod: normalizePaymentMethodToDb(it.forma_pagamento as string | undefined),
+          costType: normalizeCostTypeToDb(it.tipo_custo_dre as string | undefined, dbType),
+          categoryId,
+          clientId,
+          partnerId,
+          supplierName: dbType === "outflow" && it.fornecedor ? String(it.fornecedor).trim() : null,
+          projectId,
+          saleId,
+          saleItemId,
+          revenueType,
+          referenceMonth,
+          installmentNumber: it.parcela_atual !== undefined ? Math.max(1, Math.trunc(Number(it.parcela_atual))) : null,
+          installmentsTotal: it.parcela_total !== undefined ? Math.max(1, Math.trunc(Number(it.parcela_total))) : null,
+          receiptUrl: typeof it.comprovante_url === "string" && it.comprovante_url.trim() ? it.comprovante_url.trim() : null,
+          notes: typeof it.observacao === "string" && it.observacao.trim() ? it.observacao.trim() : null,
+          paymentNotes: typeof it.observacao_baixa === "string" && it.observacao_baixa.trim() ? it.observacao_baixa.trim() : null,
+          pauseBilling: dbType === "inflow" && it.pausar_regua_whatsapp === true,
+        });
+      }
+
+      // Compute summary & projected balance deltas per account
+      let entradasLiquidadas = 0;
+      let entradasPendentes = 0;
+      let saidasLiquidadas = 0;
+      let saidasPendentes = 0;
+      const deltaByAccount = new Map<string, number>();
+
+      for (const r of prepared) {
+        if (r.type === "inflow") {
+          if (r.status === "paid") entradasLiquidadas += r.amount;
+          else if (r.status === "pending") entradasPendentes += r.amount;
+        } else {
+          if (r.status === "paid") saidasLiquidadas += r.amount;
+          else if (r.status === "pending") saidasPendentes += r.amount;
+        }
+        if (atualizarSaldo && r.status === "paid" && r.accountId) {
+          const delta = r.type === "inflow" ? r.amount : -r.amount;
+          deltaByAccount.set(r.accountId, (deltaByAccount.get(r.accountId) ?? 0) + delta);
+        }
+      }
+
+      const impactoPorConta = Array.from(deltaByAccount.entries()).map(([accId, delta]) => {
+        const acc = accountMap.get(accId);
+        const atual = acc?.currentBalance ?? 0;
+        return {
+          conta_id: accId,
+          conta_nome: acc?.name ?? accId,
+          saldo_atual: moneyFields(atual),
+          impacto_lote: moneyFields(delta),
+          saldo_projetado: moneyFields(atual + delta),
+        };
+      });
+
+      if (!ctx.confirmed) {
+        return buildDryRunResponse(
+          "importacao_lote",
+          `Importar ${prepared.length} lançamento(s) (${duplicatedItems.length} duplicado(s) ignorado(s)): entradas liquidadas ${formatBRL(entradasLiquidadas)}, saídas liquidadas ${formatBRL(saidasLiquidadas)}.`,
+          {
+            total_recebidos: rawItems.length,
+            total_a_importar: prepared.length,
+            duplicados_ignorados_count: duplicatedItems.length,
+            duplicados_ignorados: duplicatedItems.slice(0, 30),
+            atualizar_saldo_conta: atualizarSaldo,
+            silenciar_notificacoes: args.silenciar_notificacoes !== false,
+            resumo_financeiro: {
+              entradas_liquidadas: moneyFields(entradasLiquidadas),
+              entradas_pendentes: moneyFields(entradasPendentes),
+              saidas_liquidadas: moneyFields(saidasLiquidadas),
+              saidas_pendentes: moneyFields(saidasPendentes),
+              liquido_realizado: moneyFields(entradasLiquidadas - saidasLiquidadas),
+            },
+            impacto_saldo_por_conta: impactoPorConta,
+            amostra_primeiros_10: prepared.slice(0, 10).map((p) => ({
+              indice: p.index,
+              external_id: p.externalId,
+              tipo: p.type === "inflow" ? "entrada" : "saida",
+              descricao: p.description,
+              ...moneyFields(p.amount),
+              vencimento: formatDateISO(p.dueDate),
+              status: p.status === "paid" ? "liquidado" : p.status === "cancelled" ? "cancelado" : "pendente",
+              pago_em: p.paidAt ? formatTimestampSaoPaulo(p.paidAt) : null,
+            })),
+          },
+          [
+            "Transação única tudo-ou-nada (ACID): se algum item falhar no banco, nenhum lançamento do lote é gravado.",
+            "Notificações WhatsApp permanecem silenciadas durante a importação histórica.",
+          ],
+        );
+      }
+
+      if (prepared.length === 0) {
+        return {
+          dry_run: false,
+          confirmado: true,
+          importados: 0,
+          duplicados_ignorados_count: duplicatedItems.length,
+          duplicados_ignorados: duplicatedItems,
+          saldos_atualizados: [],
+          mapa_external_id_para_id: Object.fromEntries(existingExtMap.entries()),
+        };
+      }
+
+      const inserted = await db.transaction(async (tx) => {
+        const rows = await tx
+          .insert(financialTransactionsTable)
+          .values(
+            prepared.map((p) => ({
+              workspaceId: wsId,
+              type: p.type,
+              status: p.status,
+              description: p.description,
+              amount: p.amount,
+              dueDate: p.dueDate,
+              paidAt: p.paidAt,
+              accountId: p.accountId,
+              paymentMethod: p.paymentMethod,
+              receiptUrl: p.receiptUrl,
+              paymentNotes: p.paymentNotes,
+              externalId: p.externalId,
+              costType: p.costType,
+              categoryId: p.categoryId,
+              clientId: p.clientId,
+              partnerId: p.partnerId,
+              supplierName: p.supplierName,
+              projectId: p.projectId,
+              saleId: p.saleId,
+              saleItemId: p.saleItemId,
+              revenueType: p.revenueType,
+              referenceMonth: p.referenceMonth,
+              isRecurring: p.revenueType === "recurring",
+              recurringInterval: p.revenueType === "recurring" ? "monthly" : null,
+              installmentNumber: p.installmentNumber,
+              installmentsTotal: p.installmentsTotal,
+              notes: p.notes,
+              approvalStatus: "approved",
+              pauseBilling: p.pauseBilling,
+            })),
+          )
+          .returning({
+            id: financialTransactionsTable.id,
+            externalId: financialTransactionsTable.externalId,
+          });
+
+        for (const [accId, delta] of deltaByAccount.entries()) {
+          if (delta !== 0) {
+            await updateAccountBalance(tx, accId, delta);
+          }
+        }
+
+        await recordFinanceAudit(tx, {
+          workspaceId: wsId,
+          actor: ctx.actor,
+          action: "batch_imported",
+          entityType: "transaction_batch",
+          paramsJson: {
+            totalRecebidos: rawItems.length,
+            importados: rows.length,
+            duplicadosIgnorados: duplicatedItems.length,
+            atualizarSaldo,
+          },
+          afterJson: {
+            entradasLiquidadas,
+            saidasLiquidadas,
+            impactoPorConta,
+          },
+        });
+
+        return rows;
+      });
+
+      const mapaExt: Record<string, string> = {};
+      for (const r of inserted) {
+        if (r.externalId) mapaExt[r.externalId] = r.id;
+      }
+
+      return {
+        dry_run: false,
+        confirmado: true,
+        importados: inserted.length,
+        duplicados_ignorados_count: duplicatedItems.length,
+        duplicados_ignorados: duplicatedItems,
+        saldos_atualizados: impactoPorConta,
+        mapa_external_id_para_id: mapaExt,
       };
     },
   },

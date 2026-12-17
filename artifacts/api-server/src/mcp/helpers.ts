@@ -115,6 +115,7 @@ export function formatTransactionMcp(row: {
   const overdue = computeOverdueInfo(tx, todayISO);
   return {
     id: tx.id,
+    external_id: tx.externalId ?? null,
     tipo: txTypeToMcp(tx.type),
     descricao: tx.description,
     ...moneyFields(tx.amount),

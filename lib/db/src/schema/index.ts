@@ -667,6 +667,7 @@ export const financialTransactionsTable = pgTable("financial_transactions", {
   paymentNotes: text("payment_notes"), // Observação da baixa ou estorno
   originalAmount: integer("original_amount"), // Valor original antes de baixa parcial (centavos)
   parentTransactionId: uuid("parent_transaction_id"), // Lançamento pai (saldo restante de baixa parcial)
+  externalId: text("external_id"), // Referência externa/legada para importação idempotente sem duplicação
 
   // Cost categorization, Supplier & Partner attribution
   // Nullable: receitas (inflow) NÃO possuem tipo de custo de despesa

@@ -35,7 +35,8 @@ function sampleValueForProp(name: string, prop: JsonSchemaProperty): unknown {
   }
 
   // Realistic Portuguese string samples
-  if (lower === "mes" || lower === "competencia") return "2026-12";
+  if (lower === "mes" || lower === "competencia" || lower === "gerado_ate") return "2026-12";
+  if (lower === "external_id") return "legado-tx-0001";
   if (lower.includes("data") || lower === "prazo" || lower === "vencimento" || lower === "de" || lower === "ate") {
     return lower.includes("inicio") || lower.includes("fim") ? "2026-12-18T10:00:00-03:00" : "2026-12-20";
   }
@@ -193,7 +194,7 @@ export const MCP_BEST_PRACTICES = [
     title: "3. Otimização de contexto com ?modulos= e escopos",
     badge: "Performance",
     summary:
-      "O catálogo completo possui 96 ferramentas. Você pode reduzir o consumo de tokens filtrando por escopo da chave ou via querystring.",
+      "O catálogo completo reúne ferramentas organizadas em 10 módulos. Você pode reduzir o consumo de tokens filtrando por escopo da chave ou via querystring.",
     rules: [
       "Use /api/mcp para carregar todas as ferramentas liberadas nos escopos da chave.",
       "Use /api/mcp?modulos=financeiro,whatsapp ou /api/mcp?modulos=projetos,tarefas para agentes especializados.",
@@ -231,6 +232,18 @@ export const MCP_BEST_PRACTICES = [
       "Tamanho máximo de 10 MB; extensões permitidas: JPG, PNG, WEBP, GIF, PDF, OGG, MP3, M4A, WAV, CSV, TXT, XLS/XLSX e DOC/DOCX.",
       "URLs exigem HTTPS padrão (porta 443), sem redirecionamentos e passam por proteção SSRF (IPs locais/privados bloqueados).",
       "Os arquivos ficam persistidos no volume /app/public/uploads e são servidos em /uploads/....",
+    ],
+  },
+  {
+    id: "historical_migration",
+    title: "7. Migração histórica sem duplicidade (contratos + importacao_lote)",
+    badge: "Migração",
+    summary:
+      "Ao importar clientes, contratos e lançamentos legados, evite gerar mensalidades duplicadas e preserve datas de pagamento antigas.",
+    rules: [
+      "Crie contratos históricos via venda_criar com gerar_cobrancas=false (e opcionalmente gerado_ate='YYYY-MM') para gravar apenas o contrato/itens sem criar cobranças duplicadas.",
+      "Use importacao_lote (até 200 lançamentos por lote, transação ACID única com prévia dry_run) ou lancamento_criar informando status='liquidado', data_pagamento antiga (YYYY-MM-DD) e external_id único.",
+      "O servidor dedupe automaticamente por (workspace_id, external_id), silencia alertas/recibos de WhatsApp e projeta o impacto exato no saldo de cada conta antes da confirmação.",
     ],
   },
 ];
@@ -382,9 +395,9 @@ export function buildMuseSystemPrompt(mcpEndpoint: string): string {
 
 function buildMarkdownReference(
   mcpEndpoint: string,
-  tools: ReturnType<typeof buildFullMcpDocsPayload>["tools"],
-  resources: ReturnType<typeof buildFullMcpDocsPayload>["resources"],
-  prompts: ReturnType<typeof buildFullMcpDocsPayload>["prompts"],
+  tools: Array<{ name: string; module: string; riskTier: string; requiredScope: string; description: string }>,
+  resources: Array<{ uri: string; requiredScope: string; description: string }>,
+  prompts: Array<{ name: string; requiredScope: string; description: string }>,
 ): string {
   const lines: string[] = [
     `# Biblioteca Oficial de API & MCP — Teltech Ledger (${MCP_SERVER_INFO.version})`,

@@ -116,11 +116,16 @@ async function loadFilteredTransactions(workspaceId: string, args: Record<string
       resolved.projectId ? r.transaction.projectId === resolved.projectId : !r.transaction.projectId,
     );
   }
+  if (args.external_id) {
+    const ext = String(args.external_id).trim();
+    filtered = filtered.filter((r) => (r.transaction.externalId ?? "") === ext);
+  }
   if (args.busca) {
     const q = String(args.busca).trim().toLowerCase();
     filtered = filtered.filter(
       (r) =>
         r.transaction.description.toLowerCase().includes(q) ||
+        (r.transaction.externalId ?? "").toLowerCase().includes(q) ||
         (r.clientName ?? "").toLowerCase().includes(q) ||
         (r.partnerName ?? "").toLowerCase().includes(q) ||
         (r.transaction.supplierName ?? "").toLowerCase().includes(q) ||
@@ -313,6 +318,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
         socio_id: { type: "string" },
         projeto: { type: "string", description: "Slug, nome ou UUID do projeto/produto" },
         conta_id: { type: "string", description: "UUID da conta ou 'conta_geral' para sem conta" },
+        external_id: { type: "string", description: "Filtra por ID externo/legado exato" },
         busca: { type: "string" },
         incluir_excluidos: { type: "boolean", default: false },
         ordenar: { type: "string", enum: ["vencimento_asc", "vencimento_desc"], default: "vencimento_desc" },
