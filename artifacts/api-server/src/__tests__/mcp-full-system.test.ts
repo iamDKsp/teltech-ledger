@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs/promises";
+import type { IncomingHttpHeaders } from "node:http";
 import { FinanceDomainError } from "../services/finance-format";
 import { ALL_MCP_MODULES, ALL_MCP_SCOPES, type McpPrincipal, type McpScope, type McpToolDefinition } from "../mcp/types";
 import { ingestMcpMedia, resolveAllowedMimeAndExt, validateSafeMediaUrl } from "../mcp/media";
@@ -452,4 +453,229 @@ test("correções Muse: produtos_gerenciar, socios_listar, escopos cruzados, sal
     else process.env.MCP_API_KEYS = prevEnv;
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test("aceitação completa: Tarcísio CEO & Lucas CTO, chaves individuais com auditoria por ator, tools/list sem truncar (raw <50KB + gzip), cancelamento, indicação com abono e monitoramento WhatsApp", async () => {
+  const { ALL_MCP_TOOLS, dispatchMcpRequest, createMcpRouter, createMemoryMcpAuditStore } = await loadMcpV2();
+  const { TELTECH_FOUNDERS } = await import("../seed");
+  const {
+    isQualifyingPaidFirstMonthlyFee,
+    selectNextEligibleMonthlyChargeForAbono,
+  } = await import("../services/referrals-logic");
+  const {
+    buildBillingDedupeKey,
+    dbStatusToMcp,
+    evaluateBillingEligibility,
+  } = await import("../services/whatsapp-billing-monitor");
+  const express = (await import("express")).default;
+  const http = await import("node:http");
+  const zlib = await import("node:zlib");
+
+  // 1. Fundadores Tarcísio CEO e Lucas CTO garantidos no bootstrap
+  assert.equal(TELTECH_FOUNDERS.length, 2);
+  assert.ok(TELTECH_FOUNDERS.some((f) => f.email === "tarcisio@teltech.com.br" && f.role === "ceo"));
+  assert.ok(TELTECH_FOUNDERS.some((f) => f.email === "lucas@teltech.com.br" && f.role === "cto"));
+
+  // 2. Chaves individuais Tarcísio vs Lucas registram ator correto na auditoria
+  const audit = createMemoryMcpAuditStore();
+  const seenActors: Array<{ actorLabel?: string | null; userId?: string | null; actorType: string }> = [];
+  const probeTool: McpToolDefinition = {
+    name: "probe_actor_write",
+    module: "financeiro",
+    description: "Probe tool para validar ator na auditoria",
+    requiredScope: "financeiro:escrever",
+    isWrite: true,
+    requiresConfirmation: false,
+    inputSchema: { type: "object", properties: { nota: { type: "string" } } },
+    async execute(_args, ctx) {
+      seenActors.push({ actorLabel: ctx.actor.actorLabel, userId: ctx.actor.userId, actorType: ctx.actor.actorType });
+      return { ok: true, ator: ctx.actor.actorLabel };
+    },
+  };
+
+  const tarcisioPrincipal: McpPrincipal = {
+    ...makePrincipal(ALL_MCP_SCOPES),
+    keyId: "key-tarcisio",
+    userId: "11111111-1111-4111-8111-111111111111",
+    userRole: "ceo",
+    ownerName: "Tarcísio",
+    ownerEmail: "tarcisio@teltech.com.br",
+    actorLabel: "Tarcísio",
+  };
+  const lucasPrincipal: McpPrincipal = {
+    ...makePrincipal(ALL_MCP_SCOPES),
+    keyId: "key-lucas",
+    userId: "22222222-2222-4222-8222-222222222222",
+    userRole: "cto",
+    ownerName: "Lucas",
+    ownerEmail: "lucas@teltech.com.br",
+    actorLabel: "Lucas",
+  };
+
+  await dispatchMcpRequest(
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "probe_actor_write", arguments: { nota: "Ação Tarcísio" } } },
+    tarcisioPrincipal,
+    { tools: [probeTool], auditStore: audit.store },
+  );
+  await dispatchMcpRequest(
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "probe_actor_write", arguments: { nota: "Ação Lucas" } } },
+    lucasPrincipal,
+    { tools: [probeTool], auditStore: audit.store },
+  );
+
+  assert.equal(seenActors[0].actorLabel, "Tarcísio");
+  assert.equal(seenActors[0].userId, tarcisioPrincipal.userId);
+  assert.equal(seenActors[0].actorType, "mcp");
+  assert.equal(seenActors[1].actorLabel, "Lucas");
+  assert.equal(seenActors[1].userId, lucasPrincipal.userId);
+  assert.equal(audit.entries[0].actorLabel, "Tarcísio");
+  assert.equal(audit.entries[1].actorLabel, "Lucas");
+
+  // 3. Cliente MCP padrão: initialize -> notifications/initialized -> tools/list com TODAS as 100+ tools sem truncar (raw < 50KB e gzip < 12KB)
+  const tokTarcisio = "ttm_acceptance_tarcisio_1234567890";
+  const tokLucas = "ttm_acceptance_lucas_0987654321";
+  const prevEnv = process.env.MCP_API_KEYS;
+  process.env.MCP_API_KEYS = JSON.stringify([
+    { token: tokTarcisio, name: "Muse — Tarcísio", ownerName: "Tarcísio", userId: tarcisioPrincipal.userId, userRole: "ceo", workspaceId: tarcisioPrincipal.workspaceId, scopes: ["*"] },
+    { token: tokLucas, name: "Muse — Lucas", ownerName: "Lucas", userId: lucasPrincipal.userId, userRole: "cto", workspaceId: lucasPrincipal.workspaceId, scopes: ["*"] },
+  ]);
+
+  const app = express();
+  app.use(express.json());
+  app.use("/api/mcp", createMcpRouter());
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}/api/mcp`;
+
+  try {
+    // Fluxo completo com a chave do Lucas
+    const rInit = await fetch(baseUrl, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokLucas}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "mcp-std", version: "1.0" } } }),
+    });
+    assert.equal(rInit.status, 200);
+    const sid = rInit.headers.get("mcp-session-id")!;
+    assert.ok(sid);
+
+    const rNotif = await fetch(baseUrl, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokLucas}`, "Content-Type": "application/json", "Mcp-Session-Id": sid },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    assert.equal(rNotif.status, 202);
+
+    // tools/list SEM compressão (ex.: urllib) — deve retornar todas as tools intactas e < 50KB!
+    const rawResp = await new Promise<{ status: number; headers: IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+      const payload = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+      const req = http.request(baseUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${tokLucas}`,
+          "Content-Type": "application/json",
+          "Accept-Encoding": "identity",
+          "Mcp-Session-Id": sid,
+          "Content-Length": Buffer.byteLength(payload),
+        },
+      }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
+      });
+      req.on("error", reject);
+      req.end(payload);
+    });
+    assert.equal(rawResp.status, 200);
+    assert.equal(Number(rawResp.headers["content-length"]), rawResp.body.length, "Content-Length deve bater exatamente com o corpo enviado");
+    assert.ok(rawResp.body.length < 50_000, `tools/list raw (${rawResp.body.length} bytes) deve caber abaixo de 50KB para evitar truncamento`);
+    const parsedRaw = JSON.parse(rawResp.body.toString("utf8"));
+    assert.equal(parsedRaw.result.tools.length, ALL_MCP_TOOLS.length);
+
+    // tools/list COM gzip — deve comprimir para < 12KB e descomprimir perfeitamente
+    const gzResp = await new Promise<{ status: number; headers: IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+      const payload = JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" });
+      const req = http.request(baseUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${tokTarcisio}`,
+          "Content-Type": "application/json",
+          "Accept-Encoding": "gzip",
+          "Content-Length": Buffer.byteLength(payload),
+        },
+      }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
+      });
+      req.on("error", reject);
+      req.end(payload);
+    });
+    assert.equal(gzResp.status, 200);
+    assert.equal(gzResp.headers["content-encoding"], "gzip");
+    assert.ok(gzResp.body.length < 12_000, `tools/list gzip (${gzResp.body.length} bytes) deve ficar compacto (< 12KB)`);
+    const parsedGz = JSON.parse(zlib.gunzipSync(gzResp.body).toString("utf8"));
+    assert.equal(parsedGz.result.tools.length, ALL_MCP_TOOLS.length);
+  } finally {
+    if (prevEnv === undefined) delete process.env.MCP_API_KEYS;
+    else process.env.MCP_API_KEYS = prevEnv;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+
+  // 4. Cancelamento de cliente expõe cancelar_vencidos=false por padrão
+  const cancelTool = ALL_MCP_TOOLS.find((t) => t.name === "cliente_alterar_status")!;
+  assert.ok((cancelTool.inputSchema.properties?.acao?.enum ?? []).includes("cancelar"));
+  assert.equal(cancelTool.inputSchema.properties?.cancelar_vencidos?.default, false);
+
+  // 5. Indicação com abono: mês grátis não dispara, 1º pagamento real dispara, abono cai só na próxima mensalidade futura
+  assert.ok(ALL_MCP_TOOLS.some((t) => t.name === "indicacao_registrar"));
+  assert.ok(ALL_MCP_TOOLS.some((t) => t.name === "indicacoes_listar"));
+  assert.ok(ALL_MCP_TOOLS.find((t) => t.name === "cliente_criar")?.inputSchema.properties?.indicado_por_cliente_id);
+  assert.ok(ALL_MCP_TOOLS.find((t) => t.name === "venda_criar")?.inputSchema.properties?.indicado_por_cliente_id);
+
+  assert.equal(
+    isQualifyingPaidFirstMonthlyFee({ id: "t-free", type: "inflow", status: "abonado", abonado: true, amount: 30000, dueDate: "2026-12-10", revenueType: "recurring", isRecurring: true }),
+    false,
+    "Mês grátis/abonado de conversão não dispara abono",
+  );
+  assert.equal(
+    isQualifyingPaidFirstMonthlyFee({ id: "t-real", type: "inflow", status: "paid", abonado: false, amount: 30000, dueDate: "2027-01-10", revenueType: "recurring", isRecurring: true }),
+    true,
+    "1ª mensalidade efetivamente paga dispara abono",
+  );
+  const chosenForAbono = selectNextEligibleMonthlyChargeForAbono(
+    [
+      { id: "m-nov", type: "inflow", status: "pending", amount: 30000, dueDate: "2026-11-10", referenceMonth: "2026-11", isRecurring: true }, // vencida
+      { id: "m-dec", type: "inflow", status: "pending", amount: 30000, dueDate: "2026-12-20", referenceMonth: "2026-12", isRecurring: true }, // atual
+      { id: "m-jan", type: "inflow", status: "pending", amount: 30000, dueDate: "2027-01-20", referenceMonth: "2027-01", isRecurring: true }, // próxima!
+      { id: "m-feb", type: "inflow", status: "pending", amount: 30000, dueDate: "2027-02-20", referenceMonth: "2027-02", isRecurring: true },
+    ],
+    "2026-12-17",
+  );
+  assert.equal(chosenForAbono?.id, "m-jan", "Abono deve cair SEMPRE na próxima mensalidade futura (nunca atual ou vencida)");
+
+  // 6. Monitoramento WhatsApp: dedupe diária, status mapeados e bloqueio de duplicadas
+  assert.ok(ALL_MCP_TOOLS.some((t) => t.name === "mensagens_listar"));
+  assert.ok(ALL_MCP_TOOLS.some((t) => t.name === "whatsapp_status"));
+  assert.equal(
+    buildBillingDedupeKey({ clientId: "c1", transactionId: "t1", templateModel: "billing_due", dayISO: "2026-12-17" }),
+    "c1:t1:billing_due:2026-12-17",
+  );
+  assert.equal(dbStatusToMcp("queued"), "na_fila");
+  assert.equal(dbStatusToMcp("sent"), "enviada");
+  assert.equal(dbStatusToMcp("delivered"), "entregue");
+  assert.equal(dbStatusToMcp("read"), "lida");
+  assert.equal(dbStatusToMcp("failed"), "erro");
+  assert.equal(dbStatusToMcp("not_sent"), "nao_enviada");
+
+  const dupEval = evaluateBillingEligibility({
+    transaction: { id: "t1", status: "pending", abonado: false, pauseBilling: false, type: "inflow", amount: 30000 } as any,
+    client: { id: "c1", status: "active", whatsappOptIn: true, workspaceId: "w1" } as any,
+    workspaceId: "w1",
+    settings: { autoBillingEnabled: true } as any,
+    origin: "mcp",
+    hasActiveDuplicate: true,
+  });
+  assert.equal(dupEval.allowed, false);
+  assert.equal(dupEval.reason, "duplicada_barrada");
 });

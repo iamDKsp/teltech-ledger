@@ -284,7 +284,7 @@ export const FINANCE_EXTRA_TOOLS: McpToolDefinition[] = [
 
       const currentView = {
         aliquota_das_percentual: Number((((settings?.taxRatePercent ?? 600) / 100)).toFixed(2)),
-        reserva_emergencia_meta: moneyFields(settings?.emergencyReserveTarget ?? 5000000),
+        reserva_emergencia_meta: moneyFields(settings?.emergencyReserveTarget ?? 0),
         alcada_auto_aprovacao: moneyFields(rules?.maxAutoApprovalAmount ?? 50000),
         alcada_ceo: moneyFields(rules?.ceoThresholdAmount ?? 300000),
       };
@@ -299,7 +299,7 @@ export const FINANCE_EXTRA_TOOLS: McpToolDefinition[] = [
       if (!Number.isFinite(nextTaxBp) || nextTaxBp < 0 || nextTaxBp > 5000) {
         throw new FinanceDomainError("validacao", "aliquota_das_percentual deve estar entre 0 e 50%.");
       }
-      const nextReserve = args.reserva_emergencia_meta !== undefined ? parseMoneyToCents({ valor: args.reserva_emergencia_meta as any, fieldName: "reserva_emergencia_meta", allowZero: true }) : (settings?.emergencyReserveTarget ?? 5000000);
+      const nextReserve = args.reserva_emergencia_meta !== undefined ? parseMoneyToCents({ valor: args.reserva_emergencia_meta as any, fieldName: "reserva_emergencia_meta", allowZero: true }) : (settings?.emergencyReserveTarget ?? 0);
       const nextAuto = args.alcada_auto_aprovacao !== undefined ? parseMoneyToCents({ valor: args.alcada_auto_aprovacao as any, fieldName: "alcada_auto_aprovacao", allowZero: true }) : (rules?.maxAutoApprovalAmount ?? 50000);
       const nextCeo = args.alcada_ceo !== undefined ? parseMoneyToCents({ valor: args.alcada_ceo as any, fieldName: "alcada_ceo", allowZero: true }) : (rules?.ceoThresholdAmount ?? 300000);
 

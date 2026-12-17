@@ -254,6 +254,7 @@ export async function dispatchMcpRequest(
 
   if (rpc.method === "tools/call") {
     const startedAt = Date.now();
+    const resolvedActorLabel = principal.ownerName || principal.actorLabel;
     const params = (rpc.params ?? {}) as { name?: string; arguments?: Record<string, unknown> };
     const toolName = String(params.name ?? "");
     const rawArgs = (params.arguments && typeof params.arguments === "object" ? params.arguments : {}) as Record<string, unknown>;
@@ -296,7 +297,6 @@ export async function dispatchMcpRequest(
         ? "tier1_direct"
         : "tier2_confirmed";
 
-    const resolvedActorLabel = principal.ownerName || principal.actorLabel;
     // Scope enforcement
     if (!hasToolScope(principal, tool)) {
       const needed = tool.requiredScopesAny ? tool.requiredScopesAny.join(" ou ") : tool.requiredScope;

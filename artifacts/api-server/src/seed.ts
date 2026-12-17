@@ -467,7 +467,7 @@ async function seedDemoData(workspaceId: string) {
     await db.insert(financialSettingsTable).values({
       workspaceId,
       taxRatePercent: 600, // 6%
-      emergencyReserveTarget: 5000000, // R$ 50.000
+      emergencyReserveTarget: 0, // Configurável (0 = não configurada)
     });
   }
 

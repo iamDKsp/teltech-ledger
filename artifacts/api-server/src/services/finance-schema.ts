@@ -23,6 +23,64 @@ export function ensureFinanceAndMcpSchema(): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_clients_ws_indicado_por ON clients (workspace_id, indicado_por_cliente_id) WHERE indicado_por_cliente_id IS NOT NULL;
 
       ALTER TABLE financial_accounts ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE;
+
+      -- Deduplicate active bank accounts with identical case-insensitive trimmed name (e.g. duplicate Mercado Pago)
+      WITH ranked_accounts AS (
+        SELECT
+          fa.id,
+          fa.workspace_id,
+          lower(trim(fa.name)) AS norm_name,
+          ROW_NUMBER() OVER (
+            PARTITION BY fa.workspace_id, lower(trim(fa.name))
+            ORDER BY
+              (SELECT COUNT(*) FROM financial_transactions ft WHERE ft.account_id = fa.id AND ft.deleted_at IS NULL) DESC,
+              fa.is_default DESC,
+              fa.created_at ASC
+          ) AS rn,
+          FIRST_VALUE(fa.id) OVER (
+            PARTITION BY fa.workspace_id, lower(trim(fa.name))
+            ORDER BY
+              (SELECT COUNT(*) FROM financial_transactions ft WHERE ft.account_id = fa.id AND ft.deleted_at IS NULL) DESC,
+              fa.is_default DESC,
+              fa.created_at ASC
+          ) AS keep_id
+        FROM financial_accounts fa
+        WHERE fa.is_active = TRUE
+      )
+      UPDATE financial_transactions ft
+      SET account_id = ra.keep_id, updated_at = NOW()
+      FROM ranked_accounts ra
+      WHERE ra.rn > 1 AND ft.account_id = ra.id;
+
+      WITH ranked_accounts AS (
+        SELECT
+          fa.id,
+          ROW_NUMBER() OVER (
+            PARTITION BY fa.workspace_id, lower(trim(fa.name))
+            ORDER BY
+              (SELECT COUNT(*) FROM financial_transactions ft WHERE ft.account_id = fa.id AND ft.deleted_at IS NULL) DESC,
+              fa.is_default DESC,
+              fa.created_at ASC
+          ) AS rn
+        FROM financial_accounts fa
+        WHERE fa.is_active = TRUE
+      )
+      UPDATE financial_accounts fa
+      SET is_active = FALSE, is_default = FALSE, updated_at = NOW()
+      FROM ranked_accounts ra
+      WHERE ra.rn > 1 AND fa.id = ra.id;
+
+      -- Guarantee at most ONE primary (is_default = TRUE) active account per workspace
+      WITH ranked_defaults AS (
+        SELECT id, ROW_NUMBER() OVER (PARTITION BY workspace_id ORDER BY created_at ASC) AS rn
+        FROM financial_accounts
+        WHERE is_active = TRUE AND is_default = TRUE
+      )
+      UPDATE financial_accounts fa
+      SET is_default = FALSE, updated_at = NOW()
+      FROM ranked_defaults rd
+      WHERE rd.rn > 1 AND fa.id = rd.id;
+
       UPDATE financial_accounts fa
       SET is_default = TRUE
       WHERE fa.id IN (
@@ -34,6 +92,16 @@ export function ensureFinanceAndMcpSchema(): Promise<void> {
           )
         ORDER BY workspace_id, created_at ASC
       );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_financial_accounts_ws_name_active_uq
+        ON financial_accounts (workspace_id, lower(trim(name)))
+        WHERE is_active = TRUE;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_financial_accounts_ws_single_default_uq
+        ON financial_accounts (workspace_id)
+        WHERE is_default = TRUE AND is_active = TRUE;
+
+      ALTER TABLE financial_settings ALTER COLUMN emergency_reserve_target SET DEFAULT 0;
 
       ALTER TABLE financial_transactions ALTER COLUMN cost_type DROP NOT NULL;
       ALTER TABLE financial_transactions ALTER COLUMN cost_type DROP DEFAULT;
@@ -94,6 +162,13 @@ export function ensureFinanceAndMcpSchema(): Promise<void> {
       );
 
       CREATE INDEX IF NOT EXISTS idx_mcp_api_keys_ws ON mcp_api_keys (workspace_id, is_active);
+
+      -- Backfill owner user name on existing MCP keys so audit always attributes to Tarcísio/Lucas
+      UPDATE mcp_api_keys k
+      SET actor_label = u.name
+      FROM users u
+      WHERE k.user_id = u.id
+        AND (k.actor_label IS NULL OR lower(trim(k.actor_label)) = 'muse');
 
       CREATE TABLE IF NOT EXISTS mcp_idempotency_keys (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

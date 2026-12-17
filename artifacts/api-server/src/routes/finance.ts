@@ -239,7 +239,7 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
       db.select().from(saleModulesTable).where(eq(saleModulesTable.workspaceId, workspaceId)),
     ]);
 
-    const settings = settingsList[0] ?? { taxRatePercent: 600, emergencyReserveTarget: 5000000 };
+    const settings = settingsList[0] ?? { taxRatePercent: 600, emergencyReserveTarget: 0 };
 
     // ── Current/selected month stats
     const monthTxs = transactions.filter(tx => {
@@ -322,7 +322,7 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
     const totalCash = accounts.reduce((acc, a) => acc + a.currentBalance, 0);
 
     // ── Emergency Reserve
-    const isBelowReserve = totalCash < settings.emergencyReserveTarget;
+    const isBelowReserve = settings.emergencyReserveTarget > 0 && totalCash < settings.emergencyReserveTarget;
 
     // ── Tax Provision for the month (DAS) & Net Result subtracting DAS
     const taxProvision = Math.round((monthInflow * settings.taxRatePercent) / 10000);
@@ -842,17 +842,26 @@ router.post("/accounts", requireAuth, async (req: Request, res: Response) => {
     const userInfo = await getUserInfo(req, workspaceId);
 
     const { name, type, color, initialBalance, isDefault } = req.body;
-    if (!name) { res.status(400).json({ error: "name is required" }); return; }
+    const cleanName = typeof name === "string" ? name.trim() : "";
+    if (!cleanName) { res.status(400).json({ error: "name is required" }); return; }
+
+    const activeAccounts = await db
+      .select({ id: financialAccountsTable.id, name: financialAccountsTable.name })
+      .from(financialAccountsTable)
+      .where(and(eq(financialAccountsTable.workspaceId, workspaceId), eq(financialAccountsTable.isActive, true)));
+
+    const dupAcc = activeAccounts.find((a) => a.name.trim().toLowerCase() === cleanName.toLowerCase());
+    if (dupAcc) {
+      res.status(409).json({
+        error: `Já existe uma conta bancária ativa chamada "${dupAcc.name}". Edite a conta existente em vez de duplicar.`,
+        existingAccountId: dupAcc.id,
+      });
+      return;
+    }
 
     const bal = initialBalance ?? 0;
     const account = await db.transaction(async (tx) => {
-      const existing = await tx
-        .select({ id: financialAccountsTable.id })
-        .from(financialAccountsTable)
-        .where(and(eq(financialAccountsTable.workspaceId, workspaceId), eq(financialAccountsTable.isActive, true)))
-        .limit(1);
-
-      const shouldBeDefault = Boolean(isDefault) || existing.length === 0;
+      const shouldBeDefault = Boolean(isDefault) || activeAccounts.length === 0;
       if (shouldBeDefault) {
         await tx
           .update(financialAccountsTable)
@@ -864,7 +873,7 @@ router.post("/accounts", requireAuth, async (req: Request, res: Response) => {
         .insert(financialAccountsTable)
         .values({
           workspaceId,
-          name,
+          name: cleanName,
           type: type ?? "checking",
           color: color ?? "#7C5AC2",
           initialBalance: bal,
@@ -2800,7 +2809,7 @@ router.get("/settings", requireAuth, async (req: Request, res: Response) => {
     res.json({
       settings: settings ?? {
         workspaceId,
-        emergencyReserveTarget: 5000000,
+        emergencyReserveTarget: 0,
         taxRatePercent: 600,
       },
     });
@@ -2846,7 +2855,7 @@ router.put("/settings", requireAuth, async (req: Request, res: Response) => {
         .insert(financialSettingsTable)
         .values({
           workspaceId,
-          emergencyReserveTarget: updateData.emergencyReserveTarget ?? 5000000,
+          emergencyReserveTarget: updateData.emergencyReserveTarget ?? 0,
           taxRatePercent: updateData.taxRatePercent ?? 600,
         })
         .returning();

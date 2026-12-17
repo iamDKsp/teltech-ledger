@@ -1,4 +1,4 @@
-import { useState, useEffect, useContext, useCallback, useRef } from "react";
+import { useState, useEffect, useContext, useCallback, useRef, useMemo } from "react";
 import { useAuth } from "../lib/auth-context";
 import { useIsMobile } from "../hooks/use-mobile";
 import { API } from "../lib/api";

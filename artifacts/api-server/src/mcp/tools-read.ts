@@ -225,10 +225,10 @@ export const READ_TOOLS: McpToolDefinition[] = [
         getMonthlyDre(wsId, period.year, period.month, "caixa"),
       ]);
 
-      const settings = settingsList[0] ?? { taxRatePercent: 600, emergencyReserveTarget: 5000000 };
+      const settings = settingsList[0] ?? { taxRatePercent: 600, emergencyReserveTarget: 0 };
       const totalCashCents = accounts.reduce((s, a) => s + a.currentBalance, 0);
       const reserveTarget = settings.emergencyReserveTarget;
-      const reservePct = reserveTarget > 0 ? Math.min(100, Math.round((totalCashCents / reserveTarget) * 100)) : 100;
+      const reservePct = reserveTarget > 0 ? Math.min(100, Math.round((totalCashCents / reserveTarget) * 100)) : null;
 
       const monthTxs = transactions.filter((t) => {
         const d = formatDateISO(t.dueDate);
@@ -275,10 +275,11 @@ export const READ_TOOLS: McpToolDefinition[] = [
           contas: accounts.map(formatAccountMcp),
         },
         reserva_emergencia: {
+          configurada: reserveTarget > 0,
           atual: moneyFields(totalCashCents),
           meta: moneyFields(reserveTarget),
           percentual: reservePct,
-          abaixo_meta: totalCashCents < reserveTarget,
+          abaixo_meta: reserveTarget > 0 && totalCashCents < reserveTarget,
         },
         resultado_mes: {
           regime: dre.regime,
@@ -1920,7 +1921,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
         filtered = filtered.filter((r) => r.status === filterStatus);
       }
       if (filterIndicador) {
-        if (isUuid(filterIndicador)) {
+        if (isUuid(filterIndicador as unknown)) {
           filtered = filtered.filter((r) => r.clienteIndicadorId === filterIndicador);
         } else {
           const q = filterIndicador.toLowerCase();
@@ -1928,7 +1929,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
         }
       }
       if (filterIndicado) {
-        if (isUuid(filterIndicado)) {
+        if (isUuid(filterIndicado as unknown)) {
           filtered = filtered.filter((r) => r.clienteIndicadoId === filterIndicado);
         } else {
           const q = filterIndicado.toLowerCase();

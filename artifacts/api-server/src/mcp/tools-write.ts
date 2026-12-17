@@ -76,6 +76,7 @@ import {
   formatAccountMcp,
   formatTransactionMcp,
   isUuid,
+  normalizeSlug,
   resolvePartnerId,
   resolveProjectId,
   verifyAccountExists,
@@ -1374,6 +1375,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         status: { type: "string", enum: ["active", "inactive", "ativo", "inativo"] },
         autoriza_whatsapp: { type: "boolean" },
         indicado_por_cliente_id: { type: "string", description: "UUID opcional do cliente indicador." },
+        cancelar_vencidos: { type: "boolean", default: false, description: "Usado somente ao inativar/cancelar cliente: true cancela também lançamentos vencidos." },
         motivo: { type: "string", description: "Motivo opcional (usado ao inativar/cancelar cliente)." },
         observacoes: { type: "string" },
       },
@@ -1476,6 +1478,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
             workspaceId: wsId,
             clientId: existing.id,
             reason: typeof args.motivo === "string" ? args.motivo.trim() : "Cliente inativado via cliente_editar",
+            cancelOverdue: args.cancelar_vencidos === true,
             actor: ctx.actor,
           });
           c = cancelamento.client;
@@ -2356,6 +2359,21 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       const wsId = ctx.principal.workspaceId;
       const nome = String(args.nome ?? "").trim();
       if (!nome) throw new FinanceDomainError("validacao", "nome é obrigatório.");
+
+      const existingActive = await db
+        .select({ id: financialAccountsTable.id, name: financialAccountsTable.name })
+        .from(financialAccountsTable)
+        .where(and(eq(financialAccountsTable.workspaceId, wsId), eq(financialAccountsTable.isActive, true)));
+
+      const duplicate = existingActive.find((a) => normalizeSlug(a.name) === normalizeSlug(nome));
+      if (duplicate) {
+        throw new FinanceDomainError(
+          "conflito_estado",
+          `Já existe conta bancária ativa com o nome "${duplicate.name}". Use conta_bancaria_editar para ajustá-la em vez de duplicar.`,
+          { conta_existente_id: duplicate.id, nome: duplicate.name },
+        );
+      }
+
       const dbType = normalizeAccountTypeToDb(args.tipo as string | undefined);
       const saldoCents =
         args.saldo_inicial !== undefined || args.saldo_inicial_centavos !== undefined
@@ -2366,18 +2384,19 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
               allowZero: true,
             })
           : 0;
+      const shouldBeDefault = args.principal === true || existingActive.length === 0;
 
       if (!ctx.confirmed) {
         return buildDryRunResponse("conta_bancaria_criar", `Criar conta bancária "${nome}" com saldo inicial ${formatBRL(saldoCents)}.`, {
           nome,
           tipo: args.tipo ?? "corrente_pj",
           saldo_inicial: moneyFields(saldoCents),
-          principal: Boolean(args.principal),
+          principal: shouldBeDefault,
         });
       }
 
       const acc = await db.transaction(async (tx) => {
-        if (args.principal === true) {
+        if (shouldBeDefault) {
           await tx.update(financialAccountsTable).set({ isDefault: false, updatedAt: new Date() }).where(eq(financialAccountsTable.workspaceId, wsId));
         }
         const [created] = await tx
@@ -2389,7 +2408,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
             color: String(args.cor ?? "#7C5AC2"),
             initialBalance: saldoCents,
             currentBalance: saldoCents,
-            isDefault: Boolean(args.principal),
+            isDefault: shouldBeDefault,
           })
           .returning();
 
@@ -2517,7 +2536,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       });
 
       const [existing] = await db.select().from(financialSettingsTable).where(eq(financialSettingsTable.workspaceId, wsId)).limit(1);
-      const oldMeta = existing?.emergencyReserveTarget ?? 5000000;
+      const oldMeta = existing?.emergencyReserveTarget ?? 0;
 
       if (!ctx.confirmed) {
         return buildDryRunResponse("reserva_ajustar_meta", `Alterar meta de reserva de ${formatBRL(oldMeta)} para ${formatBRL(metaCents)}.`, {
@@ -3545,7 +3564,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         index: number;
         externalId: string | null;
         type: "inflow" | "outflow";
-        status: "pending" | "paid" | "cancelled";
+        status: "pending" | "paid" | "cancelled" | "abonado";
         description: string;
         amount: number;
         dueDate: Date;

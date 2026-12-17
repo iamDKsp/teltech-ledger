@@ -634,7 +634,7 @@ export const financialSettingsTable = pgTable("financial_settings", {
   id: uuid("id").primaryKey().defaultRandom(),
   workspaceId: uuid("workspace_id").notNull().references(() => workspacesTable.id, { onDelete: "cascade" }),
   taxRatePercent: integer("tax_rate_percent").notNull().default(600), // 600 = 6.00% (basis points)
-  emergencyReserveTarget: integer("emergency_reserve_target").notNull().default(5000000), // R$ 50.000,00 em centavos
+  emergencyReserveTarget: integer("emergency_reserve_target").notNull().default(0), // Configurável em centavos (0 = não configurada)
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
