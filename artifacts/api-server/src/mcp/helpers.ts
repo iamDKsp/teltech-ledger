@@ -221,6 +221,79 @@ export function formatTransactionMcp(row: {
   };
 }
 
+/**
+ * Compact list-view projection for lancamentos_listar (omits null/default optional metadata keys
+ * so listing 100 transactions stays compact, fast, and well within client/proxy buffers while
+ * retaining every non-empty field; lancamento_obter still returns the full 46-field object).
+ */
+export function formatTransactionListItemMcp(row: {
+  transaction: any;
+  categoryName?: string | null;
+  clientName?: string | null;
+  projectName?: string | null;
+  accountName?: string | null;
+  partnerName?: string | null;
+}, todayISO: string) {
+  const tx = row.transaction;
+  const overdue = computeOverdueInfo(tx, todayISO);
+  const isAbonado = Boolean(tx.abonado || tx.status === "abonado");
+  const entryKind = entryKindToMcp(tx.entryKind);
+  const nonOperational = isNonOperationalTransaction(tx);
+
+  const item: Record<string, unknown> = {
+    id: tx.id,
+    tipo: txTypeToMcp(tx.type),
+    descricao: tx.description,
+    valor: Number((tx.amount / 100).toFixed(2)),
+    valor_centavos: tx.amount,
+    vencimento: formatDateISO(tx.dueDate),
+    status: txStatusToMcp(tx.status, tx.abonado),
+  };
+
+  if (overdue.atrasado) {
+    item.atrasado = true;
+    item.dias_atraso = overdue.dias_atraso;
+  }
+  if (tx.paidAt) item.pago_em = formatDateISO(tx.paidAt);
+  if (tx.paymentMethod) item.forma_pagamento = paymentMethodToMcp(tx.paymentMethod);
+  if (tx.accountId && row.accountName) item.conta = row.accountName;
+  if (tx.clientId) item.cliente = { id: tx.clientId, nome: row.clientName ?? null };
+  if (tx.partnerId) item.socio = row.partnerName ?? tx.partnerId;
+  if (tx.supplierName) item.fornecedor = tx.supplierName;
+  if (tx.projectId && row.projectName) item.projeto = row.projectName;
+  if (tx.categoryId && row.categoryName) item.categoria = row.categoryName;
+  if (tx.type === "outflow" && tx.costType) item.tipo_custo_dre = costTypeToMcp(tx.costType);
+  if (tx.externalId) item.external_id = tx.externalId;
+  if (entryKind !== "operacional" || nonOperational) {
+    item.natureza_lancamento = entryKind;
+    item.fora_da_dre = nonOperational;
+  }
+  if (isAbonado) {
+    item.abonado = true;
+    if (tx.indicacaoId) item.indicacao_id = tx.indicacaoId;
+    if (tx.motivoAbono) item.motivo_abono = tx.motivoAbono;
+    if (tx.abonadoEm) item.abonado_em = formatDateISO(tx.abonadoEm);
+  }
+  if (tx.approvalStatus && tx.approvalStatus !== "approved") {
+    item.status_alcada = tx.approvalStatus;
+    if (tx.rejectionReason) item.motivo_rejeicao = tx.rejectionReason;
+  }
+  if (tx.saleId) item.contrato_id = tx.saleId;
+  if (tx.referenceMonth) item.competencia = tx.referenceMonth;
+  if (tx.installmentNumber != null) item.parcela_atual = tx.installmentNumber;
+  if (tx.installmentsTotal != null) item.parcela_total = tx.installmentsTotal;
+  if (tx.notes) item.observacao = tx.notes;
+  if (tx.pauseBilling) item.regua_whatsapp_pausada = true;
+  if (tx.isReimbursement) item.reembolso = true;
+  if (tx.actorLabel) item.ator = tx.actorLabel;
+  if (tx.deletedAt) {
+    item.excluido_em = formatDateISO(tx.deletedAt);
+    if (tx.deletionReason) item.motivo_exclusao = tx.deletionReason;
+  }
+
+  return item;
+}
+
 export function formatAccountMcp(acc: {
   id: string;
   name: string;

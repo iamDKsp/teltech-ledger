@@ -58,6 +58,7 @@ import {
 } from "../services/finance-format";
 import { applyClientTypeTransitionInTx } from "../services/client-type-domain";
 import {
+  applyManualAbono,
   applyPendingReferralCreditsForClientInTx,
   cancelClientInTx,
   processReferralOnPaymentInTx,
@@ -1552,6 +1553,38 @@ router.post("/indicacoes", requireAuth, async (req: Request, res: Response) => {
   }
 });
 
+router.post("/indicacoes/:id/aplicar-abono", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
+    if (!userInfo || !["owner", "admin", "ceo", "cto"].includes(userInfo.role)) {
+      res.status(403).json({ error: "Apenas sócios/administradores podem aplicar abono manual." });
+      return;
+    }
+
+    const indicacaoId = req.params.id as string;
+    const transactionId = req.body?.lancamento_id ?? req.body?.transactionId ?? null;
+    const motivo = String(req.body?.motivo ?? "").trim();
+    const excecaoAprovada = req.body?.excecao_aprovada === true || req.body?.excecaoAprovada === true;
+    const restaurarSeExcluido = req.body?.restaurar_se_excluido === true || req.body?.restaurarSeExcluido === true;
+
+    const applied = await applyManualAbono({
+      workspaceId,
+      indicacaoId,
+      transactionId: transactionId ? String(transactionId) : null,
+      motivo,
+      excecaoAprovada,
+      restaurarSeExcluido,
+      actor: buildUiActor(req, userInfo, "POST /finance/indicacoes/:id/aplicar-abono"),
+    });
+
+    res.json({ ok: true, ...applied });
+  } catch (err) {
+    sendDomainError(res, err);
+  }
+});
+
 router.post("/clients/:id/reactivate", requireAuth, async (req: Request, res: Response) => {
   try {
     const workspaceId = await getWorkspaceId(req);
@@ -2531,6 +2564,43 @@ router.post("/transactions/:id/restore", requireAuth, async (req: Request, res: 
     });
 
     res.json({ ok: true, transaction: { ...restored, computedStatus: computeStatus(restored) } });
+  } catch (err) {
+    sendDomainError(res, err);
+  }
+});
+
+// Apply manual abono to a transaction (with optional referral link & partner exception)
+router.post("/transactions/:id/abonar", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const workspaceId = await getWorkspaceId(req);
+    if (!workspaceId) { res.status(403).json({ error: "No workspace" }); return; }
+    const userInfo = await getUserInfo(req, workspaceId);
+    if (!userInfo || !["owner", "admin", "ceo", "cto"].includes(userInfo.role)) {
+      res.status(403).json({ error: "Apenas sócios/administradores podem aplicar abono manual." });
+      return;
+    }
+
+    const id = req.params.id as string;
+    const indicacaoId = req.body?.indicacao_id ?? req.body?.indicacaoId ?? null;
+    const motivo = String(req.body?.motivo ?? "").trim();
+    const excecaoAprovada = req.body?.excecao_aprovada === true || req.body?.excecaoAprovada === true;
+    const restaurarSeExcluido = req.body?.restaurar_se_excluido === true || req.body?.restaurarSeExcluido === true;
+
+    const applied = await applyManualAbono({
+      workspaceId,
+      transactionId: id,
+      indicacaoId: indicacaoId ? String(indicacaoId) : null,
+      motivo,
+      excecaoAprovada,
+      restaurarSeExcluido,
+      actor: buildUiActor(req, userInfo, "POST /finance/transactions/:id/abonar"),
+    });
+
+    res.json({
+      ok: true,
+      ...applied,
+      transaction: { ...applied.transaction, computedStatus: computeStatus(applied.transaction) },
+    });
   } catch (err) {
     sendDomainError(res, err);
   }

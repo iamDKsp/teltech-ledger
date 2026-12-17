@@ -959,10 +959,11 @@ export async function handleAbonadoTransactionSoftDeleteInTx(
     .limit(1);
   if (!indicacao) return;
 
+  const nextStatus = indicacao.primeiroPagamentoEm ? "abono_gerado" : "aguardando_primeiro_pagamento";
   const [returned] = await tx
     .update(indicacoesTable)
     .set({
-      status: "abono_gerado",
+      status: nextStatus,
       lancamentoAbonadoId: null,
       abonoAplicadoEm: null,
       updatedAt: new Date(),
@@ -1388,4 +1389,488 @@ export async function cancelReferralsOnSaleCancelledInTx(
   }
 
   return toCancel.length;
+}
+
+// ─── Manual Abono (With Partner-Approved Exception Support) ──────────────────
+
+export interface ManualAbonoEligibilityResult {
+  exigeExcecao: boolean;
+  motivosExcecao: string[];
+  restaurandoExcluido: boolean;
+  vencimentoISO: string | null;
+}
+
+/**
+ * Pure, DB-free validator for manual abono rules and partner-approved exceptions.
+ */
+export function evaluateManualAbonoEligibility(input: {
+  transaction: {
+    id: string;
+    type: string;
+    status: string;
+    abonado?: boolean | null;
+    dueDate: Date | string;
+    clientId?: string | null;
+    deletedAt?: Date | string | null;
+    deletionReason?: string | null;
+    indicacaoId?: string | null;
+    motivoAbono?: string | null;
+  };
+  indicacao?: {
+    id: string;
+    status: string;
+    clienteIndicadorId: string;
+    clienteIndicadoId: string;
+    lancamentoAbonadoId?: string | null;
+    abonoAplicadoEm?: Date | string | null;
+    motivoCancelamento?: string | null;
+  } | null;
+  motivo: string;
+  excecaoAprovada?: boolean;
+  restaurarSeExcluido?: boolean;
+  referenceDateISO?: string;
+}): ManualAbonoEligibilityResult {
+  const motivoTrim = (input.motivo ?? "").trim();
+  if (motivoTrim.length < 3) {
+    throw new FinanceDomainError(
+      "validacao",
+      "O campo 'motivo' (mínimo 3 caracteres) é obrigatório para abonar uma mensalidade manualmente.",
+      { campo: "motivo" },
+    );
+  }
+
+  const tx = input.transaction;
+  const ind = input.indicacao ?? null;
+  const todayISO = input.referenceDateISO ?? todaySaoPauloISO();
+  const dueISO = formatDateISO(tx.dueDate);
+  const restaurandoExcluido = Boolean(tx.deletedAt);
+
+  if (restaurandoExcluido && !input.restaurarSeExcluido) {
+    throw new FinanceDomainError(
+      "conflito_estado",
+      "Este lançamento está excluído (soft delete). Para restaurá-lo e marcá-lo como abonado, envie restaurar_se_excluido=true junto com excecao_aprovada=true.",
+      {
+        lancamento_id: tx.id,
+        excluido_em: tx.deletedAt,
+        motivo_exclusao: tx.deletionReason ?? null,
+        campo: "restaurar_se_excluido",
+      },
+    );
+  }
+
+  if (tx.type !== "inflow") {
+    throw new FinanceDomainError(
+      "validacao",
+      "Apenas lançamentos de entrada/mensalidade podem ser abonados.",
+      { lancamento_id: tx.id, tipo: tx.type },
+    );
+  }
+
+  if (tx.status === "paid") {
+    throw new FinanceDomainError(
+      "conflito_estado",
+      "Este lançamento já está liquidado. Estorne a baixa antes de aplicar abono.",
+      { lancamento_id: tx.id, status: tx.status },
+    );
+  }
+
+  if (tx.status === "cancelled") {
+    throw new FinanceDomainError(
+      "conflito_estado",
+      "Lançamento cancelado não pode ser abonado.",
+      { lancamento_id: tx.id, status: tx.status },
+    );
+  }
+
+  if (isAbonadoTransaction(tx)) {
+    throw new FinanceDomainError(
+      "conflito_estado",
+      "Este lançamento já está marcado como abonado.",
+      {
+        lancamento_id: tx.id,
+        indicacao_id: tx.indicacaoId ?? null,
+        motivo_abono: tx.motivoAbono ?? null,
+      },
+    );
+  }
+
+  if (ind) {
+    if (ind.status === "abono_aplicado") {
+      throw new FinanceDomainError(
+        "conflito_estado",
+        "Esta indicação já possui abono aplicado e não pode gerar um segundo abono.",
+        {
+          indicacao_id: ind.id,
+          lancamento_abonado_id: ind.lancamentoAbonadoId ?? null,
+          abono_aplicado_em: ind.abonoAplicadoEm ?? null,
+        },
+      );
+    }
+    if (ind.status === "cancelada") {
+      throw new FinanceDomainError(
+        "conflito_estado",
+        "Esta indicação está cancelada e não pode receber abono.",
+        {
+          indicacao_id: ind.id,
+          motivo_cancelamento: ind.motivoCancelamento ?? null,
+        },
+      );
+    }
+    if (tx.clientId && tx.clientId !== ind.clienteIndicadorId) {
+      throw new FinanceDomainError(
+        "validacao",
+        "O lançamento informado não pertence ao cliente indicador desta indicação.",
+        {
+          campo: "lancamento_id",
+          lancamento_cliente_id: tx.clientId,
+          indicador_cliente_id: ind.clienteIndicadorId,
+        },
+      );
+    }
+  }
+
+  const motivosExcecao: string[] = [];
+  const todayMonth = todayISO.slice(0, 7);
+  const dueMonth = dueISO ? dueISO.slice(0, 7) : null;
+
+  if (dueISO && (dueISO <= todayISO || (dueMonth && dueMonth <= todayMonth))) {
+    motivosExcecao.push("mensalidade_atual_ou_vencida");
+  }
+  if (ind && ind.status === "aguardando_primeiro_pagamento") {
+    motivosExcecao.push("antes_do_primeiro_pagamento_indicado");
+  }
+  if (restaurandoExcluido) {
+    motivosExcecao.push("restauracao_lancamento_excluido");
+  }
+
+  const exigeExcecao = motivosExcecao.length > 0;
+  if (exigeExcecao && !input.excecaoAprovada) {
+    const labels: Record<string, string> = {
+      mensalidade_atual_ou_vencida: `mensalidade atual ou já vencida (${dueISO})`,
+      antes_do_primeiro_pagamento_indicado: "aplicação antecipada antes do primeiro pagamento do indicado",
+      restauracao_lancamento_excluido: "restauração de lançamento excluído anteriormente",
+    };
+    const desc = motivosExcecao.map((m) => labels[m] ?? m).join("; ");
+    throw new FinanceDomainError(
+      "conflito_estado",
+      `Este abono exige aprovação explícita de exceção pelo sócio (envie excecao_aprovada=true): ${desc}.`,
+      {
+        campo: "excecao_aprovada",
+        exige_excecao_aprovada: true,
+        motivos_excecao: motivosExcecao,
+        vencimento: dueISO,
+      },
+    );
+  }
+
+  return {
+    exigeExcecao,
+    motivosExcecao,
+    restaurandoExcluido,
+    vencimentoISO: dueISO,
+  };
+}
+
+export interface ApplyManualAbonoInput {
+  workspaceId: string;
+  transactionId?: string | null;
+  indicacaoId?: string | null;
+  motivo: string;
+  excecaoAprovada?: boolean;
+  restaurarSeExcluido?: boolean;
+  actor: AuditActor;
+  referenceDateISO?: string;
+}
+
+export interface ApplyManualAbonoResult {
+  transaction: FinancialTransaction;
+  indicacao: Indicacao | null;
+  excecaoAprovada: boolean;
+  motivosExcecao: string[];
+  restauradoDeExclusao: boolean;
+  cancelledWhatsAppCount: number;
+}
+
+export async function previewManualAbono(
+  input: Omit<ApplyManualAbonoInput, "actor">,
+): Promise<{
+  transaction: FinancialTransaction;
+  indicacao: Indicacao | null;
+  indicadorNome: string | null;
+  indicadoNome: string | null;
+  eligibility: ManualAbonoEligibilityResult;
+}> {
+  const { workspaceId, indicacaoId } = input;
+  let transactionId = input.transactionId ?? null;
+
+  let indicacao: Indicacao | null = null;
+  if (indicacaoId) {
+    const [foundInd] = await db
+      .select()
+      .from(indicacoesTable)
+      .where(and(eq(indicacoesTable.id, indicacaoId), eq(indicacoesTable.workspaceId, workspaceId)))
+      .limit(1);
+    if (!foundInd) {
+      throw new FinanceDomainError("nao_encontrado", `Indicação não encontrada: ${indicacaoId}`);
+    }
+    indicacao = foundInd;
+  }
+
+  let transaction: FinancialTransaction | null = null;
+  if (transactionId) {
+    const [foundTx] = await db
+      .select()
+      .from(financialTransactionsTable)
+      .where(and(eq(financialTransactionsTable.id, transactionId), eq(financialTransactionsTable.workspaceId, workspaceId)))
+      .limit(1);
+    if (!foundTx) {
+      throw new FinanceDomainError("nao_encontrado", `Lançamento não encontrado: ${transactionId}`);
+    }
+    transaction = foundTx;
+  } else if (indicacao) {
+    // Automatically pick the referrer's next future eligible monthly fee when lancamento_id is omitted
+    const referrerTxs = await db
+      .select()
+      .from(financialTransactionsTable)
+      .where(
+        and(
+          eq(financialTransactionsTable.workspaceId, workspaceId),
+          eq(financialTransactionsTable.clientId, indicacao.clienteIndicadorId),
+          eq(financialTransactionsTable.type, "inflow"),
+          isNull(financialTransactionsTable.deletedAt),
+        ),
+      )
+      .orderBy(asc(financialTransactionsTable.dueDate));
+    const kindsMap = await loadSaleItemKindsMap(db, referrerTxs.map((t) => t.saleItemId));
+    const refISO = input.referenceDateISO ?? todaySaoPauloISO();
+    transaction = selectNextEligibleMonthlyChargeForAbono(referrerTxs, refISO, kindsMap);
+    if (!transaction) {
+      throw new FinanceDomainError(
+        "nao_encontrado",
+        "Nenhuma mensalidade futura pendente foi encontrada para o cliente indicador. Informe 'lancamento_id' explicitamente (com excecao_aprovada=true se for a mensalidade atual/vencida).",
+        { campo: "lancamento_id", cliente_indicador_id: indicacao.clienteIndicadorId },
+      );
+    }
+  } else {
+    throw new FinanceDomainError("validacao", "Informe 'lancamento_id' (ou 'indicacao_id').", { campo: "lancamento_id" });
+  }
+
+  const eligibility = evaluateManualAbonoEligibility({
+    transaction,
+    indicacao,
+    motivo: input.motivo,
+    excecaoAprovada: input.excecaoAprovada,
+    restaurarSeExcluido: input.restaurarSeExcluido,
+    referenceDateISO: input.referenceDateISO,
+  });
+
+  const clientIds = Array.from(
+    new Set([transaction.clientId, indicacao?.clienteIndicadorId, indicacao?.clienteIndicadoId].filter((x): x is string => Boolean(x))),
+  );
+  const clientRows =
+    clientIds.length > 0
+      ? await db.select({ id: clientsTable.id, name: clientsTable.name }).from(clientsTable).where(inArray(clientsTable.id, clientIds))
+      : [];
+  const nameMap = new Map(clientRows.map((c) => [c.id, c.name]));
+
+  return {
+    transaction,
+    indicacao,
+    indicadorNome: indicacao ? (nameMap.get(indicacao.clienteIndicadorId) ?? null) : (transaction.clientId ? nameMap.get(transaction.clientId) ?? null : null),
+    indicadoNome: indicacao ? (nameMap.get(indicacao.clienteIndicadoId) ?? null) : null,
+    eligibility,
+  };
+}
+
+export async function applyManualAbonoInTx(
+  tx: DbExecutor,
+  input: ApplyManualAbonoInput,
+): Promise<ApplyManualAbonoResult> {
+  const { workspaceId, indicacaoId, actor } = input;
+  const motivoClean = input.motivo.trim();
+
+  let indicacao: Indicacao | null = null;
+  if (indicacaoId) {
+    const [foundInd] = await tx
+      .select()
+      .from(indicacoesTable)
+      .where(and(eq(indicacoesTable.id, indicacaoId), eq(indicacoesTable.workspaceId, workspaceId)))
+      .limit(1)
+      .for("update");
+    if (!foundInd) {
+      throw new FinanceDomainError("nao_encontrado", `Indicação não encontrada: ${indicacaoId}`);
+    }
+    indicacao = foundInd;
+  }
+
+  let targetTx: FinancialTransaction | null = null;
+  if (input.transactionId) {
+    const [foundTx] = await tx
+      .select()
+      .from(financialTransactionsTable)
+      .where(and(eq(financialTransactionsTable.id, input.transactionId), eq(financialTransactionsTable.workspaceId, workspaceId)))
+      .limit(1)
+      .for("update");
+    if (!foundTx) {
+      throw new FinanceDomainError("nao_encontrado", `Lançamento não encontrado: ${input.transactionId}`);
+    }
+    targetTx = foundTx;
+  } else if (indicacao) {
+    const referrerTxs = await tx
+      .select()
+      .from(financialTransactionsTable)
+      .where(
+        and(
+          eq(financialTransactionsTable.workspaceId, workspaceId),
+          eq(financialTransactionsTable.clientId, indicacao.clienteIndicadorId),
+          eq(financialTransactionsTable.type, "inflow"),
+          isNull(financialTransactionsTable.deletedAt),
+        ),
+      )
+      .orderBy(asc(financialTransactionsTable.dueDate));
+    const kindsMap = await loadSaleItemKindsMap(tx, referrerTxs.map((t) => t.saleItemId));
+    const refISO = input.referenceDateISO ?? todaySaoPauloISO();
+    const candidate = selectNextEligibleMonthlyChargeForAbono(referrerTxs, refISO, kindsMap);
+    if (!candidate) {
+      throw new FinanceDomainError(
+        "nao_encontrado",
+        "Nenhuma mensalidade futura pendente foi encontrada para o cliente indicador. Informe 'lancamento_id' explicitamente (com excecao_aprovada=true se for a mensalidade atual/vencida).",
+        { campo: "lancamento_id", cliente_indicador_id: indicacao.clienteIndicadorId },
+      );
+    }
+    const [locked] = await tx
+      .select()
+      .from(financialTransactionsTable)
+      .where(eq(financialTransactionsTable.id, candidate.id))
+      .limit(1)
+      .for("update");
+    targetTx = locked ?? candidate;
+  } else {
+    throw new FinanceDomainError("validacao", "Informe 'lancamento_id' (ou 'indicacao_id').", { campo: "lancamento_id" });
+  }
+
+  const eligibility = evaluateManualAbonoEligibility({
+    transaction: targetTx,
+    indicacao,
+    motivo: motivoClean,
+    excecaoAprovada: input.excecaoAprovada,
+    restaurarSeExcluido: input.restaurarSeExcluido,
+    referenceDateISO: input.referenceDateISO,
+  });
+
+  const now = new Date();
+  const [abonadoTx] = await tx
+    .update(financialTransactionsTable)
+    .set({
+      status: "abonado",
+      abonado: true,
+      indicacaoId: indicacao?.id ?? null,
+      motivoAbono: motivoClean,
+      abonadoEm: now,
+      pauseBilling: true,
+      deletedAt: null,
+      deletedBy: null,
+      deletionReason: null,
+      updatedAt: now,
+    })
+    .where(eq(financialTransactionsTable.id, targetTx.id))
+    .returning();
+
+  // Cancel any queued/retry WhatsApp billing messages for this abonado invoice
+  const cancelledMsgs = await tx
+    .update(whatsappMessagesTable)
+    .set({
+      status: "cancelled",
+      blockReason: "lancamento_abonado",
+      cancelledAt: now,
+      lastError: motivoClean,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(whatsappMessagesTable.workspaceId, workspaceId),
+        eq(whatsappMessagesTable.transactionId, abonadoTx.id),
+        inArray(whatsappMessagesTable.status, ["queued", "retry"]),
+        inArray(whatsappMessagesTable.kind, ["billing_before", "billing_due", "billing_overdue", "manual_billing"]),
+      ),
+    )
+    .returning({ id: whatsappMessagesTable.id });
+
+  let updatedIndicacao: Indicacao | null = null;
+  if (indicacao) {
+    const effectiveValorAbono =
+      indicacao.valorAbonoCentavos && indicacao.valorAbonoCentavos > 0
+        ? indicacao.valorAbonoCentavos
+        : abonadoTx.amount;
+    const obsSuffix = eligibility.exigeExcecao
+      ? `[Abono manual com exceção aprovada em ${eligibility.vencimentoISO ?? formatDateISO(now)}: ${motivoClean}]`
+      : `[Abono manual aplicado em ${eligibility.vencimentoISO ?? formatDateISO(now)}: ${motivoClean}]`;
+    const nextObs = indicacao.observacoes
+      ? `${indicacao.observacoes}\n${obsSuffix}`
+      : obsSuffix;
+
+    [updatedIndicacao] = await tx
+      .update(indicacoesTable)
+      .set({
+        status: "abono_aplicado",
+        valorAbonoCentavos: effectiveValorAbono,
+        lancamentoAbonadoId: abonadoTx.id,
+        abonoAplicadoEm: now,
+        observacoes: nextObs,
+        updatedAt: now,
+      })
+      .where(eq(indicacoesTable.id, indicacao.id))
+      .returning();
+
+    await recordFinanceAudit(tx, {
+      workspaceId,
+      actor,
+      action: "abono_aplicado_manual",
+      entityType: "indicacao",
+      entityId: updatedIndicacao.id,
+      beforeJson: indicacao as unknown as Record<string, unknown>,
+      afterJson: updatedIndicacao as unknown as Record<string, unknown>,
+      details: {
+        lancamento_abonado_id: abonadoTx.id,
+        vencimento_abonado: eligibility.vencimentoISO,
+        valor_abono_centavos: effectiveValorAbono,
+        motivo: motivoClean,
+        excecao_aprovada: Boolean(input.excecaoAprovada),
+        motivos_excecao: eligibility.motivosExcecao,
+        restaurado_de_exclusao: eligibility.restaurandoExcluido,
+      },
+    });
+  }
+
+  await recordFinanceAudit(tx, {
+    workspaceId,
+    actor,
+    action: "mensalidade_abonada_manual",
+    entityType: "transaction",
+    entityId: abonadoTx.id,
+    transactionId: abonadoTx.id,
+    beforeJson: targetTx as unknown as Record<string, unknown>,
+    afterJson: abonadoTx as unknown as Record<string, unknown>,
+    details: {
+      indicacao_id: updatedIndicacao?.id ?? null,
+      motivo: motivoClean,
+      excecao_aprovada: Boolean(input.excecaoAprovada),
+      motivos_excecao: eligibility.motivosExcecao,
+      restaurado_de_exclusao: eligibility.restaurandoExcluido,
+      whatsapp_cancelados: cancelledMsgs.length,
+    },
+  });
+
+  return {
+    transaction: abonadoTx,
+    indicacao: updatedIndicacao,
+    excecaoAprovada: Boolean(input.excecaoAprovada),
+    motivosExcecao: eligibility.motivosExcecao,
+    restauradoDeExclusao: eligibility.restaurandoExcluido,
+    cancelledWhatsAppCount: cancelledMsgs.length,
+  };
+}
+
+export async function applyManualAbono(input: ApplyManualAbonoInput): Promise<ApplyManualAbonoResult> {
+  return db.transaction((tx) => applyManualAbonoInTx(tx, input));
 }

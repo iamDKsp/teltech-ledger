@@ -52,6 +52,7 @@ import {
 import { subscriptionAmountAt, todayNoonUTC } from "../services/sales-schedule";
 import {
   formatAccountMcp,
+  formatTransactionListItemMcp,
   formatTransactionMcp,
   isUuid,
   normalizeSlug,
@@ -199,6 +200,148 @@ function formatAuditEntryMcp(
     antes: log.beforeJson ?? null,
     depois: log.afterJson ?? null,
   };
+}
+
+function formatEnrichedAccountMcp(
+  acc: {
+    id: string;
+    name: string;
+    type: string;
+    color: string;
+    initialBalance: number;
+    currentBalance: number;
+    isDefault: boolean;
+    isActive: boolean;
+  },
+  settings: {
+    emergencyReserveTarget: number;
+    emergencyReserveCurrent?: number | null;
+    emergencyReserveAccountId?: string | null;
+    emergencyReserveConfigured?: boolean | null;
+  },
+  reserveSummary: ReturnType<typeof calculateReserveSummary>,
+) {
+  const isLinkedReserve = Boolean(
+    settings.emergencyReserveAccountId && settings.emergencyReserveAccountId === acc.id,
+  );
+  const reservedOnAccCents = isLinkedReserve ? Math.max(0, settings.emergencyReserveCurrent ?? 0) : 0;
+  const saldoLivreAccCents = acc.currentBalance - reservedOnAccCents;
+
+  return {
+    ...formatAccountMcp(acc),
+    status: acc.isActive ? "ativa" : "inativa",
+    saldo_livre: moneyFields(saldoLivreAccCents),
+    reserva_vinculada: {
+      vinculada: isLinkedReserve,
+      valor_em_reserva: moneyFields(reservedOnAccCents),
+      ...(isLinkedReserve
+        ? {
+            configurada: reserveSummary.configurada,
+            meta: reserveSummary.meta,
+            percentual: reserveSummary.percentual,
+            faltando: reserveSummary.faltando,
+          }
+        : {}),
+    },
+  };
+}
+
+export function buildAccountsListingSnapshot(input: {
+  allAccounts: Array<{
+    id: string;
+    name: string;
+    type: string;
+    color: string;
+    initialBalance: number;
+    currentBalance: number;
+    isDefault: boolean;
+    isActive: boolean;
+  }>;
+  settings?: {
+    emergencyReserveTarget: number;
+    emergencyReserveCurrent?: number | null;
+    emergencyReserveAccountId?: string | null;
+    emergencyReserveConfigured?: boolean | null;
+  } | null;
+  transactions: Array<{ id: string; accountId: string | null; status: string }>;
+  includeInactive?: boolean;
+}) {
+  const activeAccounts = input.allAccounts.filter((a) => a.isActive);
+  const displayedAccounts = input.includeInactive ? input.allAccounts : activeAccounts;
+  const settings = input.settings ?? {
+    emergencyReserveTarget: 0,
+    emergencyReserveCurrent: 0,
+    emergencyReserveAccountId: null,
+    emergencyReserveConfigured: false,
+  };
+
+  const totalCashCents = activeAccounts.reduce((s, a) => s + a.currentBalance, 0);
+  const linkedReserveAcc = settings.emergencyReserveAccountId
+    ? activeAccounts.find((a) => a.id === settings.emergencyReserveAccountId) ?? null
+    : null;
+
+  const reserveSummary = calculateReserveSummary({
+    totalCashCents,
+    reserveTargetCents: settings.emergencyReserveTarget,
+    reserveCurrentCents: settings.emergencyReserveCurrent ?? 0,
+    configured: Boolean(settings.emergencyReserveConfigured),
+    linkedAccount: linkedReserveAcc ? { id: linkedReserveAcc.id, nome: linkedReserveAcc.name } : null,
+  });
+
+  const activeIds = new Set(activeAccounts.map((a) => a.id));
+  const orphans = input.transactions.filter(
+    (t) => t.status !== "cancelled" && t.status !== "abonado" && (!t.accountId || !activeIds.has(t.accountId)),
+  );
+  const orphansPaid = orphans.filter((t) => t.status === "paid");
+
+  return {
+    contas: displayedAccounts.map((acc) => formatEnrichedAccountMcp(acc, settings, reserveSummary)),
+    saldo_total: reserveSummary.saldo_total,
+    saldo_livre: reserveSummary.saldo_livre,
+    valor_em_reserva: reserveSummary.valor_em_reserva,
+    resumo: {
+      quantidade_contas: activeAccounts.length,
+      quantidade_exibidas: displayedAccounts.length,
+      saldo_total: reserveSummary.saldo_total,
+      saldo_livre: reserveSummary.saldo_livre,
+      valor_em_reserva: reserveSummary.valor_em_reserva,
+      reserva_configurada: reserveSummary.configurada,
+      conta_reserva: reserveSummary.conta_vinculada,
+    },
+    alerta_conta_nao_cadastrada:
+      orphans.length > 0
+        ? {
+            existe_alerta: true,
+            nome_exibido_ui: "Conta Geral",
+            total_lancamentos: orphans.length,
+            liquidados: orphansPaid.length,
+            pendentes: orphans.length - orphansPaid.length,
+            mensagem: `Existem ${orphans.length} lançamento(s) sem conta bancária válida (${orphansPaid.length} já liquidados). Isso causa divergência entre saldo bancário e DRE.`,
+          }
+        : { existe_alerta: false, total_lancamentos: 0, liquidados: 0, pendentes: 0 },
+  };
+}
+
+async function loadAccountsListingMcp(workspaceId: string, includeInactive: boolean) {
+  const [allAccounts, settingsList, txs] = await Promise.all([
+    db
+      .select()
+      .from(financialAccountsTable)
+      .where(eq(financialAccountsTable.workspaceId, workspaceId))
+      .orderBy(desc(financialAccountsTable.isActive), desc(financialAccountsTable.isDefault), financialAccountsTable.name),
+    db.select().from(financialSettingsTable).where(eq(financialSettingsTable.workspaceId, workspaceId)).limit(1),
+    db
+      .select({ id: financialTransactionsTable.id, accountId: financialTransactionsTable.accountId, status: financialTransactionsTable.status })
+      .from(financialTransactionsTable)
+      .where(and(eq(financialTransactionsTable.workspaceId, workspaceId), isNull(financialTransactionsTable.deletedAt))),
+  ]);
+
+  return buildAccountsListingSnapshot({
+    allAccounts,
+    settings: settingsList[0] ?? null,
+    transactions: txs,
+    includeInactive,
+  });
 }
 
 export const READ_TOOLS: McpToolDefinition[] = [
@@ -404,7 +547,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
     },
     async execute(args, ctx) {
       const { rows, todayISO } = await loadFilteredTransactions(ctx.principal.workspaceId, args);
-      const formatted = rows.map((r) => formatTransactionMcp(r, todayISO));
+      const formatted = rows.map((r) => formatTransactionListItemMcp(r, todayISO));
 
       const operationalRows = rows.filter((r) => !isNonOperationalTransaction(r.transaction));
       const entradasCents = operationalRows
@@ -1202,46 +1345,140 @@ export const READ_TOOLS: McpToolDefinition[] = [
     },
   },
 
-  // 9. contas_bancarias_listar
+  // 9. contas_bancarias_listar (alias legado compatível)
   {
     name: "contas_bancarias_listar",
     description:
-      "Lista contas bancárias cadastradas com tipo, saldo, marcação de principal e alerta caso existam lançamentos em conta não cadastrada ('Conta Geral').",
+      "Lista contas bancárias com saldo, saldo livre, reserva vinculada, status, marcação de principal e alerta de lançamentos em 'Conta Geral'.",
     requiredScope: "financeiro:ler",
     isWrite: false,
-    inputSchema: { type: "object", properties: {} },
-    async execute(_args, ctx) {
+    inputSchema: {
+      type: "object",
+      properties: {
+        incluir_inativas: { type: "boolean", default: false },
+      },
+    },
+    async execute(args, ctx) {
+      return loadAccountsListingMcp(ctx.principal.workspaceId, args.incluir_inativas === true);
+    },
+  },
+
+  // 9b. contas_listar
+  {
+    name: "contas_listar",
+    description:
+      "Lista contas bancárias com saldo, saldo livre, reserva de emergência vinculada, status e resumo consolidado batendo com financeiro_resumo_mes.",
+    requiredScope: "financeiro:ler",
+    isWrite: false,
+    inputSchema: {
+      type: "object",
+      properties: {
+        incluir_inativas: { type: "boolean", default: false, description: "Incluir contas inativas/arquivadas." },
+      },
+    },
+    async execute(args, ctx) {
+      return loadAccountsListingMcp(ctx.principal.workspaceId, args.incluir_inativas === true);
+    },
+  },
+
+  // 9c. conta_obter
+  {
+    name: "conta_obter",
+    description:
+      "Retorna os detalhes de uma conta bancária por UUID ou nome (ex.: 'Mercado Pago'), incluindo saldo, saldo livre, reserva vinculada, status e ajustes recentes.",
+    requiredScope: "financeiro:ler",
+    isWrite: false,
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "UUID ou nome da conta bancária." },
+        nome: { type: "string", description: "Nome ou slug da conta bancária (ex.: 'Mercado Pago')." },
+        conta_id: { type: "string", description: "Alias de id (UUID ou nome da conta)." },
+      },
+    },
+    async execute(args, ctx) {
       const wsId = ctx.principal.workspaceId;
-      const [accounts, txs] = await Promise.all([
+      const rawLookup = String(args.id ?? args.conta_id ?? args.nome ?? "").trim();
+      if (!rawLookup) {
+        throw new FinanceDomainError(
+          "validacao",
+          "Informe 'id' ou 'nome' da conta bancária (ex.: { nome: \"Mercado Pago\" }).",
+          { campo: "id" },
+        );
+      }
+
+      const [allAccounts, settingsList, txs] = await Promise.all([
         db
           .select()
           .from(financialAccountsTable)
-          .where(and(eq(financialAccountsTable.workspaceId, wsId), eq(financialAccountsTable.isActive, true)))
-          .orderBy(desc(financialAccountsTable.isDefault), financialAccountsTable.name),
+          .where(eq(financialAccountsTable.workspaceId, wsId))
+          .orderBy(desc(financialAccountsTable.isActive), desc(financialAccountsTable.isDefault), financialAccountsTable.name),
+        db.select().from(financialSettingsTable).where(eq(financialSettingsTable.workspaceId, wsId)).limit(1),
         db
-          .select({ id: financialTransactionsTable.id, accountId: financialTransactionsTable.accountId, status: financialTransactionsTable.status })
+          .select()
           .from(financialTransactionsTable)
-          .where(and(eq(financialTransactionsTable.workspaceId, wsId), isNull(financialTransactionsTable.deletedAt))),
+          .where(and(eq(financialTransactionsTable.workspaceId, wsId), isNull(financialTransactionsTable.deletedAt)))
+          .orderBy(desc(financialTransactionsTable.dueDate)),
       ]);
 
-      const activeIds = new Set(accounts.map((a) => a.id));
-      const orphans = txs.filter((t) => t.status !== "cancelled" && t.status !== "abonado" && (!t.accountId || !activeIds.has(t.accountId)));
-      const orphansPaid = orphans.filter((t) => t.status === "paid");
+      const activeAccounts = allAccounts.filter((a) => a.isActive);
+      const norm = normalizeSlug(rawLookup);
+
+      const found =
+        (isUuid(rawLookup) ? allAccounts.find((a) => a.id === rawLookup) : undefined) ??
+        activeAccounts.find((a) => a.name.trim().toLowerCase() === rawLookup.toLowerCase()) ??
+        activeAccounts.find((a) => normalizeSlug(a.name) === norm) ??
+        activeAccounts.find((a) => normalizeSlug(a.name).includes(norm) || norm.includes(normalizeSlug(a.name))) ??
+        allAccounts.find((a) => a.name.trim().toLowerCase() === rawLookup.toLowerCase() || normalizeSlug(a.name) === norm);
+
+      if (!found) {
+        throw new FinanceDomainError("nao_encontrado", `Conta bancária não encontrada: "${rawLookup}".`, {
+          disponiveis: activeAccounts.map((a) => ({ id: a.id, nome: a.name, principal: a.isDefault })),
+        });
+      }
+
+      const settings = settingsList[0] ?? {
+        emergencyReserveTarget: 0,
+        emergencyReserveCurrent: 0,
+        emergencyReserveAccountId: null,
+        emergencyReserveConfigured: false,
+      };
+      const totalCashCents = activeAccounts.reduce((s, a) => s + a.currentBalance, 0);
+      const linkedAcc = settings.emergencyReserveAccountId
+        ? activeAccounts.find((a) => a.id === settings.emergencyReserveAccountId) ?? null
+        : null;
+      const reserveSummary = calculateReserveSummary({
+        totalCashCents,
+        reserveTargetCents: settings.emergencyReserveTarget,
+        reserveCurrentCents: settings.emergencyReserveCurrent ?? 0,
+        configured: Boolean(settings.emergencyReserveConfigured),
+        linkedAccount: linkedAcc ? { id: linkedAcc.id, nome: linkedAcc.name } : null,
+      });
+
+      const accFormatted = formatEnrichedAccountMcp(found, settings, reserveSummary);
+      const accTxs = txs.filter((t) => t.accountId === found.id);
+      const paidCount = accTxs.filter((t) => t.status === "paid" && !isNonOperationalTransaction(t)).length;
+      const pendingCount = accTxs.filter((t) => t.status === "pending" && !isNonOperationalTransaction(t) && !isAbonadoTransaction(t)).length;
+      const adjustments = accTxs.filter((t) => t.entryKind === "reconciliation_adjustment" || t.entryKind === "reserve_transfer");
 
       return {
-        contas: accounts.map(formatAccountMcp),
-        saldo_total: moneyFields(accounts.reduce((s, a) => s + a.currentBalance, 0)),
-        alerta_conta_nao_cadastrada:
-          orphans.length > 0
-            ? {
-                existe_alerta: true,
-                nome_exibido_ui: "Conta Geral",
-                total_lancamentos: orphans.length,
-                liquidados: orphansPaid.length,
-                pendentes: orphans.length - orphansPaid.length,
-                mensagem: `Existem ${orphans.length} lançamento(s) sem conta bancária válida (${orphansPaid.length} já liquidados). Isso causa divergência entre saldo bancário e DRE.`,
-              }
-            : { existe_alerta: false, total_lancamentos: 0, liquidados: 0, pendentes: 0 },
+        conta: accFormatted,
+        resumo_lancamentos: {
+          total: accTxs.length,
+          liquidados: paidCount,
+          pendentes: pendingCount,
+          ajustes_conciliacao_e_reserva: adjustments.length,
+        },
+        ajustes_recentes: adjustments.slice(0, 10).map((t) => ({
+          id: t.id,
+          natureza: entryKindToMcp(t.entryKind),
+          tipo: t.type === "inflow" ? "entrada" : "saida",
+          descricao: t.description,
+          ...moneyFields(t.amount),
+          data: formatDateISO(t.paidAt ?? t.dueDate),
+          ator: t.actorLabel ?? null,
+          observacao: t.notes ?? null,
+        })),
       };
     },
   },

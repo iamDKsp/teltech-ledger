@@ -71,8 +71,10 @@ import {
 } from "../services/finance-domain";
 import { addMonthsClamped, buildEntrySchedule, monthKey, splitInstallments } from "../services/sales-schedule";
 import {
+  applyManualAbono,
   applyPendingReferralCreditsForClientInTx,
   cancelClientInTx,
+  previewManualAbono,
   processReferralOnPaymentInTx,
   registerReferralInTx,
   resolveClientMonthlyAmountCents,
@@ -447,7 +449,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
   {
     name: "lancamento_criar",
     description:
-      "Cria lançamento de entrada ou saída (único ou parcelado em lote até 48x). Aceita status_inicial='liquidado' com data_pagamento histórica (YYYY-MM-DD ou ISO), external_id único para evitar duplicação em retries, vínculo a contrato/competência e silenciamento de notificações em migração. Requer confirmado=true para gravar.",
+      "Cria lançamento de entrada ou saída (único ou parcelado até 48x). Aceita status/status_inicial='liquidado' com data_pagamento (YYYY-MM-DD ou ISO) e forma_pagamento, external_id único, vínculo a contrato/competência e silenciamento de notificações. Requer confirmado=true.",
     requiredScope: "financeiro:escrever",
     isWrite: true,
     inputSchema: {
@@ -463,16 +465,22 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           type: ["string", "null"],
           description: "UUID da conta, 'conta_geral'/'sem_conta' (ou null) para deixar sem conta bancária, ou omita para usar a conta principal.",
         },
+        status: {
+          type: "string",
+          enum: ["pendente", "liquidado"],
+          description: "Status inicial do lançamento ('pendente' ou 'liquidado'). Alias direto de status_inicial.",
+        },
         status_inicial: { type: "string", enum: ["pendente", "liquidado"], default: "pendente" },
         data_pagamento: {
           type: "string",
-          description: "Data/hora real do pagamento (YYYY-MM-DD ou ISO-8601) quando status_inicial='liquidado'. Permite importar pagamentos históricos antigos preservando a data original.",
+          description: "Data/hora real do pagamento (YYYY-MM-DD ou ISO-8601) quando status/status_inicial='liquidado'. Permite importar pagamentos históricos preservando a data original.",
         },
         external_id: {
           type: "string",
           description: "ID externo/legado único por workspace (evita duplicação em retries ou migração de base antiga).",
         },
-        projeto: { type: "string" },
+        projeto: { type: "string", description: "UUID, nome ou slug do projeto/produto." },
+        produto: { type: "string", description: "Alias de 'projeto' (UUID, nome ou slug do produto/projeto)." },
         cliente_id: { type: "string" },
         socio_id: { type: "string" },
         fornecedor: { type: "string" },
@@ -522,8 +530,42 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         valor_centavos: args.valor_centavos as number | undefined,
       });
       const dueDate = parseIsoDateToNoonUtc(args.vencimento, "vencimento");
-      const statusDb = args.status_inicial ? normalizeTxStatusToDb(String(args.status_inicial)) : "pending";
+      const rawStatusArg =
+        args.status !== undefined && args.status !== null && String(args.status).trim() !== ""
+          ? String(args.status).trim()
+          : null;
+      const rawStatusInicialArg =
+        args.status_inicial !== undefined && args.status_inicial !== null && String(args.status_inicial).trim() !== ""
+          ? String(args.status_inicial).trim()
+          : null;
+      if (
+        rawStatusArg &&
+        rawStatusInicialArg &&
+        normalizeTxStatusToDb(rawStatusArg) !== normalizeTxStatusToDb(rawStatusInicialArg)
+      ) {
+        throw new FinanceDomainError(
+          "validacao",
+          `Campos 'status' ("${rawStatusArg}") e 'status_inicial' ("${rawStatusInicialArg}") possuem valores conflitantes.`,
+          { campo: "status", status: rawStatusArg, status_inicial: rawStatusInicialArg },
+        );
+      }
+      const chosenStatus = rawStatusArg ?? rawStatusInicialArg;
+      const statusDb = chosenStatus ? normalizeTxStatusToDb(chosenStatus) : "pending";
+      if (statusDb !== "pending" && statusDb !== "paid") {
+        throw new FinanceDomainError(
+          "validacao",
+          `Valor inválido para o campo 'status': "${chosenStatus}". Use 'pendente' ou 'liquidado'.`,
+          { campo: "status", permitidos: ["pendente", "liquidado"] },
+        );
+      }
       const explicitPaidAt = parseOptionalPaymentDate(args.data_pagamento, "data_pagamento");
+      if (explicitPaidAt && statusDb !== "paid") {
+        throw new FinanceDomainError(
+          "validacao",
+          "Campo 'data_pagamento' exige status='liquidado' (ou status_inicial='liquidado'). Não informe data_pagamento em lançamento pendente.",
+          { campo: "data_pagamento", status: chosenStatus ?? "pendente" },
+        );
+      }
       const todayISO = todaySaoPauloISO();
       const paidAtDateISO = explicitPaidAt ? formatDateISO(explicitPaidAt) : null;
       const isHistoricalPaid = statusDb === "paid" && Boolean(paidAtDateISO && paidAtDateISO < todayISO);
@@ -534,7 +576,16 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
 
       const costTypeDb = normalizeCostTypeToDb(args.tipo_custo_dre as string | undefined, dbType);
       const paymentMethodDb = normalizePaymentMethodToDb(args.forma_pagamento as string | undefined);
-      const { projectId, projectName } = await resolveProjectId(wsId, args.projeto);
+      const rawProj = args.projeto !== undefined && args.projeto !== null && String(args.projeto).trim() !== "" ? String(args.projeto).trim() : null;
+      const rawProd = args.produto !== undefined && args.produto !== null && String(args.produto).trim() !== "" ? String(args.produto).trim() : null;
+      if (rawProj && rawProd && normalizeSlug(rawProj) !== normalizeSlug(rawProd)) {
+        throw new FinanceDomainError(
+          "validacao",
+          `Campos 'projeto' ("${rawProj}") e 'produto' ("${rawProd}") possuem valores conflitantes.`,
+          { campo: "projeto", projeto: rawProj, produto: rawProd },
+        );
+      }
+      const { projectId, projectName } = await resolveProjectId(wsId, rawProj ?? rawProd);
 
       let clientName: string | null = null;
       let clientId: string | null = null;
@@ -639,7 +690,9 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           paidAtDate: effectivePaidAt,
           external_id: candidateExternalIds[idx] ?? null,
           ...moneyFields(amt),
+          status: effectiveStatus === "paid" ? "liquidado" : "pendente",
           status_inicial: effectiveStatus === "paid" ? "liquidado" : "pendente",
+          forma_pagamento: paymentMethodDb ? (args.forma_pagamento ?? paymentMethodDb) : null,
           exige_alcada: requiresApproval,
         };
       });
@@ -4696,4 +4749,201 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       };
     },
   },
+
+  // 26. lancamento_abonar
+  {
+    name: "lancamento_abonar",
+    module: "financeiro",
+    description:
+      "Abona manualmente uma mensalidade (status='abonado', fora de receita/DRE, inadimplência e régua WhatsApp), com motivo obrigatório, vínculo opcional a indicacao_id e suporte a exceção aprovada pelo sócio (ex.: mensalidade atual ou antes do 1º pagamento do indicado, marcando a indicação como abono_aplicado). Requer confirmado=true.",
+    requiredScope: "financeiro:escrever",
+    isWrite: true,
+    requiresConfirmation: true,
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...WRITE_BASE_PROPS,
+        lancamento_id: {
+          type: "string",
+          description: "UUID do lançamento/mensalidade a ser abonado.",
+        },
+        motivo: {
+          type: "string",
+          description: "Motivo obrigatório do abono manual (mínimo 3 caracteres).",
+        },
+        indicacao_id: {
+          type: "string",
+          description: "UUID opcional da indicação vinculada (será marcada como abono_aplicado para evitar abono duplicado).",
+        },
+        excecao_aprovada: {
+          type: "boolean",
+          default: false,
+          description: "true autoriza exceção aprovada pelo sócio (mensalidade atual/vencida ou antes do 1º pagamento do indicado).",
+        },
+        restaurar_se_excluido: {
+          type: "boolean",
+          default: false,
+          description: "true restaura um lançamento excluído (soft delete) para convertê-lo em abonado.",
+        },
+      },
+      required: ["lancamento_id", "motivo"],
+    },
+    async execute(args, ctx) {
+      return executeManualAbonoMcpTool("lancamento_abonar", args, ctx);
+    },
+  },
+
+  // 27. indicacao_aplicar_abono
+  {
+    name: "indicacao_aplicar_abono",
+    module: "financeiro",
+    description:
+      "Aplica o abono de uma indicação manualmente em uma mensalidade específica do indicador (ou na próxima mensalidade futura elegível), marcando o lançamento como abonado e a indicação como abono_aplicado para nunca gerar segundo abono automático. Aceita excecao_aprovada=true para exceções combinadas pelo sócio. Requer confirmado=true.",
+    requiredScope: "financeiro:escrever",
+    requiredScopesAny: ["financeiro:escrever", "clientes:escrever"],
+    isWrite: true,
+    requiresConfirmation: true,
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...WRITE_BASE_PROPS,
+        indicacao_id: {
+          type: "string",
+          description: "UUID da indicação a ser quitada com abono.",
+        },
+        lancamento_id: {
+          type: "string",
+          description: "UUID da mensalidade do indicador a abonar (opcional: se omitido, escolhe a próxima mensalidade futura elegível).",
+        },
+        motivo: {
+          type: "string",
+          description: "Motivo obrigatório do abono (mínimo 3 caracteres).",
+        },
+        excecao_aprovada: {
+          type: "boolean",
+          default: false,
+          description: "true autoriza exceção aprovada pelo sócio (ex.: mensalidade atual ou antes do 1º pagamento do indicado).",
+        },
+        restaurar_se_excluido: {
+          type: "boolean",
+          default: false,
+          description: "true restaura lançamento excluído (soft delete) para convertê-lo em abonado.",
+        },
+      },
+      required: ["indicacao_id", "motivo"],
+    },
+    async execute(args, ctx) {
+      return executeManualAbonoMcpTool("indicacao_aplicar_abono", args, ctx);
+    },
+  },
 ];
+
+async function executeManualAbonoMcpTool(
+  toolName: "lancamento_abonar" | "indicacao_aplicar_abono",
+  args: Record<string, unknown>,
+  ctx: Parameters<McpToolDefinition["execute"]>[1],
+): Promise<Record<string, unknown>> {
+  const wsId = ctx.principal.workspaceId;
+  const lancamentoId =
+    args.lancamento_id !== undefined && args.lancamento_id !== null && String(args.lancamento_id).trim() !== ""
+      ? String(args.lancamento_id).trim()
+      : null;
+  const indicacaoId =
+    args.indicacao_id !== undefined && args.indicacao_id !== null && String(args.indicacao_id).trim() !== ""
+      ? String(args.indicacao_id).trim()
+      : null;
+  const motivo = typeof args.motivo === "string" ? args.motivo.trim() : "";
+  const excecaoAprovada = args.excecao_aprovada === true;
+  const restaurarSeExcluido = args.restaurar_se_excluido === true;
+
+  if (lancamentoId && !isUuid(lancamentoId)) {
+    throw new FinanceDomainError("validacao", "lancamento_id deve ser um UUID válido.", { campo: "lancamento_id" });
+  }
+  if (indicacaoId && !isUuid(indicacaoId)) {
+    throw new FinanceDomainError("validacao", "indicacao_id deve ser um UUID válido.", { campo: "indicacao_id" });
+  }
+
+  if (!ctx.confirmed) {
+    const preview = await previewManualAbono({
+      workspaceId: wsId,
+      transactionId: lancamentoId,
+      indicacaoId,
+      motivo,
+      excecaoAprovada,
+      restaurarSeExcluido,
+    });
+
+    const avisos: string[] = [
+      "O lançamento passará para status 'abonado' (fora de receita/DRE, inadimplência e régua WhatsApp).",
+    ];
+    if (preview.indicacao) {
+      avisos.push(
+        "A indicação será marcada como 'abono_aplicado' para garantir que nenhum segundo abono automático seja gerado depois.",
+      );
+    }
+    if (preview.eligibility.exigeExcecao) {
+      avisos.push(
+        `Exceção aprovada pelo sócio ativa (${preview.eligibility.motivosExcecao.join(", ")}).`,
+      );
+    }
+
+    return buildDryRunResponse(
+      toolName,
+      `Abonar mensalidade "${preview.transaction.description}" (${formatBRL(preview.transaction.amount)}, venc. ${preview.eligibility.vencimentoISO})${preview.indicacao ? ` vinculada à indicação ${preview.indicacao.id}` : ""}.`,
+      {
+        lancamento: {
+          id: preview.transaction.id,
+          descricao: preview.transaction.description,
+          ...moneyFields(preview.transaction.amount),
+          vencimento: preview.eligibility.vencimentoISO,
+          status_atual: preview.transaction.status,
+          excluido_atualmente: Boolean(preview.transaction.deletedAt),
+        },
+        indicacao: preview.indicacao
+          ? {
+              id: preview.indicacao.id,
+              status_atual: preview.indicacao.status,
+              status_pos_confirmacao: "abono_aplicado",
+              indicador: preview.indicadorNome,
+              indicado: preview.indicadoNome,
+            }
+          : null,
+        motivo,
+        excecao_aprovada: excecaoAprovada,
+        motivos_excecao: preview.eligibility.motivosExcecao,
+        restaurar_se_excluido: restaurarSeExcluido,
+      },
+      avisos,
+    );
+  }
+
+  const applied = await applyManualAbono({
+    workspaceId: wsId,
+    transactionId: lancamentoId,
+    indicacaoId,
+    motivo,
+    excecaoAprovada,
+    restaurarSeExcluido,
+    actor: ctx.actor,
+  });
+
+  return {
+    dry_run: false,
+    confirmado: true,
+    excecao_aprovada: applied.excecaoAprovada,
+    motivos_excecao: applied.motivosExcecao,
+    restaurado_de_exclusao: applied.restauradoDeExclusao,
+    mensagens_whatsapp_canceladas: applied.cancelledWhatsAppCount,
+    lancamento: formatTransactionMcp({ transaction: applied.transaction }, todaySaoPauloISO()),
+    indicacao: applied.indicacao
+      ? {
+          id: applied.indicacao.id,
+          status: applied.indicacao.status,
+          valor_abono: applied.indicacao.valorAbonoCentavos != null ? moneyFields(applied.indicacao.valorAbonoCentavos) : null,
+          lancamento_abonado_id: applied.indicacao.lancamentoAbonadoId,
+          abono_aplicado_em: formatTimestampSaoPaulo(applied.indicacao.abonoAplicadoEm),
+          observacoes: applied.indicacao.observacoes,
+        }
+      : null,
+  };
+}
