@@ -222,7 +222,7 @@ export async function dispatchMcpRequest(
       .map((t) => {
         const entry: Record<string, unknown> = {
           name: t.name,
-          description: trimDescription(t.description, 72) ?? t.name,
+          description: trimDescription(t.description, 52) ?? t.name,
           inputSchema: compactToolInputSchema(t.inputSchema),
         };
         if (!t.isWrite) entry.annotations = { readOnlyHint: true };

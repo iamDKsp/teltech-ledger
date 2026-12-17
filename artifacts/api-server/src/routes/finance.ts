@@ -43,10 +43,12 @@ import { ALL_MCP_TOOLS } from "../mcp/server";
 import {
   FinanceDomainError,
   calculateActiveMrr,
+  calculateReserveSummary,
   computeOverdueInfo,
   formatDateISO,
   isAbonadoTransaction,
   isNonBillableClientType,
+  isNonOperationalTransaction,
   normalizeClientType,
   normalizeCostTypeToDb,
   normalizePaymentMethodToDb,
@@ -243,16 +245,23 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
       db.select().from(saleModulesTable).where(eq(saleModulesTable.workspaceId, workspaceId)),
     ]);
 
-    const settings = settingsList[0] ?? { taxRatePercent: 600, emergencyReserveTarget: 0 };
+    const settings = settingsList[0] ?? {
+      taxRatePercent: 600,
+      emergencyReserveTarget: 0,
+      emergencyReserveCurrent: 0,
+      emergencyReserveAccountId: null,
+      emergencyReserveConfigured: false,
+    };
     const nonBillableClientIds = new Set(
       clients.filter(c => isNonBillableClientType(c.clientType)).map(c => c.id),
     );
     const clientBase = summarizeClientsByType(clients);
     const isBillableInflow = (t: { type: string; clientId: string | null }) =>
       !(t.type === "inflow" && t.clientId && nonBillableClientIds.has(t.clientId));
+    const operationalTransactions = transactions.filter(t => !isNonOperationalTransaction(t));
 
-    // ── Current/selected month stats (exclui clientes beta_tester / não cobráveis)
-    const monthTxs = transactions.filter(tx => {
+    // ── Current/selected month stats (exclui clientes beta_tester e ajustes/transferências fora da DRE)
+    const monthTxs = operationalTransactions.filter(tx => {
       const d = new Date(tx.dueDate);
       return d >= startOfMonth && d <= endOfMonth;
     });
@@ -270,7 +279,7 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
       sales,
       saleItems,
       saleModules,
-      transactions,
+      transactions: operationalTransactions,
       periodKey: selectedPeriodKey,
       now,
     });
@@ -282,18 +291,18 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
     const oneTimeContracted = monthTxs
       .filter(t => t.type === "inflow" && t.revenueType === "one_time" && t.status !== "cancelled" && !isAbonadoTransaction(t) && isBillableInflow(t))
       .reduce((s, t) => s + t.amount, 0);
-    const contractedReceivable = transactions
+    const contractedReceivable = operationalTransactions
       .filter(t => t.type === "inflow" && t.saleId && t.status === "pending" && !isAbonadoTransaction(t) && isBillableInflow(t) && new Date(t.dueDate) > endOfMonth)
       .reduce((s, t) => s + t.amount, 0);
 
-    // ── Fluxo de Caixa Realizado no Mês (agrupado por paidAt com fallback para dueDate)
-    const cashRealizedInflow = transactions.filter(t => {
+    // ── Fluxo de Caixa Realizado no Mês (agrupado por paidAt com fallback para dueDate, exclui ajustes/reserva)
+    const cashRealizedInflow = operationalTransactions.filter(t => {
       if (t.type !== "inflow" || t.status !== "paid" || isAbonadoTransaction(t) || !isBillableInflow(t)) return false;
       const d = new Date(t.paidAt ?? t.dueDate);
       return d >= startOfMonth && d <= endOfMonth;
     }).reduce((s, t) => s + t.amount, 0);
 
-    const cashRealizedOutflow = transactions.filter(t => {
+    const cashRealizedOutflow = operationalTransactions.filter(t => {
       if (t.type !== "outflow" || t.status !== "paid") return false;
       const d = new Date(t.paidAt ?? t.dueDate);
       return d >= startOfMonth && d <= endOfMonth;
@@ -305,7 +314,7 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
     const todayISO = todaySaoPauloISO(now);
 
     // ── Overdue RECEIVABLES ONLY (type === "inflow", strictly dueDate < todayISO, excludes beta_tester/non-billable)
-    const overdueInflowTxs = transactions.filter(t => {
+    const overdueInflowTxs = operationalTransactions.filter(t => {
       if (t.type !== "inflow" || t.status !== "pending" || isAbonadoTransaction(t) || !isBillableInflow(t)) return false;
       const due = formatDateISO(t.dueDate);
       return Boolean(due && due < todayISO);
@@ -314,7 +323,7 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
     const overdueCount = overdueInflowTxs.length;
 
     // ── Overdue PAYABLES (tracked separately, never mixed with receivables!)
-    const overdueOutflowTxs = transactions.filter(t => {
+    const overdueOutflowTxs = operationalTransactions.filter(t => {
       if (t.type !== "outflow" || t.status !== "pending") return false;
       const due = formatDateISO(t.dueDate);
       return Boolean(due && due < todayISO);
@@ -324,24 +333,32 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
 
     // ── Orphan Account ("Conta Geral") count
     const activeAccountIds = new Set(accounts.map(a => a.id));
-    const orphanTxs = transactions.filter(t => t.status !== "cancelled" && !isAbonadoTransaction(t) && (!t.accountId || !activeAccountIds.has(t.accountId)));
+    const orphanTxs = operationalTransactions.filter(t => t.status !== "cancelled" && !isAbonadoTransaction(t) && (!t.accountId || !activeAccountIds.has(t.accountId)));
     const orphanAccountTransactionsCount = orphanTxs.length;
     const orphanAccountPaidCount = orphanTxs.filter(t => t.status === "paid").length;
 
-    // ── Total Cash in Bank Accounts
+    // ── Total Cash in Bank Accounts & Emergency Reserve Breakdown (never double-counted)
     const totalCash = accounts.reduce((acc, a) => acc + a.currentBalance, 0);
-
-    // ── Emergency Reserve
-    const isBelowReserve = settings.emergencyReserveTarget > 0 && totalCash < settings.emergencyReserveTarget;
+    const linkedReserveAcc = settings.emergencyReserveAccountId
+      ? accounts.find(a => a.id === settings.emergencyReserveAccountId) ?? null
+      : null;
+    const reserveSummary = calculateReserveSummary({
+      totalCashCents: totalCash,
+      reserveTargetCents: settings.emergencyReserveTarget,
+      reserveCurrentCents: settings.emergencyReserveCurrent ?? 0,
+      configured: Boolean(settings.emergencyReserveConfigured),
+      linkedAccount: linkedReserveAcc ? { id: linkedReserveAcc.id, nome: linkedReserveAcc.name } : null,
+    });
+    const isBelowReserve = reserveSummary.abaixo_meta;
 
     // ── Tax Provision for the month (DAS) & Net Result subtracting DAS
     const taxProvision = Math.round((monthInflow * settings.taxRatePercent) / 10000);
     const monthNetProfit = monthInflow - taxProvision - monthOutflow;
     const monthBalance = monthNetProfit;
 
-    // ── Burn Rate & Runway Calculation (based on last 3 months paid outflows)
+    // ── Burn Rate & Runway Calculation (based on last 3 months paid operational outflows)
     const threeMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 3, 1);
-    const pastOutflows = transactions.filter(t => t.type === "outflow" && t.status === "paid" && new Date(t.paidAt ?? t.dueDate) >= threeMonthsAgo);
+    const pastOutflows = operationalTransactions.filter(t => t.type === "outflow" && t.status === "paid" && new Date(t.paidAt ?? t.dueDate) >= threeMonthsAgo);
     const pastTotalOutflow = pastOutflows.reduce((s, t) => s + t.amount, 0);
     const burnRate = Math.round(pastTotalOutflow / 3) || monthOutflow || 0;
     const runwayMonths = burnRate > 0 ? Number((totalCash / burnRate).toFixed(1)) : null;
@@ -544,19 +561,19 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
       const end = new Date(d.getFullYear(), d.getMonth() + 1, 0, 23, 59, 59);
       const label = d.toLocaleString("pt-BR", { month: "short", year: "2-digit" });
 
-      const sliceTxs = transactions.filter(tx => {
+      const sliceTxs = operationalTransactions.filter(tx => {
         const td = new Date(tx.dueDate);
         return td >= start && td <= end;
       });
 
-      const inf = sliceTxs.filter(t => t.type === "inflow" && t.status === "paid").reduce((s, t) => s + t.amount, 0);
+      const inf = sliceTxs.filter(t => t.type === "inflow" && t.status === "paid" && !isAbonadoTransaction(t) && isBillableInflow(t)).reduce((s, t) => s + t.amount, 0);
       const out = sliceTxs.filter(t => t.type === "outflow" && t.status === "paid").reduce((s, t) => s + t.amount, 0);
       chartData.push({ month: label, inflow: inf, outflow: out, balance: inf - out });
     }
 
     // ── Next 5 upcoming inflow transactions (pending, not overdue)
-    const upcoming = transactions
-      .filter(t => t.type === "inflow" && t.status === "pending" && new Date(t.dueDate) >= now)
+    const upcoming = operationalTransactions
+      .filter(t => t.type === "inflow" && t.status === "pending" && !isAbonadoTransaction(t) && isBillableInflow(t) && new Date(t.dueDate) >= now)
       .sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime())
       .slice(0, 5);
 
@@ -686,7 +703,7 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
     }
     const macroGrandTotal = createEmptyAmount();
 
-    for (const tx of transactions) {
+    for (const tx of operationalTransactions) {
       if (tx.type !== "inflow" || tx.status === "cancelled" || isAbonadoTransaction(tx) || !isBillableInflow(tx)) continue;
 
       const txDate = new Date(tx.dueDate);
@@ -793,7 +810,14 @@ router.get("/dashboard", requireAuth, async (req: Request, res: Response) => {
         overduePayablesAmount, overduePayablesCount,
         orphanAccountTransactionsCount, orphanAccountPaidCount,
         totalCash,
+        freeBalance: reserveSummary.saldo_livre.valor_centavos,
         emergencyReserveTarget: settings.emergencyReserveTarget,
+        emergencyReserveCurrent: reserveSummary.valor_atual.valor_centavos,
+        emergencyReservePercent: reserveSummary.percentual,
+        emergencyReserveMissing: reserveSummary.faltando.valor_centavos,
+        emergencyReserveConfigured: reserveSummary.configurada,
+        emergencyReserveAccountId: settings.emergencyReserveAccountId ?? null,
+        emergencyReserveAccountName: linkedReserveAcc?.name ?? null,
         isBelowReserve,
         taxProvision,
         taxRatePercent: settings.taxRatePercent,

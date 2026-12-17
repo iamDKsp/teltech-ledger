@@ -640,12 +640,34 @@ export const financialSettingsTable = pgTable("financial_settings", {
   id: uuid("id").primaryKey().defaultRandom(),
   workspaceId: uuid("workspace_id").notNull().references(() => workspacesTable.id, { onDelete: "cascade" }),
   taxRatePercent: integer("tax_rate_percent").notNull().default(600), // 600 = 6.00% (basis points)
-  emergencyReserveTarget: integer("emergency_reserve_target").notNull().default(0), // Configurável em centavos (0 = não configurada)
+  emergencyReserveTarget: integer("emergency_reserve_target").notNull().default(0), // Meta configurável em centavos (0 = não configurada)
+  emergencyReserveCurrent: integer("emergency_reserve_current").notNull().default(0), // Valor atualmente guardado na reserva (centavos)
+  emergencyReserveAccountId: uuid("emergency_reserve_account_id").references(() => financialAccountsTable.id, { onDelete: "set null" }),
+  emergencyReserveConfigured: boolean("emergency_reserve_configured").notNull().default(false),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
 
 export type FinancialSettings = typeof financialSettingsTable.$inferSelect;
+
+export const emergencyReserveMovementsTable = pgTable("emergency_reserve_movements", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  workspaceId: uuid("workspace_id").notNull().references(() => workspacesTable.id, { onDelete: "cascade" }),
+  accountId: uuid("account_id").references(() => financialAccountsTable.id, { onDelete: "set null" }),
+  sourceAccountId: uuid("source_account_id").references(() => financialAccountsTable.id, { onDelete: "set null" }),
+  direction: text("direction").notNull(), // 'deposit' | 'withdraw' | 'configure'
+  amount: integer("amount").notNull(), // Valor movimentado em centavos (>= 0)
+  balanceBefore: integer("balance_before").notNull(), // Saldo da reserva antes (centavos)
+  balanceAfter: integer("balance_after").notNull(), // Saldo da reserva depois (centavos)
+  movementDate: timestamp("movement_date").notNull().defaultNow(),
+  notes: text("notes"),
+  actorLabel: text("actor_label"),
+  userId: uuid("user_id").references(() => usersTable.id, { onDelete: "set null" }),
+  transactionId: uuid("transaction_id"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export type EmergencyReserveMovement = typeof emergencyReserveMovementsTable.$inferSelect;
 
 // ─── Financial Transactions ───────────────────────────────────────────────────
 
@@ -720,6 +742,11 @@ export const financialTransactionsTable = pgTable("financial_transactions", {
   indicacaoId: uuid("indicacao_id").references((): AnyPgColumn => indicacoesTable.id, { onDelete: "set null" }),
   motivoAbono: text("motivo_abono"),
   abonadoEm: timestamp("abonado_em"),
+
+  // Natureza contábil (operacional vs ajuste de conciliação / transferência de reserva fora da DRE)
+  entryKind: text("entry_kind").notNull().default("operational"), // 'operational' | 'reconciliation_adjustment' | 'reserve_transfer'
+  excludeFromDre: boolean("exclude_from_dre").notNull().default(false),
+  actorLabel: text("actor_label"),
 
   // Soft delete (nunca apagar fisicamente lançamentos financeiros)
   deletedAt: timestamp("deleted_at"),

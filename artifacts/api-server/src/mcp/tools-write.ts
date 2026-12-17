@@ -41,6 +41,19 @@ import {
   planClientTypeTransition,
 } from "../services/client-type-domain";
 import {
+  computeReconciliationPlan,
+  computeReserveMovementPlan,
+  configureEmergencyReserveInTx,
+  formatAuditActorDisplay,
+  formatSignedBRL,
+  getEmergencyReserveState,
+  moveEmergencyReserveInTx,
+  normalizeReserveDirection,
+  parseSignedMoneyToCents,
+  reconcileAccountBalanceInTx,
+  resolveActiveAccountByIdOrName,
+} from "../services/reserve-reconciliation-domain";
+import {
   getStrategicPlan,
   reconcileOrphanTransactions,
   recordFinanceAudit,
@@ -2772,12 +2785,12 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         const [row] = existing
           ? await tx
               .update(financialSettingsTable)
-              .set({ emergencyReserveTarget: metaCents, updatedAt: new Date() })
+              .set({ emergencyReserveTarget: metaCents, emergencyReserveConfigured: true, updatedAt: new Date() })
               .where(eq(financialSettingsTable.id, existing.id))
               .returning()
           : await tx
               .insert(financialSettingsTable)
-              .values({ workspaceId: wsId, emergencyReserveTarget: metaCents, taxRatePercent: 600 })
+              .values({ workspaceId: wsId, emergencyReserveTarget: metaCents, emergencyReserveConfigured: true, taxRatePercent: 600 })
               .returning();
 
         await recordFinanceAudit(tx, {
@@ -2794,6 +2807,351 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       });
 
       return { dry_run: false, confirmado: true, meta_reserva: moneyFields(saved.emergencyReserveTarget) };
+    },
+  },
+
+  // 15b. reserva_configurar
+  {
+    name: "reserva_configurar",
+    description:
+      "Configura reserva de emergência definindo meta_centavos (ou meta), conta_id vinculada e valor_atual_centavos (ou valor_atual), sem alterar lançamentos nem DRE.",
+    requiredScope: "financeiro:escrever",
+    isWrite: true,
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...WRITE_BASE_PROPS,
+        meta_centavos: { type: "integer", description: "Meta da reserva em centavos (ex.: 1000000 = R$ 10.000,00)." },
+        meta: { type: ["number", "string"], description: "Alternativa em reais (ex.: 10000)." },
+        valor_atual_centavos: { type: "integer", description: "Valor atualmente guardado na reserva em centavos (ex.: 90763 = R$ 907,63)." },
+        valor_atual: { type: ["number", "string"], description: "Alternativa em reais (ex.: 907.63)." },
+        conta_id: { type: ["string", "null"], description: "UUID ou nome da conta bancária vinculada à reserva (opcional)." },
+        observacao: { type: "string" },
+      },
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      const currentState = await getEmergencyReserveState(wsId);
+      const [existingSettings] = await db
+        .select()
+        .from(financialSettingsTable)
+        .where(eq(financialSettingsTable.workspaceId, wsId))
+        .limit(1);
+
+      const metaCents =
+        args.meta_centavos !== undefined || args.meta !== undefined
+          ? parseMoneyToCents({
+              valor: args.meta as any,
+              valor_centavos: args.meta_centavos as any,
+              fieldName: "meta",
+              allowZero: true,
+            })
+          : (existingSettings?.emergencyReserveTarget ?? 0);
+
+      const valorAtualCents =
+        args.valor_atual_centavos !== undefined || args.valor_atual !== undefined
+          ? parseMoneyToCents({
+              valor: args.valor_atual as any,
+              valor_centavos: args.valor_atual_centavos as any,
+              fieldName: "valor_atual",
+              allowZero: true,
+            })
+          : (existingSettings?.emergencyReserveCurrent ?? 0);
+
+      let linkedAccount: { id: string; nome: string } | null = currentState.resumo.conta_vinculada;
+      if (args.conta_id === null || args.conta_id === "") {
+        linkedAccount = null;
+      } else if (args.conta_id !== undefined) {
+        const acc = await resolveActiveAccountByIdOrName(db, wsId, String(args.conta_id));
+        linkedAccount = { id: acc.id, nome: acc.name };
+      } else if (!linkedAccount) {
+        const defaultAccId = await resolveDefaultAccountId(db, wsId);
+        if (defaultAccId) {
+          const acc = await resolveActiveAccountByIdOrName(db, wsId, defaultAccId);
+          linkedAccount = { id: acc.id, nome: acc.name };
+        }
+      }
+
+      const previewPct = metaCents > 0 ? Number(((valorAtualCents / metaCents) * 100).toFixed(2)) : null;
+      const previewFaltando = metaCents > 0 ? Math.max(0, metaCents - valorAtualCents) : 0;
+      const totalCashCents = currentState.resumo.saldo_total.valor_centavos;
+      const previewLivreCents = totalCashCents - valorAtualCents;
+
+      if (!ctx.confirmed) {
+        const avisos: string[] = [];
+        if (previewLivreCents < 0) {
+          avisos.push(
+            `Valor em reserva (${formatBRL(valorAtualCents)}) supera o saldo total atual nas contas (${formatBRL(totalCashCents)}); saldo livre ficará em ${formatBRL(previewLivreCents)} até conciliar/atualizar as contas.`,
+          );
+        }
+        return buildDryRunResponse(
+          "reserva_configurar",
+          `Configurar reserva de emergência: meta ${formatBRL(metaCents)}, valor atual ${formatBRL(valorAtualCents)}${previewPct !== null ? ` (${previewPct.toFixed(2).replace(".", ",")}%)` : ""}${linkedAccount ? ` vinculada à conta ${linkedAccount.nome}` : ""}.`,
+          {
+            antes: currentState.resumo,
+            depois: {
+              configurada: true,
+              meta: moneyFields(metaCents),
+              valor_atual: moneyFields(valorAtualCents),
+              percentual: previewPct,
+              faltando: moneyFields(previewFaltando),
+              abaixo_meta: metaCents > 0 && valorAtualCents < metaCents,
+              conta_vinculada: linkedAccount,
+              saldo_total: moneyFields(totalCashCents),
+              saldo_livre: moneyFields(previewLivreCents),
+              valor_em_reserva: moneyFields(valorAtualCents),
+            },
+            fora_da_dre: true,
+            altera_lancamentos_existentes: false,
+          },
+          avisos,
+        );
+      }
+
+      const saved = await db.transaction((tx) =>
+        configureEmergencyReserveInTx(tx, {
+          workspaceId: wsId,
+          metaCents,
+          valorAtualCents,
+          accountId: linkedAccount?.id ?? null,
+          observacao: typeof args.observacao === "string" ? args.observacao : null,
+          actor: ctx.actor,
+          paramsJson: args,
+        }),
+      );
+
+      return {
+        dry_run: false,
+        confirmado: true,
+        fora_da_dre: true,
+        ator: formatAuditActorDisplay(ctx.actor),
+        reserva: saved.resumo,
+      };
+    },
+  },
+
+  // 15c. reserva_movimentar
+  {
+    name: "reserva_movimentar",
+    description:
+      "Registra transferência interna para guardar ou retirar valor da reserva de emergência (sem alterar DRE, MRR ou resultado do mês).",
+    requiredScope: "financeiro:escrever",
+    isWrite: true,
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...WRITE_BASE_PROPS,
+        tipo: { type: "string", enum: ["guardar", "retirar"] },
+        valor: { type: ["number", "string"], description: "Valor em reais (ex.: 100)." },
+        valor_centavos: { type: "integer", description: "Alternativa em centavos (ex.: 10000)." },
+        data: { type: "string", description: "YYYY-MM-DD (padrão: hoje)." },
+        observacao: { type: "string" },
+        conta_origem_id: { type: "string", description: "Opcional: UUID ou nome da conta de origem/destino se diferente da conta da reserva." },
+      },
+      required: ["tipo"],
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      const direction = normalizeReserveDirection(args.tipo);
+      const amountCents = parseMoneyToCents({
+        valor: args.valor as any,
+        valor_centavos: args.valor_centavos as any,
+        fieldName: "valor",
+      });
+      const movementDateISO =
+        args.data !== undefined && args.data !== null && String(args.data).trim() !== ""
+          ? formatDateISO(parseIsoDateToNoonUtc(args.data, "data"))
+          : todaySaoPauloISO();
+      const observacao = typeof args.observacao === "string" && args.observacao.trim() ? args.observacao.trim() : null;
+
+      let sourceAccountId: string | null = null;
+      if (args.conta_origem_id !== undefined && args.conta_origem_id !== null && String(args.conta_origem_id).trim() !== "") {
+        const src = await resolveActiveAccountByIdOrName(db, wsId, String(args.conta_origem_id));
+        sourceAccountId = src.id;
+      }
+
+      const currentState = await getEmergencyReserveState(wsId);
+      const plan = computeReserveMovementPlan({
+        direction,
+        amountCents,
+        currentReserveCents: currentState.resumo.valor_atual.valor_centavos,
+        totalCashCents: currentState.resumo.saldo_total.valor_centavos,
+      });
+
+      if (!ctx.confirmed) {
+        return buildDryRunResponse(
+          "reserva_movimentar",
+          `${direction === "deposit" ? "Guardar" : "Retirar"} ${formatBRL(amountCents)} ${direction === "deposit" ? "na" : "da"} reserva de emergência em ${movementDateISO} (transferência interna fora da DRE).`,
+          {
+            tipo: direction === "deposit" ? "guardar" : "retirar",
+            valor: moneyFields(amountCents),
+            data: movementDateISO,
+            observacao,
+            reserva_antes: moneyFields(plan.reserveBeforeCents),
+            reserva_depois: moneyFields(plan.reserveAfterCents),
+            saldo_livre_antes: moneyFields(plan.freeBalanceBeforeCents),
+            saldo_livre_depois: moneyFields(plan.freeBalanceAfterCents),
+            saldo_total: moneyFields(plan.totalCashCents),
+            impacto_dre: false,
+            impacto_mrr: false,
+            altera_lancamentos_existentes: false,
+          },
+          plan.warning ? [plan.warning] : [],
+        );
+      }
+
+      const res = await db.transaction((tx) =>
+        moveEmergencyReserveInTx(tx, {
+          workspaceId: wsId,
+          direction,
+          amountCents,
+          movementDateISO,
+          notes: observacao,
+          sourceAccountId,
+          actor: ctx.actor,
+          paramsJson: args,
+        }),
+      );
+
+      return {
+        dry_run: false,
+        confirmado: true,
+        fora_da_dre: true,
+        ator: formatAuditActorDisplay(ctx.actor),
+        movimentacao: {
+          id: res.movement.id,
+          tipo: direction === "deposit" ? "guardar" : "retirar",
+          valor: moneyFields(amountCents),
+          data: formatDateISO(res.movement.movementDate),
+          observacao: res.movement.notes ?? null,
+          lancamento_transferencia_id: res.transaction.id,
+          reserva_antes: moneyFields(res.plan.reserveBeforeCents),
+          reserva_depois: moneyFields(res.plan.reserveAfterCents),
+          saldo_livre_antes: moneyFields(res.plan.freeBalanceBeforeCents),
+          saldo_livre_depois: moneyFields(res.plan.freeBalanceAfterCents),
+        },
+        reserva: res.resumo,
+      };
+    },
+  },
+
+  // 15d. conta_ajustar_saldo
+  {
+    name: "conta_ajustar_saldo",
+    description:
+      "Concilia o saldo de uma conta com o saldo real informado, gerando lançamento de ajuste de conciliação fora da DRE com motivo obrigatório, sem alterar lançamentos existentes.",
+    requiredScope: "financeiro:escrever",
+    isWrite: true,
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...WRITE_BASE_PROPS,
+        conta_id: { type: "string", description: "UUID ou nome da conta bancária (ex.: 'Mercado Pago')." },
+        saldo_real: { type: ["number", "string"], description: "Saldo real atual da conta em reais (ex.: 907.63)." },
+        saldo_real_centavos: { type: "integer", description: "Alternativa exata em centavos (ex.: 90763)." },
+        motivo: { type: "string", description: "Motivo obrigatório da conciliação (mínimo 3 caracteres)." },
+        data: { type: "string", description: "YYYY-MM-DD do ajuste (padrão: hoje)." },
+      },
+      required: ["conta_id", "motivo"],
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      const contaRef = String(args.conta_id ?? "").trim();
+      if (!contaRef) throw new FinanceDomainError("validacao", "conta_id é obrigatório.");
+      const motivo = String(args.motivo ?? "").trim();
+      if (motivo.length < 3) {
+        throw new FinanceDomainError("validacao", "motivo é obrigatório (mínimo 3 caracteres) para conciliar o saldo da conta.");
+      }
+
+      const saldoRealCents = parseSignedMoneyToCents({
+        valor: args.saldo_real as any,
+        valor_centavos: args.saldo_real_centavos as any,
+        fieldName: "saldo_real",
+      });
+      const adjustmentDateISO =
+        args.data !== undefined && args.data !== null && String(args.data).trim() !== ""
+          ? formatDateISO(parseIsoDateToNoonUtc(args.data, "data"))
+          : todaySaoPauloISO();
+
+      const account = await resolveActiveAccountByIdOrName(db, wsId, contaRef);
+      const plan = computeReconciliationPlan({
+        accountBalanceCents: account.currentBalance,
+        realBalanceCents: saldoRealCents,
+      });
+      const actorDisplay = formatAuditActorDisplay(ctx.actor);
+
+      if (!ctx.confirmed) {
+        return buildDryRunResponse(
+          "conta_ajustar_saldo",
+          plan.precisaAjuste
+            ? `Conciliar conta "${account.name}": sistema ${formatBRL(plan.saldoAnteriorCents)} → real ${formatBRL(plan.saldoRealCents)} (diferença ${formatSignedBRL(plan.diferencaCents)}). Será gerado 1 lançamento de ajuste de conciliação fora da DRE.`
+            : `A conta "${account.name}" já está com saldo ${formatBRL(plan.saldoRealCents)} (diferença R$ 0,00). Nenhum ajuste necessário.`,
+          {
+            conta: { id: account.id, nome: account.name },
+            saldo_atual_sistema: moneyFields(plan.saldoAnteriorCents),
+            saldo_real_informado: moneyFields(plan.saldoRealCents),
+            diferenca: {
+              ...moneyFields(plan.diferencaCents),
+              formatado: formatSignedBRL(plan.diferencaCents),
+            },
+            precisa_ajuste: plan.precisaAjuste,
+            data: adjustmentDateISO,
+            motivo,
+            ator: actorDisplay,
+            lancamento_ajuste_previa: plan.precisaAjuste
+              ? {
+                  descricao: `Ajuste de conciliação — ${account.name}`,
+                  natureza_lancamento: "ajuste_conciliacao",
+                  tipo: plan.tipoLancamento === "inflow" ? "entrada" : "saida",
+                  ...moneyFields(plan.valorAbsolutoCents),
+                  fora_da_dre: true,
+                }
+              : null,
+            altera_lancamentos_existentes: false,
+          },
+          [
+            "Nenhum lançamento existente será alterado ou apagado. O ajuste de conciliação fica fora da DRE e aparece identificado no extrato com ator e motivo.",
+          ],
+        );
+      }
+
+      const res = await db.transaction((tx) =>
+        reconcileAccountBalanceInTx(tx, {
+          workspaceId: wsId,
+          account,
+          realBalanceCents: saldoRealCents,
+          reason: motivo,
+          adjustmentDateISO,
+          actor: ctx.actor,
+          paramsJson: args,
+        }),
+      );
+
+      const reserveState = await getEmergencyReserveState(wsId);
+
+      return {
+        dry_run: false,
+        confirmado: true,
+        fora_da_dre: true,
+        ator: res.actorDisplay,
+        motivo,
+        conta: formatAccountMcp(res.account),
+        saldo_atual_sistema_anterior: moneyFields(res.plan.saldoAnteriorCents),
+        saldo_real_informado: moneyFields(res.plan.saldoRealCents),
+        diferenca: {
+          ...moneyFields(res.plan.diferencaCents),
+          formatado: formatSignedBRL(res.plan.diferencaCents),
+        },
+        precisa_ajuste: res.plan.precisaAjuste,
+        lancamento_ajuste: res.adjustmentTransaction
+          ? formatTransactionMcp({ transaction: res.adjustmentTransaction, accountName: res.account.name }, todaySaoPauloISO())
+          : null,
+        caixa_atualizado: {
+          saldo_total: reserveState.resumo.saldo_total,
+          saldo_livre: reserveState.resumo.saldo_livre,
+          valor_em_reserva: reserveState.resumo.valor_em_reserva,
+        },
+      };
     },
   },
 

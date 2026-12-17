@@ -586,6 +586,86 @@ export function paginateList<T>(
   };
 }
 
+export const TRANSACTION_ENTRY_KINDS = [
+  "operational",
+  "reconciliation_adjustment",
+  "reserve_transfer",
+] as const;
+export type TransactionEntryKind = (typeof TRANSACTION_ENTRY_KINDS)[number];
+
+export function entryKindToMcp(entryKind?: string | null): "operacional" | "ajuste_conciliacao" | "transferencia_reserva" {
+  if (entryKind === "reconciliation_adjustment") return "ajuste_conciliacao";
+  if (entryKind === "reserve_transfer") return "transferencia_reserva";
+  return "operacional";
+}
+
+/**
+ * Returns true if the transaction is an internal non-operational ledger entry
+ * (balance reconciliation adjustment or internal reserve transfer) that MUST NEVER
+ * count as revenue, expense, MRR, DRE, forecast, or overdue receivables.
+ */
+export function isNonOperationalTransaction(
+  tx: { entryKind?: string | null; excludeFromDre?: boolean | null } | null | undefined,
+): boolean {
+  if (!tx) return false;
+  return (
+    tx.excludeFromDre === true ||
+    tx.entryKind === "reconciliation_adjustment" ||
+    tx.entryKind === "reserve_transfer"
+  );
+}
+
+export interface ReserveSummary {
+  configurada: boolean;
+  meta: MoneyValue;
+  valor_atual: MoneyValue;
+  percentual: number | null;
+  faltando: MoneyValue;
+  excedente: MoneyValue;
+  abaixo_meta: boolean;
+  atingida: boolean;
+  saldo_total: MoneyValue;
+  saldo_livre: MoneyValue;
+  valor_em_reserva: MoneyValue;
+  conta_vinculada: { id: string; nome: string } | null;
+}
+
+/**
+ * Pure accounting helper for emergency reserve & free-vs-reserved cash breakdown.
+ * Never double-counts reserve in total cash: `saldo_total = saldo_livre + valor_em_reserva`.
+ */
+export function calculateReserveSummary(input: {
+  totalCashCents: number;
+  reserveTargetCents: number;
+  reserveCurrentCents: number;
+  configured?: boolean;
+  linkedAccount?: { id: string; nome: string } | null;
+}): ReserveSummary {
+  const totalCash = Math.round(input.totalCashCents || 0);
+  const target = Math.max(0, Math.round(input.reserveTargetCents || 0));
+  const current = Math.max(0, Math.round(input.reserveCurrentCents || 0));
+  const configurada = Boolean(input.configured || target > 0 || current > 0);
+  const percentual = target > 0 ? Number(((current / target) * 100).toFixed(2)) : null;
+  const faltandoCents = target > 0 ? Math.max(0, target - current) : 0;
+  const excedenteCents = target > 0 ? Math.max(0, current - target) : 0;
+  const saldoLivreCents = totalCash - current;
+
+  return {
+    configurada,
+    meta: moneyFields(target),
+    valor_atual: moneyFields(current),
+    percentual,
+    faltando: moneyFields(faltandoCents),
+    excedente: moneyFields(excedenteCents),
+    abaixo_meta: target > 0 && current < target,
+    atingida: target > 0 && current >= target,
+    saldo_total: moneyFields(totalCash),
+    saldo_livre: moneyFields(saldoLivreCents),
+    valor_em_reserva: moneyFields(current),
+    conta_vinculada: input.linkedAccount ?? null,
+  };
+}
+
 // ─── Pure Accounting Engines (Unit-Testable) ──────────────────────────────────
 
 export interface TxForCalculation {
@@ -594,6 +674,8 @@ export interface TxForCalculation {
   status: "pending" | "paid" | "cancelled" | "abonado";
   abonado?: boolean | null;
   indicacaoId?: string | null;
+  entryKind?: string | null;
+  excludeFromDre?: boolean | null;
   description: string;
   amount: number;
   dueDate: Date | string;
@@ -656,6 +738,7 @@ export function calculateMonthlyDre(input: {
   const activePaid = input.transactions.filter((t) => {
     if (t.deletedAt) return false;
     if (isAbonadoTransaction(t)) return false;
+    if (isNonOperationalTransaction(t)) return false;
     if (t.status !== "paid") return false;
     if (t.type === "inflow" && t.clientId && nonBillableIds?.has(t.clientId)) return false;
     const refDate = regime === "caixa" ? (t.paidAt ?? t.dueDate) : t.dueDate;
@@ -773,7 +856,7 @@ export function calculateProductProfitability(input: {
   );
 
   const filtered = input.transactions.filter((t) => {
-    if (t.deletedAt || isAbonadoTransaction(t) || t.status !== "paid") return false;
+    if (t.deletedAt || isAbonadoTransaction(t) || isNonOperationalTransaction(t) || t.status !== "paid") return false;
     if (t.type === "inflow" && t.clientId && nonBillableClientIds.has(t.clientId)) return false;
     if (!isMonthly) return true;
     const refDate = regime === "caixa" ? (t.paidAt ?? t.dueDate) : t.dueDate;
@@ -852,7 +935,11 @@ export function detectFinancialInconsistencies(input: {
     input.clients.filter((c) => isNonBillableClientType(c.clientType)).map((c) => c.id),
   );
   const nonDeletedNonCancelledTxs = input.transactions.filter(
-    (t) => !t.deletedAt && t.status !== "cancelled" && !(t.type === "inflow" && t.clientId && nonBillableClientIds.has(t.clientId)),
+    (t) =>
+      !t.deletedAt &&
+      t.status !== "cancelled" &&
+      !isNonOperationalTransaction(t) &&
+      !(t.type === "inflow" && t.clientId && nonBillableClientIds.has(t.clientId)),
   );
   const activeTxs = nonDeletedNonCancelledTxs.filter((t) => !isAbonadoTransaction(t));
   const activeAccountIds = new Set(input.accounts.filter((a) => a.isActive).map((a) => a.id));
@@ -1226,6 +1313,7 @@ export function calculateActiveMrr(input: {
     .filter(
       (t) =>
         !t.deletedAt &&
+        !isNonOperationalTransaction(t) &&
         t.type === "inflow" &&
         (!t.clientId || !nonBillableClientIds.has(t.clientId)) &&
         (t.isRecurring || t.revenueType === "recurring") &&
@@ -1279,7 +1367,7 @@ export function calculateReceivablesForecast(input: {
 }): ReceivablesForecastResult {
   const nonBillableIds = input.nonBillableClientIds;
   const validInflows = input.transactions.filter(
-    (t) => !t.deletedAt && t.type === "inflow" && (!t.clientId || !nonBillableIds?.has(t.clientId)),
+    (t) => !t.deletedAt && !isNonOperationalTransaction(t) && t.type === "inflow" && (!t.clientId || !nonBillableIds?.has(t.clientId)),
   );
   const pendingInflows = validInflows.filter((t) => t.status === "pending" && !isAbonadoTransaction(t));
 

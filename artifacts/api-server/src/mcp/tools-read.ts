@@ -24,11 +24,14 @@ import {
   FinanceDomainError,
   calculateActiveMrr,
   calculateReceivablesForecast,
+  calculateReserveSummary,
   computeOverdueInfo,
+  entryKindToMcp,
   formatDateISO,
   formatTimestampSaoPaulo,
   isAbonadoTransaction,
   isNonBillableClientType,
+  isNonOperationalTransaction,
   moneyFields,
   normalizeClientType,
   normalizeTxStatusToDb,
@@ -38,6 +41,7 @@ import {
   summarizeClientsByType,
   todaySaoPauloISO,
 } from "../services/finance-format";
+import { getEmergencyReserveState } from "../services/reserve-reconciliation-domain";
 import { INDICACAO_STATUSES } from "../services/referrals-logic";
 import {
   getMonthlyDre,
@@ -100,6 +104,10 @@ async function loadFilteredTransactions(workspaceId: string, args: Record<string
   }
   if (args.atrasados === true) {
     filtered = filtered.filter((r) => computeOverdueInfo(r.transaction, todayISO).atrasado);
+  }
+  if (args.natureza_lancamento && String(args.natureza_lancamento).toLowerCase() !== "todos") {
+    const nat = String(args.natureza_lancamento).trim().toLowerCase();
+    filtered = filtered.filter((r) => entryKindToMcp(r.transaction.entryKind) === nat);
   }
   if (args.vencimento_de) {
     const from = String(args.vencimento_de).slice(0, 10);
@@ -229,10 +237,24 @@ export const READ_TOOLS: McpToolDefinition[] = [
         getMonthlyDre(wsId, period.year, period.month, "caixa"),
       ]);
 
-      const settings = settingsList[0] ?? { taxRatePercent: 600, emergencyReserveTarget: 0 };
+      const settings = settingsList[0] ?? {
+        taxRatePercent: 600,
+        emergencyReserveTarget: 0,
+        emergencyReserveCurrent: 0,
+        emergencyReserveAccountId: null,
+        emergencyReserveConfigured: false,
+      };
       const totalCashCents = accounts.reduce((s, a) => s + a.currentBalance, 0);
-      const reserveTarget = settings.emergencyReserveTarget;
-      const reservePct = reserveTarget > 0 ? Math.min(100, Math.round((totalCashCents / reserveTarget) * 100)) : null;
+      const linkedReserveAcc = settings.emergencyReserveAccountId
+        ? accounts.find((a) => a.id === settings.emergencyReserveAccountId) ?? null
+        : null;
+      const reserveSummary = calculateReserveSummary({
+        totalCashCents,
+        reserveTargetCents: settings.emergencyReserveTarget,
+        reserveCurrentCents: settings.emergencyReserveCurrent ?? 0,
+        configured: Boolean(settings.emergencyReserveConfigured),
+        linkedAccount: linkedReserveAcc ? { id: linkedReserveAcc.id, nome: linkedReserveAcc.name } : null,
+      });
 
       const monthTxs = transactions.filter((t) => {
         const d = formatDateISO(t.dueDate);
@@ -252,15 +274,15 @@ export const READ_TOOLS: McpToolDefinition[] = [
         nonBillableClientIds,
       });
 
-      // Overdue payables (separate)
+      // Overdue payables (separate, excludes non-operational adjustments/reserve transfers)
       const overduePayTxs = transactions.filter((t) => {
-        if (t.type !== "outflow" || t.status !== "pending") return false;
+        if (t.type !== "outflow" || t.status !== "pending" || isNonOperationalTransaction(t)) return false;
         const d = formatDateISO(t.dueDate);
         return Boolean(d && d < todayISO);
       });
       const overduePayCents = overduePayTxs.reduce((s, t) => s + t.amount, 0);
 
-      const contasPagarMesTxs = monthTxs.filter((t) => t.type === "outflow" && t.status === "pending");
+      const contasPagarMesTxs = monthTxs.filter((t) => t.type === "outflow" && t.status === "pending" && !isNonOperationalTransaction(t));
       const contasPagarMesCents = contasPagarMesTxs.reduce((s, t) => s + t.amount, 0);
 
       // Active MRR (excludes cancelled/inactive clients, non-billable/beta_tester clients AND abonado monthly fees)
@@ -280,15 +302,26 @@ export const READ_TOOLS: McpToolDefinition[] = [
       return {
         mes: period.key,
         caixa: {
-          total: moneyFields(totalCashCents),
+          total: reserveSummary.saldo_total,
+          saldo_total: reserveSummary.saldo_total,
+          saldo_livre: reserveSummary.saldo_livre,
+          valor_em_reserva: reserveSummary.valor_em_reserva,
           contas: accounts.map(formatAccountMcp),
         },
         reserva_emergencia: {
-          configurada: reserveTarget > 0,
-          atual: moneyFields(totalCashCents),
-          meta: moneyFields(reserveTarget),
-          percentual: reservePct,
-          abaixo_meta: reserveTarget > 0 && totalCashCents < reserveTarget,
+          configurada: reserveSummary.configurada,
+          atual: reserveSummary.valor_atual,
+          valor_atual: reserveSummary.valor_atual,
+          valor_em_reserva: reserveSummary.valor_em_reserva,
+          meta: reserveSummary.meta,
+          percentual: reserveSummary.percentual,
+          faltando: reserveSummary.faltando,
+          excedente: reserveSummary.excedente,
+          abaixo_meta: reserveSummary.abaixo_meta,
+          atingida: reserveSummary.atingida,
+          saldo_livre: reserveSummary.saldo_livre,
+          saldo_total: reserveSummary.saldo_total,
+          conta_vinculada: reserveSummary.conta_vinculada,
         },
         resultado_mes: {
           regime: dre.regime,
@@ -357,6 +390,11 @@ export const READ_TOOLS: McpToolDefinition[] = [
         projeto: { type: "string", description: "Slug, nome ou UUID do projeto/produto" },
         conta_id: { type: "string", description: "UUID da conta ou 'conta_geral' para sem conta" },
         external_id: { type: "string", description: "Filtra por ID externo/legado exato" },
+        natureza_lancamento: {
+          type: "string",
+          enum: ["operacional", "ajuste_conciliacao", "transferencia_reserva", "todos"],
+          description: "Filtra por natureza contábil (operacional, ajuste_conciliacao ou transferencia_reserva).",
+        },
         busca: { type: "string" },
         incluir_excluidos: { type: "boolean", default: false },
         ordenar: { type: "string", enum: ["vencimento_asc", "vencimento_desc"], default: "vencimento_desc" },
@@ -368,21 +406,24 @@ export const READ_TOOLS: McpToolDefinition[] = [
       const { rows, todayISO } = await loadFilteredTransactions(ctx.principal.workspaceId, args);
       const formatted = rows.map((r) => formatTransactionMcp(r, todayISO));
 
-      const entradasCents = rows
+      const operationalRows = rows.filter((r) => !isNonOperationalTransaction(r.transaction));
+      const entradasCents = operationalRows
         .filter((r) => r.transaction.type === "inflow" && r.transaction.status !== "cancelled" && !isAbonadoTransaction(r.transaction))
         .reduce((s, r) => s + r.transaction.amount, 0);
-      const saidasCents = rows
+      const saidasCents = operationalRows
         .filter((r) => r.transaction.type === "outflow" && r.transaction.status !== "cancelled")
         .reduce((s, r) => s + r.transaction.amount, 0);
-      const entradasPagasCents = rows
+      const entradasPagasCents = operationalRows
         .filter((r) => r.transaction.type === "inflow" && r.transaction.status === "paid" && !isAbonadoTransaction(r.transaction))
         .reduce((s, r) => s + r.transaction.amount, 0);
-      const saidasPagasCents = rows
+      const saidasPagasCents = operationalRows
         .filter((r) => r.transaction.type === "outflow" && r.transaction.status === "paid")
         .reduce((s, r) => s + r.transaction.amount, 0);
-      const abonadasCents = rows
+      const abonadasCents = operationalRows
         .filter((r) => r.transaction.type === "inflow" && isAbonadoTransaction(r.transaction))
         .reduce((s, r) => s + r.transaction.amount, 0);
+      const reconciliationRows = rows.filter((r) => r.transaction.entryKind === "reconciliation_adjustment");
+      const reserveTransferRows = rows.filter((r) => r.transaction.entryKind === "reserve_transfer");
 
       const page = paginateList(formatted, args.pagina as number | undefined, args.por_pagina as number | undefined);
       return {
@@ -396,6 +437,8 @@ export const READ_TOOLS: McpToolDefinition[] = [
           realizado_saidas: moneyFields(saidasPagasCents),
           realizado_saldo: moneyFields(entradasPagasCents - saidasPagasCents),
           abonadas: moneyFields(abonadasCents),
+          ajustes_conciliacao_quantidade: reconciliationRows.length,
+          transferencias_reserva_quantidade: reserveTransferRows.length,
         },
       };
     },
@@ -2107,6 +2150,26 @@ export const READ_TOOLS: McpToolDefinition[] = [
           valor_abonos_pendentes: moneyFields(abonosPendentesCents),
           valor_abonos_aplicados: moneyFields(abonosAplicadosCents),
         },
+      };
+    },
+  },
+
+  // 22. reserva_obter
+  {
+    name: "reserva_obter",
+    description:
+      "Retorna estado completo da reserva de emergência: meta, valor atual, percentual, quanto falta, abaixo da meta, saldo livre, saldo total e movimentações recentes.",
+    requiredScope: "financeiro:ler",
+    isWrite: false,
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+    async execute(_args, ctx) {
+      const state = await getEmergencyReserveState(ctx.principal.workspaceId);
+      return {
+        ...state.resumo,
+        movimentacoes_recentes: state.movimentacoes_recentes,
       };
     },
   },

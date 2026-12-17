@@ -90,6 +90,9 @@ interface Transaction {
   indicacaoId?: string | null;
   motivoAbono?: string | null;
   abonadoEm?: string | null;
+  entryKind?: "operational" | "reconciliation_adjustment" | "reserve_transfer" | string;
+  excludeFromDre?: boolean;
+  actorLabel?: string | null;
   description: string;
   amount: number;
   originalAmount?: number | null;
@@ -316,7 +319,14 @@ interface DashboardData {
   orphanAccountTransactionsCount?: number;
   orphanAccountPaidCount?: number;
   totalCash: number;
+  freeBalance?: number;
   emergencyReserveTarget: number;
+  emergencyReserveCurrent?: number;
+  emergencyReservePercent?: number | null;
+  emergencyReserveMissing?: number;
+  emergencyReserveConfigured?: boolean;
+  emergencyReserveAccountId?: string | null;
+  emergencyReserveAccountName?: string | null;
   isBelowReserve: boolean;
   taxProvision: number;
   taxRatePercent: number;
@@ -3931,22 +3941,27 @@ function CockpitView({
 
       {/* ─── Row 1: The 4 Noble KPIs ────────────────────────────────────────── */}
       <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "repeat(auto-fit, minmax(260px, 1fr))", gap: 14 }}>
-        {/* 1. Caixa Disponível */}
+        {/* 1. Caixa Disponível & Reserva de Emergência */}
         <CockpitKpiCard
-          title="Caixa Disponível Consolidado"
+          title="Caixa Consolidado"
           value={formatBRL(dashboard.totalCash)}
           subtitle={
-            dashboard.isBelowReserve
-              ? `Abaixo da Reserva de Emergência (${formatBRL(dashboard.emergencyReserveTarget)})`
-              : `Reserva protegida (${formatBRL(dashboard.emergencyReserveTarget)})`
+            dashboard.emergencyReserveConfigured || dashboard.emergencyReserveTarget > 0 || (dashboard.emergencyReserveCurrent ?? 0) > 0
+              ? `Livre: ${formatBRL(dashboard.freeBalance ?? (dashboard.totalCash - (dashboard.emergencyReserveCurrent ?? 0)))} · Reserva: ${formatBRL(dashboard.emergencyReserveCurrent ?? 0)}${dashboard.emergencyReserveTarget > 0 ? ` (${(dashboard.emergencyReservePercent ?? 0).toFixed(2).replace(".", ",")}% de ${formatBRL(dashboard.emergencyReserveTarget)})` : ""}`
+              : "Reserva de emergência não configurada"
           }
           badge={{
-            label: dashboard.isBelowReserve ? "Reserva Alerta" : "Reserva Segura",
-            color: dashboard.isBelowReserve ? "#EF4444" : "#10B981",
-            bg: dashboard.isBelowReserve ? "rgba(239,68,68,0.15)" : "rgba(16,185,129,0.15)",
+            label:
+              dashboard.emergencyReserveTarget > 0
+                ? (dashboard.isBelowReserve
+                    ? `Reserva ${(dashboard.emergencyReservePercent ?? 0).toFixed(2).replace(".", ",")}%`
+                    : "Meta Atingida")
+                : "Sem Meta",
+            color: dashboard.isBelowReserve ? "#F59E0B" : dashboard.emergencyReserveTarget > 0 ? "#10B981" : "#a1a1aa",
+            bg: dashboard.isBelowReserve ? "rgba(245,158,11,0.15)" : dashboard.emergencyReserveTarget > 0 ? "rgba(16,185,129,0.15)" : "rgba(255,255,255,0.06)",
           }}
           icon={Wallet}
-          color={dashboard.isBelowReserve ? "#EF4444" : "#10B981"}
+          color={dashboard.isBelowReserve ? "#F59E0B" : "#10B981"}
           alert={dashboard.isBelowReserve}
           onAction={onOpenReserveSettings}
           actionLabel="Ajustar"
@@ -6157,7 +6172,22 @@ function TransactionsLedgerView({
                                 Recorrente
                               </span>
                             )}
+                            {tx.entryKind === "reconciliation_adjustment" && (
+                              <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 4, background: "rgba(245,158,11,0.16)", border: "1px solid rgba(245,158,11,0.3)", color: "#FBBF24", fontWeight: 700 }}>
+                                Ajuste de Conciliação · Fora da DRE
+                              </span>
+                            )}
+                            {tx.entryKind === "reserve_transfer" && (
+                              <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 4, background: "rgba(6,182,212,0.16)", border: "1px solid rgba(6,182,212,0.3)", color: "#22D3EE", fontWeight: 700 }}>
+                                Transferência Reserva · Fora da DRE
+                              </span>
+                            )}
                           </div>
+                          {(tx.entryKind === "reconciliation_adjustment" || tx.entryKind === "reserve_transfer") && (tx.notes || tx.actorLabel) && (
+                            <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 4, lineHeight: 1.35 }}>
+                              {tx.actorLabel ? `${tx.actorLabel} · ` : ""}{tx.notes || tx.paymentNotes}
+                            </div>
+                          )}
                           {(tx.status === "abonado" || tx.abonado) && tx.motivoAbono && (
                             <div style={{ fontSize: 11, color: "#38BDF8", marginTop: 4, lineHeight: 1.35 }}>
                               {tx.motivoAbono}
