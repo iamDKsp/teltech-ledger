@@ -3,6 +3,7 @@ import { CheckCircle2, RotateCcw, Upload, FileText, AlertTriangle, ExternalLink,
 import { toast } from "sonner";
 import { API } from "../../lib/api";
 import { Drawer, Select, DateInput, drawerBtn } from "../../components/finance-ui";
+import { useViewport } from "../../hooks/use-mobile";
 
 export interface SettleableTransaction {
   id: string;
@@ -64,6 +65,7 @@ export function SettleTransactionModal({
   onClose: () => void;
   onSettled: () => void;
 }) {
+  const { isMobile } = useViewport();
   const defaultAccount = accounts.find((a) => a.isDefault) ?? accounts[0];
   const [paidAt, setPaidAt] = useState(todayISO());
   const [amountInput, setAmountInput] = useState((tx.amount / 100).toFixed(2).replace(".", ","));
@@ -155,6 +157,7 @@ export function SettleTransactionModal({
       onClose={onClose}
       onSubmit={handleSubmit}
       width={520}
+      zIndex={10200}
       footer={
         <>
           <button type="button" onClick={onClose} style={drawerBtn.ghost}>
@@ -179,15 +182,15 @@ export function SettleTransactionModal({
             gap: 6,
           }}
         >
-          <div style={{ fontSize: 14, fontWeight: 700, color: "#fafafa" }}>{tx.description}</div>
-          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "#a1a1aa" }}>
+          <div style={{ fontSize: 14, fontWeight: 700, color: "#fafafa", overflowWrap: "anywhere" }}>{tx.description}</div>
+          <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, fontSize: 12, color: "#a1a1aa" }}>
             <span>{tx.clientName ? `Cliente: ${tx.clientName}` : tx.supplierName ? `Fornecedor: ${tx.supplierName}` : tx.type === "inflow" ? "Entrada" : "Saída"}</span>
-            <strong style={{ color: "#10B981", fontSize: 14 }}>{formatBRL(tx.amount)}</strong>
+            <strong className="tabular-nums" style={{ color: "#10B981", fontSize: 14 }}>{formatBRL(tx.amount)}</strong>
           </div>
         </div>
 
         {/* Date + Amount */}
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+        <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 12 }}>
           <div>
             <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: "#a1a1aa", marginBottom: 4 }}>Data do Pagamento *</label>
             <DateInput value={paidAt} onChange={(e) => setPaidAt(e.target.value)} style={inputStyle} />
@@ -198,9 +201,11 @@ export function SettleTransactionModal({
             </label>
             <input
               type="text"
+              inputMode="decimal"
               value={amountInput}
               onChange={(e) => setAmountInput(e.target.value)}
               placeholder="0,00"
+              className="tabular-nums"
               style={{
                 ...inputStyle,
                 borderColor: isExcess ? "#EF4444" : isPartial ? "#F59E0B" : "rgba(255,255,255,0.12)",
@@ -228,8 +233,8 @@ export function SettleTransactionModal({
             <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
             <div>
               <strong>Baixa parcial detectada:</strong> este lançamento será liquidado por{" "}
-              <strong>{formatBRL(receivedCents)}</strong> e um novo lançamento pendente de{" "}
-              <strong>{formatBRL(remainderCents)}</strong> será gerado automaticamente com o saldo restante.
+              <strong className="tabular-nums">{formatBRL(receivedCents)}</strong> e um novo lançamento pendente de{" "}
+              <strong className="tabular-nums">{formatBRL(remainderCents)}</strong> será gerado automaticamente com o saldo restante.
             </div>
           </div>
         )}
@@ -241,7 +246,7 @@ export function SettleTransactionModal({
         )}
 
         {/* Bank Account + Payment Method */}
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+        <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 12 }}>
           <div>
             <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: "#a1a1aa", marginBottom: 4 }}>Conta Bancária *</label>
             <Select value={accountId} onChange={(e) => setAccountId(e.target.value)} style={inputStyle}>
@@ -271,7 +276,7 @@ export function SettleTransactionModal({
           <input
             ref={fileRef}
             type="file"
-            accept="image/*,.pdf"
+            accept="image/*,.pdf,.heic,.heif"
             style={{ display: "none" }}
             onChange={(e) => void handleUploadReceipt(e.target.files?.[0])}
           />
@@ -281,7 +286,9 @@ export function SettleTransactionModal({
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
-                padding: "9px 12px",
+                gap: 8,
+                padding: "6px 8px 6px 12px",
+                minHeight: 44,
                 borderRadius: 8,
                 background: "rgba(139,92,246,0.12)",
                 border: "1px solid rgba(139,92,246,0.3)",
@@ -298,25 +305,29 @@ export function SettleTransactionModal({
               </a>
               <button
                 type="button"
+                className="ios-tap"
                 onClick={() => setReceiptUrl("")}
-                style={{ background: "transparent", border: "none", color: "#a1a1aa", cursor: "pointer", padding: 2 }}
+                aria-label="Remover comprovante"
+                style={{ background: "rgba(255,255,255,0.06)", border: "none", borderRadius: 8, color: "#ccc", cursor: "pointer", width: 38, height: 38, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}
               >
-                <X size={14} />
+                <X size={16} />
               </button>
             </div>
           ) : (
             <button
               type="button"
+              className="ios-tap"
               disabled={uploading}
               onClick={() => fileRef.current?.click()}
               style={{
                 width: "100%",
+                minHeight: 44,
                 padding: "10px 14px",
                 borderRadius: 8,
                 background: "rgba(255,255,255,0.03)",
                 border: "1px dashed rgba(255,255,255,0.18)",
                 color: "#d4d4d8",
-                fontSize: 12,
+                fontSize: 12.5,
                 fontWeight: 600,
                 cursor: "pointer",
                 display: "inline-flex",
@@ -386,6 +397,7 @@ export function RevertSettlementModal({
       onClose={onClose}
       onSubmit={handleSubmit}
       width={480}
+      zIndex={10200}
       footer={
         <>
           <button type="button" onClick={onClose} style={drawerBtn.ghost}>

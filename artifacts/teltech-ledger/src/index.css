@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "./styles/ios-responsive.css";
 @plugin "@tailwindcss/typography";
 
 @custom-variant dark (&:is(.dark *));
@@ -228,6 +229,7 @@
   body,
   #root {
     height: 100%;
+    height: 100dvh;
     width: 100%;
     margin: 0;
     padding: 0;
@@ -442,69 +444,136 @@ select {
   animation: shake 0.4s ease-in-out;
 }
 
-/* ─── Mobile Optimizations (iOS Safari Auto-Zoom Prevention) ───────────────── */
-@media screen and (max-width: 768px) {
-  input, select, textarea {
-    font-size: 16px !important;
-  }
+/* Mobile auto-zoom prevention & HIG touch rules moved to ./styles/ios-responsive.css */
+
+/* ─── Teltech Motion System & Skeleton Tokens (iOS HIG — 60fps GPU-only) ────── */
+:root {
+  --motion-duration-micro: 140ms;
+  --motion-duration-instant: 120ms;
+  --motion-duration-fast: 180ms;
+  --motion-duration-normal: 260ms;
+  --motion-duration-sheet: 320ms;
+  --motion-duration-slow: 350ms;
+
+  --motion-ease-ios: cubic-bezier(0.32, 0.72, 0, 1);
+  --motion-ease-snappy: cubic-bezier(0.2, 0, 0, 1);
+  --motion-ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --motion-ease-out-quint: cubic-bezier(0.32, 0.72, 0, 1);
+  --motion-ease-in-quad: cubic-bezier(0.32, 0, 0.67, 0);
+  --motion-ease-in-expo: cubic-bezier(0.32, 0, 0.67, 0);
+  --motion-ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
+
+  /* Skeleton Tokens — Dark Mode Teltech (Default) */
+  --skeleton-base: hsl(240 4% 15%);
+  --skeleton-surface: hsl(240 4% 11%);
+  --skeleton-border: hsl(240 4% 21% / 0.65);
+  --skeleton-shimmer: linear-gradient(
+    115deg,
+    transparent 20%,
+    hsl(265 85% 62% / 0.06) 45%,
+    hsl(0 0% 100% / 0.055) 55%,
+    transparent 80%
+  );
 }
 
-/* ─── Teltech Motion Tokens & Animations ────────────────────────────────────── */
-:root {
-  --motion-duration-instant: 100ms;
-  --motion-duration-fast: 160ms;
-  --motion-duration-normal: 240ms;
-  --motion-duration-slow: 360ms;
-  --motion-ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
-  --motion-ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
-  --motion-ease-in-quad: cubic-bezier(0.55, 0.085, 0.68, 0.53);
-  --motion-ease-in-expo: cubic-bezier(0.7, 0, 0.84, 0);
-  --motion-ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+/* Light Mode Calibration (caso tema claro seja habilitado) */
+.light,
+[data-theme="light"] {
+  --skeleton-base: hsl(240 5% 91%);
+  --skeleton-surface: hsl(240 5% 96%);
+  --skeleton-border: hsl(240 5% 84% / 0.8);
+  --skeleton-shimmer: linear-gradient(
+    115deg,
+    transparent 20%,
+    hsl(0 0% 100% / 0.65) 50%,
+    transparent 80%
+  );
 }
 
 @keyframes skeletonShimmer {
-  0% { transform: translateX(-100%); }
-  100% { transform: translateX(100%); }
+  0% { transform: translate3d(-100%, 0, 0); }
+  100% { transform: translate3d(100%, 0, 0); }
 }
 
 .skeleton-shimmer {
   position: relative;
   overflow: hidden;
-  background-color: rgba(255, 255, 255, 0.04);
+  background-color: var(--skeleton-base);
+  isolation: isolate;
 }
 
 .skeleton-shimmer::after {
   content: "";
   position: absolute;
   inset: 0;
-  transform: translateX(-100%);
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(255, 255, 255, 0.06) 50%,
-    transparent 100%
-  );
-  animation: skeletonShimmer 1.6s infinite;
+  transform: translate3d(-100%, 0, 0);
+  background: var(--skeleton-shimmer);
+  will-change: transform;
+  animation: skeletonShimmer 1.7s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  pointer-events: none;
 }
 
-.btn-press {
-  transition: transform var(--motion-duration-instant) var(--motion-ease-out-expo),
-              box-shadow var(--motion-duration-fast) var(--motion-ease-out-expo),
-              border-color var(--motion-duration-fast) var(--motion-ease-out-expo),
-              background var(--motion-duration-fast) var(--motion-ease-out-expo);
+/* Compressão tátil estilo iOS (GPU-only: apenas transform e opacity) */
+.btn-press,
+.btn-tactile {
+  transition:
+    transform var(--motion-duration-micro) var(--motion-ease-ios),
+    opacity var(--motion-duration-micro) var(--motion-ease-snappy),
+    background-color var(--motion-duration-fast) var(--motion-ease-snappy),
+    border-color var(--motion-duration-fast) var(--motion-ease-snappy),
+    color var(--motion-duration-fast) var(--motion-ease-snappy),
+    box-shadow var(--motion-duration-fast) var(--motion-ease-snappy);
+  -webkit-tap-highlight-color: transparent;
 }
-.btn-press:active {
-  transform: scale(0.97);
+.btn-press:active:not(:disabled),
+.btn-tactile:active:not(:disabled) {
+  transform: scale(0.965);
 }
 
-/* ─── Universal Acessibility: Prefers-Reduced-Motion ────────────────────────── */
+/* Acordeão suave sem reflow de height por JS (CSS Grid 0fr -> 1fr + opacity) */
+.motion-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--motion-duration-normal) var(--motion-ease-ios),
+    opacity var(--motion-duration-fast) var(--motion-ease-snappy);
+}
+.motion-collapse[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.motion-collapse > .motion-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* Barra de progresso GPU-only (usar transform: scaleX(0..1)) */
+.progress-bar-gpu {
+  transform-origin: left center;
+  will-change: transform;
+  transition: transform var(--motion-duration-sheet) var(--motion-ease-ios);
+}
+
+/* ─── Universal Accessibility: Prefers-Reduced-Motion ─────────────────────────
+   Converte movimentos de deslocamento em crossfades sutis sem quebrar UX */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+  .skeleton-shimmer::after,
+  .animate-pulse-ring,
+  .animate-fade-up,
+  .animate-shake {
+    animation: none !important;
+  }
+  .btn-press:active:not(:disabled),
+  .btn-tactile:active:not(:disabled) {
+    transform: none !important;
+  }
+  .motion-collapse {
+    transition: opacity 120ms ease !important;
   }
 }

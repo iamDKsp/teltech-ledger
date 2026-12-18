@@ -8,7 +8,8 @@ import {
 import { ChevronDown, CircleHelp, Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Switch } from "@/components/ui/switch";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { TouchTip } from "@/components/mobile/TouchTip";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -50,41 +51,36 @@ export const WhatsAppTooltipProvider = ({ children }: { children: ReactNode }) =
   </TooltipProvider>
 );
 
-/** Tooltip no padrão visual da marca (popover escuro com borda). */
+/** Tooltip seguro para Desktop (hover) + iOS Touch (Popover opcional). */
 export function Tip({
   content,
   children,
   side = "top",
+  interactiveOnTouch = false,
 }: {
   content: ReactNode;
   children: ReactNode;
   side?: "top" | "bottom" | "left" | "right";
+  interactiveOnTouch?: boolean;
 }) {
   if (!content) return <>{children}</>;
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>{children}</TooltipTrigger>
-      <TooltipContent
-        side={side}
-        sideOffset={8}
-        className="max-w-[17rem] rounded-lg border border-border bg-popover px-3 py-2 text-xs leading-relaxed text-popover-foreground shadow-card"
-      >
-        {content}
-      </TooltipContent>
-    </Tooltip>
+    <TouchTip content={content} side={side} interactiveOnTouch={interactiveOnTouch}>
+      {children as any}
+    </TouchTip>
   );
 }
 
-/** Ícone de ajuda "?" com explicação ao passar o mouse. */
+/** Ícone de ajuda "?" com Popover no toque iOS e alvo acessível >= 36–44px. */
 export function HelpTip({ children }: { children: ReactNode }) {
   return (
-    <Tip content={children}>
+    <Tip content={children} interactiveOnTouch>
       <button
         type="button"
         aria-label="Ajuda"
-        className="inline-flex h-4 w-4 items-center justify-center rounded-full text-muted-foreground/70 transition hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+        className="ios-tap relative inline-flex h-6 w-6 items-center justify-center rounded-full text-muted-foreground/80 transition before:absolute before:-inset-2 before:content-[''] hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
       >
-        <CircleHelp size={14} />
+        <CircleHelp size={15} />
       </button>
     </Tip>
   );
@@ -115,14 +111,14 @@ export function Card({
     secondary: "bg-secondary/10 text-secondary border-secondary/20",
   }[tone];
   return (
-    <section className={cn("glass shadow-card relative overflow-hidden rounded-xl p-5 sm:p-6", className)}>
+    <section className={cn("glass shadow-card relative overflow-hidden rounded-xl p-4 sm:p-6", className)}>
       {(title || action) && (
         <header className="mb-5 flex flex-wrap items-start justify-between gap-3">
-          <div className="flex items-start gap-3">
-            {icon && <div className={cn("rounded-lg border p-2.5", toneClass)}>{icon}</div>}
-            <div>
-              <h2 className="text-base font-semibold text-foreground">{title}</h2>
-              {description && <p className="mt-1 max-w-xl text-xs leading-relaxed text-muted-foreground">{description}</p>}
+          <div className="flex min-w-0 flex-1 items-start gap-3">
+            {icon && <div className={cn("shrink-0 rounded-lg border p-2.5", toneClass)}>{icon}</div>}
+            <div className="min-w-0 flex-1">
+              <h2 className="break-words text-base font-semibold text-foreground">{title}</h2>
+              {description && <p className="mt-1 max-w-xl break-words text-xs leading-relaxed text-muted-foreground">{description}</p>}
             </div>
           </div>
           {action}
@@ -145,7 +141,7 @@ export function SubHeading({ children, hint }: { children: ReactNode; hint?: Rea
 // ─── Form controls ────────────────────────────────────────────────────────────
 
 export const inputClass =
-  "w-full rounded-lg border border-border bg-input px-3 py-2.5 text-sm text-foreground outline-none transition placeholder:text-muted-foreground/60 hover:border-primary/40 focus:border-primary focus:ring-2 focus:ring-primary/20 disabled:cursor-not-allowed disabled:opacity-50";
+  "min-w-0 w-full rounded-lg border border-border bg-input px-3 py-2.5 text-sm text-foreground outline-none transition placeholder:text-muted-foreground/60 hover:border-primary/40 focus:border-primary focus:ring-2 focus:ring-primary/20 disabled:cursor-not-allowed disabled:opacity-50";
 
 export function Field({
   label,
@@ -233,16 +229,22 @@ export function ToggleRow({
 }) {
   return (
     <div
+      onClick={(e) => {
+        if (disabled) return;
+        const target = e.target as HTMLElement;
+        if (target.closest("button")) return;
+        onChange(!checked);
+      }}
       className={cn(
-        "flex items-center justify-between gap-4 rounded-xl border p-4 transition",
+        "flex min-h-[56px] cursor-pointer items-center justify-between gap-4 rounded-xl border p-4 transition",
         checked ? "border-primary/30 bg-primary/[0.06]" : "border-border bg-background/40",
-        disabled && "opacity-60",
+        disabled && "cursor-not-allowed opacity-60",
       )}
     >
-      <div className="flex min-w-0 items-start gap-3">
+      <div className="flex min-w-0 flex-1 items-start gap-3">
         {icon && <div className={cn("mt-0.5 shrink-0", checked ? "text-primary" : "text-muted-foreground")}>{icon}</div>}
-        <div className="min-w-0">
-          <div className="flex items-center gap-1.5 text-sm font-semibold text-foreground">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5 text-sm font-semibold text-foreground">
             {title}
             {help && <HelpTip>{help}</HelpTip>}
           </div>
@@ -363,17 +365,30 @@ export const Btn = forwardRef<HTMLButtonElement, BtnProps>(
         type={type}
         disabled={disabled || loading}
         className={cn(
-          "inline-flex items-center justify-center gap-2 rounded-lg font-semibold transition active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50",
-          size === "sm" && "px-3 py-1.5 text-xs",
-          size === "md" && "px-4 py-2.5 text-sm",
-          size === "icon" && "h-8 w-8 text-xs",
+          "btn-tactile ios-tap relative inline-grid place-items-center rounded-lg font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50",
+          size === "sm" && "min-h-[40px] px-3.5 py-2 text-xs md:min-h-0 md:px-3 md:py-1.5",
+          size === "md" && "min-h-[44px] px-4 py-2.5 text-sm md:min-h-0",
+          size === "icon" && "h-11 w-11 text-xs md:h-8 md:w-8",
           variantClass[variant],
           className,
         )}
         {...props}
       >
-        {loading ? <Loader2 size={15} className="animate-spin" /> : icon}
-        {children}
+        <span
+          aria-hidden={Boolean(loading)}
+          className={cn(
+            "col-start-1 row-start-1 inline-flex items-center justify-center gap-2 transition-[opacity,transform] duration-150",
+            loading ? "scale-95 opacity-0" : "scale-100 opacity-100",
+          )}
+        >
+          {icon}
+          {children}
+        </span>
+        {loading && (
+          <span className="col-start-1 row-start-1 inline-flex items-center justify-center">
+            <Loader2 size={15} className="animate-spin" />
+          </span>
+        )}
       </button>
     );
     if (!tip) return button;

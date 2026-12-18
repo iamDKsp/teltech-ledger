@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { prefersReducedMotion } from "../lib/motion";
 
 export function Loader({ isReady, onFinish }: { isReady: boolean, onFinish: () => void }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -7,6 +8,9 @@ export function Loader({ isReady, onFinish }: { isReady: boolean, onFinish: () =
 
   useEffect(() => {
     isReadyRef.current = isReady;
+    if (isReady && prefersReducedMotion()) {
+      onFinishRef.current();
+    }
   }, [isReady]);
 
   useEffect(() => {
@@ -49,19 +53,32 @@ export function Loader({ isReady, onFinish }: { isReady: boolean, onFinish: () =
       return easeInOutCubic(p);
     }
 
-    let logicalWidth = canvas.parentElement?.clientWidth || window.innerWidth;
-    let logicalHeight = canvas.parentElement?.clientHeight || window.innerHeight;
+    let logicalWidth = Math.round(canvas.parentElement?.clientWidth || window.innerWidth);
+    let logicalHeight = Math.round(canvas.parentElement?.clientHeight || window.innerHeight);
+
+    const syncCanvasSize = (w: number, h: number) => {
+      const rw = Math.max(0, Math.round(w));
+      const rh = Math.max(0, Math.round(h));
+      logicalWidth = rw;
+      logicalHeight = rh;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const targetW = Math.round(rw * dpr);
+      const targetH = Math.round(rh * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      canvas.style.width = `${rw}px`;
+      canvas.style.height = `${rh}px`;
+    };
+
+    // Inicializar dimensões ANTES do 1º frame (evita flash 300x150)
+    syncCanvasSize(logicalWidth, logicalHeight);
 
     const resizeObserver = new ResizeObserver((entries) => {
       if (!canvas) return;
-      for (let entry of entries) {
-        logicalWidth = entry.contentRect.width;
-        logicalHeight = entry.contentRect.height;
-        const dpr = window.devicePixelRatio || 1;
-        canvas.width = logicalWidth * dpr;
-        canvas.height = logicalHeight * dpr;
-        canvas.style.width = `${logicalWidth}px`;
-        canvas.style.height = `${logicalHeight}px`;
+      for (const entry of entries) {
+        syncCanvasSize(entry.contentRect.width, entry.contentRect.height);
       }
     });
 
@@ -69,15 +86,17 @@ export function Loader({ isReady, onFinish }: { isReady: boolean, onFinish: () =
       resizeObserver.observe(canvas.parentElement);
     }
 
+    const reduced = prefersReducedMotion();
+
     function draw() {
       if (!ctx || !canvas || finished) return;
       
       const elapsed = Date.now() - startTime;
       const currentLoop = Math.floor(elapsed / LOOP_TIME);
-      const timeMs = elapsed % LOOP_TIME;
+      const timeMs = reduced ? 1600 : (elapsed % LOOP_TIME);
 
-      // Liberar instantaneamente assim que os dados estiverem prontos (mínimo de 180ms para evitar flash)
-      if (isReadyRef.current && (elapsed >= 180 || currentLoop > lastLoop)) {
+      // Liberar instantaneamente assim que os dados estiverem prontos (mínimo de 160ms para evitar flash)
+      if (isReadyRef.current && (reduced || elapsed >= 160 || currentLoop > lastLoop)) {
         finished = true;
         onFinishRef.current();
         return;
@@ -85,7 +104,7 @@ export function Loader({ isReady, onFinish }: { isReady: boolean, onFinish: () =
       lastLoop = currentLoop;
 
       if (logicalWidth === 0 || logicalHeight === 0) {
-        animationFrameId = requestAnimationFrame(draw);
+        if (!reduced) animationFrameId = requestAnimationFrame(draw);
         return;
       }
 
@@ -95,7 +114,7 @@ export function Loader({ isReady, onFinish }: { isReady: boolean, onFinish: () =
       if (scale > 2) scale = 2;
 
       ctx.save();
-      const dpr = window.devicePixelRatio || 1;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       ctx.scale(dpr, dpr);
       ctx.translate(logicalWidth / 2 - (LOGO_WIDTH * scale) / 2, logicalHeight / 2 - (LOGO_HEIGHT * scale) / 2);
       ctx.scale(scale, scale);
@@ -112,8 +131,8 @@ export function Loader({ isReady, onFinish }: { isReady: boolean, onFinish: () =
       ctx.shadowOffsetY = 4;
 
       pieces.forEach(p => {
-        const pIn = getProgress(timeMs, p.startIn, p.endIn);
-        const pOut = getProgress(timeMs, p.startOut, p.endOut);
+        const pIn = reduced ? 1 : getProgress(timeMs, p.startIn, p.endIn);
+        const pOut = reduced ? 0 : getProgress(timeMs, p.startOut, p.endOut);
         if (pIn === 0) return;
 
         ctx.beginPath();
@@ -128,21 +147,25 @@ export function Loader({ isReady, onFinish }: { isReady: boolean, onFinish: () =
         ctx.fill();
       });
 
-      const shimmerP = getProgress(timeMs, 1600, 2900);
-      if (shimmerP > 0 && shimmerP < 1) {
-        ctx.globalCompositeOperation = "source-atop";
-        const sx = -150 + (LOGO_WIDTH + 300) * shimmerP;
-        const shimmerGrad = ctx.createLinearGradient(sx, 0, sx + 150, 50);
-        shimmerGrad.addColorStop(0, "rgba(255,255,255,0)");
-        shimmerGrad.addColorStop(0.5, "rgba(255,255,255,0.35)");
-        shimmerGrad.addColorStop(1, "rgba(255,255,255,0)");
-        ctx.shadowColor = "transparent";
-        ctx.fillStyle = shimmerGrad;
-        ctx.fillRect(0, 0, LOGO_WIDTH, LOGO_HEIGHT);
+      if (!reduced) {
+        const shimmerP = getProgress(timeMs, 1600, 2900);
+        if (shimmerP > 0 && shimmerP < 1) {
+          ctx.globalCompositeOperation = "source-atop";
+          const sx = -150 + (LOGO_WIDTH + 300) * shimmerP;
+          const shimmerGrad = ctx.createLinearGradient(sx, 0, sx + 150, 50);
+          shimmerGrad.addColorStop(0, "rgba(255,255,255,0)");
+          shimmerGrad.addColorStop(0.5, "rgba(255,255,255,0.35)");
+          shimmerGrad.addColorStop(1, "rgba(255,255,255,0)");
+          ctx.shadowColor = "transparent";
+          ctx.fillStyle = shimmerGrad;
+          ctx.fillRect(0, 0, LOGO_WIDTH, LOGO_HEIGHT);
+        }
       }
 
       ctx.restore();
-      animationFrameId = requestAnimationFrame(draw);
+      if (!reduced) {
+        animationFrameId = requestAnimationFrame(draw);
+      }
     }
 
     draw();
@@ -157,11 +180,21 @@ export function Loader({ isReady, onFinish }: { isReady: boolean, onFinish: () =
   }, []);
 
   return (
-    <div style={{
-      width: "100%", height: "100%", minHeight: "100%",
-      backgroundColor: "transparent", overflow: "hidden",
-      display: "flex", justifyContent: "center", alignItems: "center"
-    }}>
+    <div
+      role="status"
+      aria-label="Carregando"
+      style={{
+        flex: 1,
+        width: "100%",
+        height: "100%",
+        minHeight: 160,
+        backgroundColor: "transparent",
+        overflow: "hidden",
+        display: "flex",
+        justifyContent: "center",
+        alignItems: "center",
+      }}
+    >
       <canvas ref={canvasRef} style={{ display: "block" }} />
     </div>
   );

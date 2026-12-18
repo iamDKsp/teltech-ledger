@@ -130,7 +130,7 @@ export function MessageHistory({
         </Btn>
       }
     >
-      <div className="mb-4 flex flex-wrap gap-2">
+      <div className="no-scrollbar mb-4 flex gap-2 overflow-x-auto pb-1">
         {filters.map((item) => (
           <button
             key={item.value}
@@ -138,7 +138,7 @@ export function MessageHistory({
             onClick={() => setFilter(item.value)}
             aria-pressed={filter === item.value}
             className={cn(
-              "inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
+              "inline-flex min-h-[38px] shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
               filter === item.value ? "border-primary/60 bg-primary/12 text-foreground" : "border-border bg-background/40 text-muted-foreground hover:border-primary/30 hover:text-foreground",
             )}
           >
@@ -171,13 +171,18 @@ export function MessageHistory({
             const reasonText = message.blockReason ? blockReasonLabel[message.blockReason] ?? message.blockReason : null;
             return (
               <li key={id} className="animate-fade-up overflow-hidden rounded-xl border border-border/80 bg-background/40 transition hover:border-primary/30">
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-2 p-3.5">
+                <div
+                  onClick={() => {
+                    if (message.body) setOpenId(expanded ? null : id);
+                  }}
+                  className={cn("flex flex-wrap items-center gap-x-3 gap-y-2 p-3.5", message.body && "cursor-pointer")}
+                >
                   <div className={cn("flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border", isSuccessStatus ? "border-success/25 bg-success/10 text-success" : status === "failed" ? "border-destructive/25 bg-destructive/10 text-destructive" : "border-primary/20 bg-primary/10 text-primary")}>
                     <KindIcon size={16} />
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <p className="truncate text-sm font-semibold text-foreground">{kind.label}</p>
+                      <p className="break-words text-sm font-semibold text-foreground">{kind.label}</p>
                       {originText && (
                         <span className="rounded-md border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
                           {originText}
@@ -189,20 +194,21 @@ export function MessageHistory({
                         </span>
                       )}
                     </div>
-                    <p className="truncate text-xs text-muted-foreground">
-                      {recipient} · {readableDate(message.sentAt ?? message.createdAt)}
-                      {typeof message.attempts === "number" && message.attempts > 0
-                        ? ` · ${message.attempts} tentativa${message.attempts === 1 ? "" : "s"}`
-                        : ""}
+                    <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
+                      <span className="font-medium text-foreground/80">{recipient}</span>
+                      <span>· {readableDate(message.sentAt ?? message.createdAt)}</span>
+                      {typeof message.attempts === "number" && message.attempts > 0 && (
+                        <span>· {message.attempts} tentativa{message.attempts === 1 ? "" : "s"}</span>
+                      )}
                     </p>
                     {(message.providerErrorCode || message.providerErrorMessage || message.lastError) && (
-                      <p className={cn("mt-1 text-xs", status === "failed" ? "text-destructive" : isSuccessStatus ? "text-amber-400" : "text-muted-foreground")}>
+                      <p className={cn("mt-1 break-words text-xs", status === "failed" ? "text-destructive" : isSuccessStatus ? "text-amber-400" : "text-muted-foreground")}>
                         {message.providerErrorCode ? `[${message.providerErrorCode}] ` : ""}
                         {message.providerErrorMessage ?? message.lastError}
                       </p>
                     )}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
                     <Badge tone={state.tone}>
                       <StateIcon size={11} className={cn(status === "processing" && "animate-spin")} />
                       {state.label}
@@ -213,7 +219,7 @@ export function MessageHistory({
                       </Btn>
                     )}
                     {message.body && (
-                      <Btn variant="ghost" size="icon" onClick={() => setOpenId(expanded ? null : id)} tip={expanded ? "Ocultar o texto" : "Ver o texto enviado"} aria-expanded={expanded} aria-label="Ver texto da mensagem">
+                      <Btn variant="ghost" size="icon" className="h-10 w-10" onClick={() => setOpenId(expanded ? null : id)} tip={expanded ? "Ocultar o texto" : "Ver o texto enviado"} aria-expanded={expanded} aria-label="Ver texto da mensagem">
                         <ChevronDown size={16} className={cn("transition-transform", expanded && "rotate-180")} />
                       </Btn>
                     )}

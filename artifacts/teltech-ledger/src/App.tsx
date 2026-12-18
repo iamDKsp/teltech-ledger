@@ -6,11 +6,13 @@ import { TeltechLedger } from "./TeltechLedger";
 import { Loader } from "./components/Loader";
 import { Router } from "wouter";
 import { Toaster } from "sonner";
-import { motion, AnimatePresence } from "framer-motion";
+import { motion, AnimatePresence, MotionConfig } from "framer-motion";
 import { WebhookSync } from "./components/WebhookSync";
 import { FinanceUiRoot } from "./components/finance-ui";
 import { isBiometricsEnabled } from "./lib/biometrics";
 import { BiometricLockScreen } from "./components/BiometricLockScreen";
+import { MOTION_EASE } from "./lib/motion";
+import { useIsMobile } from "./hooks/use-mobile";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -39,9 +41,9 @@ function AppInner() {
         <motion.div
           key="loader-view"
           initial={{ opacity: 1 }}
-          exit={{ opacity: 0, scale: 1.02 }}
-          transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
-          style={{ position: "fixed", inset: 0, width: "100vw", height: "100vh", background: "#0d0d0d", zIndex: 999999 }}
+          exit={{ opacity: 0, scale: 1.015 }}
+          transition={{ duration: 0.24, ease: MOTION_EASE.iosSheet }}
+          style={{ position: "fixed", inset: 0, width: "100%", height: "100dvh", background: "#0d0d0d", zIndex: "var(--z-lock)" as any }}
         >
           <Loader isReady={!isLoading} onFinish={() => setLoaderFinished(true)} />
         </motion.div>
@@ -51,8 +53,8 @@ function AppInner() {
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-          style={{ width: "100vw", height: "100vh" }}
+          transition={{ duration: 0.22, ease: MOTION_EASE.iosSheet }}
+          style={{ width: "100%", height: "100dvh", minHeight: "100dvh", overflow: "hidden" }}
         >
           <LoginPage onFaceIdSuccess={() => setIsBiometricLocked(false)} />
         </motion.div>
@@ -61,9 +63,9 @@ function AppInner() {
           key="biometric-lock-view"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
-          exit={{ opacity: 0, scale: 0.98 }}
-          transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-          style={{ position: "fixed", inset: 0, width: "100vw", height: "100vh", zIndex: 99999 }}
+          exit={{ opacity: 0, scale: 0.985 }}
+          transition={{ duration: 0.22, ease: MOTION_EASE.iosSheet }}
+          style={{ position: "fixed", inset: 0, width: "100%", height: "100dvh", zIndex: "var(--z-lock)" as any }}
         >
           <BiometricLockScreen
             userName={user?.name}
@@ -82,7 +84,7 @@ function AppInner() {
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
+          transition={{ duration: 0.22, ease: MOTION_EASE.iosSheet }}
           style={{ width: "100%", height: "100%" }}
         >
           <TeltechLedger />
@@ -93,17 +95,37 @@ function AppInner() {
   );
 }
 
+function ResponsiveToaster() {
+  const isMobile = useIsMobile();
+  return (
+    <Toaster
+      theme="dark"
+      position={isMobile ? "top-center" : "bottom-right"}
+      toastOptions={{
+        style: {
+          background: "#1a1a1d",
+          border: "1px solid rgba(255,255,255,0.1)",
+          color: "#f4f4f5",
+          borderRadius: 12,
+        },
+      }}
+    />
+  );
+}
+
 export default function App() {
   return (
-    <QueryClientProvider client={queryClient}>
-      <AuthProvider>
-        <Router>
-          <FinanceUiRoot>
-            <AppInner />
-            <Toaster theme="dark" toastOptions={{ style: { background: '#1a1a1a', border: '1px solid #242424', color: '#e0e0e0' } }} />
-          </FinanceUiRoot>
-        </Router>
-      </AuthProvider>
-    </QueryClientProvider>
+    <MotionConfig reducedMotion="user">
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider>
+          <Router>
+            <FinanceUiRoot>
+              <AppInner />
+              <ResponsiveToaster />
+            </FinanceUiRoot>
+          </Router>
+        </AuthProvider>
+      </QueryClientProvider>
+    </MotionConfig>
   );
 }

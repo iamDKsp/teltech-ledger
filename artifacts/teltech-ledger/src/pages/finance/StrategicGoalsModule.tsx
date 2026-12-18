@@ -25,8 +25,9 @@ import {
   Info,
 } from "lucide-react";
 import { toast } from "sonner";
-import { useIsMobile } from "../../hooks/use-mobile";
+import { useViewport } from "../../hooks/use-mobile";
 import { API } from "../../lib/api";
+import { StickyMatrixTable } from "../../components/mobile/StickyMatrixTable";
 
 // ─── Interfaces ─────────────────────────────────────────────────────────────
 
@@ -170,10 +171,11 @@ export function StrategicGoalsModule({
   workspaceId?: string;
   onGoToClients?: () => void;
 }) {
-  const isMobile = useIsMobile();
+  const { isMobile } = useViewport();
   const [plan, setPlan] = useState<StrategicGoalsPlan>(() => loadStoredPlan(workspaceId));
   const [showPricingConfig, setShowPricingConfig] = useState(false);
   const [activePreset, setActivePreset] = useState<"gradual" | "simulation" | "pdvFocus" | "custom">("gradual");
+  const [mobilePlannerView, setMobilePlannerView] = useState<"cards" | "table">("cards");
 
   // Sincroniza plano estratégico com PostgreSQL (fonte da verdade compartilhada com o MCP)
   useEffect(() => {
@@ -375,12 +377,13 @@ export function StrategicGoalsModule({
         flex: 1,
         display: "flex",
         flexDirection: "column",
-        padding: isMobile ? "12px 14px" : "24px",
-        gap: isMobile ? 18 : 24,
+        padding: isMobile ? "12px calc(12px + var(--sar)) 24px calc(12px + var(--sal))" : "24px",
+        gap: isMobile ? 16 : 24,
         maxWidth: 1600,
         margin: "0 auto",
         width: "100%",
         boxSizing: "border-box",
+        minWidth: 0,
       }}
     >
       {/* ─── Header da Tela ──────────────────────────────────────────────── */}
@@ -388,12 +391,12 @@ export function StrategicGoalsModule({
         style={{
           display: "flex",
           justifyContent: "space-between",
-          alignItems: isMobile ? "flex-start" : "center",
+          alignItems: isMobile ? "stretch" : "center",
           flexDirection: isMobile ? "column" : "row",
           gap: 14,
         }}
       >
-        <div>
+        <div style={{ minWidth: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <div
               style={{
@@ -406,15 +409,16 @@ export function StrategicGoalsModule({
                 alignItems: "center",
                 justifyContent: "center",
                 color: "#A78BFA",
+                flexShrink: 0,
               }}
             >
               <Target style={{ width: 20, height: 20 }} />
             </div>
-            <div>
-              <h2 style={{ margin: 0, fontSize: isMobile ? 18 : 22, fontWeight: 800, color: "#fff", letterSpacing: -0.3 }}>
+            <div style={{ minWidth: 0 }}>
+              <h2 style={{ margin: 0, fontSize: isMobile ? 17 : 22, fontWeight: 800, color: "#fff", letterSpacing: -0.3 }}>
                 Planejador Estratégico de Metas por Produto
               </h2>
-              <p style={{ margin: "3px 0 0", fontSize: 13, color: "#a1a1aa" }}>
+              <p style={{ margin: "3px 0 0", fontSize: 12.5, color: "#a1a1aa" }}>
                 Metas reais de vendas, entradas e acúmulo de recorrência (MRR) para o ciclo de 6 meses
               </p>
             </div>
@@ -423,18 +427,23 @@ export function StrategicGoalsModule({
 
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <button
+            type="button"
+            className="ios-tap"
             onClick={() => setShowPricingConfig(!showPricingConfig)}
             style={{
+              flex: isMobile ? 1 : undefined,
+              minHeight: isMobile ? 44 : 36,
               padding: "8px 14px",
               borderRadius: 8,
               background: showPricingConfig ? "rgba(139,92,246,0.2)" : "rgba(255,255,255,0.06)",
               border: "1px solid " + (showPricingConfig ? "rgba(139,92,246,0.5)" : "rgba(255,255,255,0.12)"),
               color: showPricingConfig ? "#c4b5fd" : "#e4e4e7",
-              fontSize: 12,
+              fontSize: 12.5,
               fontWeight: 700,
               cursor: "pointer",
               display: "inline-flex",
               alignItems: "center",
+              justifyContent: "center",
               gap: 6,
             }}
           >
@@ -443,18 +452,23 @@ export function StrategicGoalsModule({
           </button>
 
           <button
+            type="button"
+            className="ios-tap"
             onClick={handleSave}
             style={{
+              flex: isMobile ? 1 : undefined,
+              minHeight: isMobile ? 44 : 36,
               padding: "8px 16px",
               borderRadius: 8,
               background: "linear-gradient(135deg, #8B5CF6 0%, #7C5AC2 100%)",
               border: "none",
               color: "#fff",
-              fontSize: 12,
+              fontSize: 12.5,
               fontWeight: 700,
               cursor: "pointer",
               display: "inline-flex",
               alignItems: "center",
+              justifyContent: "center",
               gap: 6,
               boxShadow: "0 4px 14px rgba(139,92,246,0.35)",
             }}
@@ -741,20 +755,21 @@ export function StrategicGoalsModule({
         style={{
           display: "flex",
           justifyContent: "space-between",
-          alignItems: "center",
+          alignItems: isMobile ? "stretch" : "center",
+          flexDirection: isMobile ? "column" : "row",
           flexWrap: "wrap",
-          gap: 12,
-          padding: "12px 18px",
+          gap: 10,
+          padding: isMobile ? "12px 14px" : "12px 18px",
           background: "rgba(255,255,255,0.02)",
           border: "1px solid rgba(255,255,255,0.06)",
           borderRadius: 10,
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <Sparkles style={{ width: 16, height: 16, color: "#8B5CF6" }} />
+          <Sparkles style={{ width: 16, height: 16, color: "#8B5CF6", flexShrink: 0 }} />
           <span style={{ fontSize: 13, fontWeight: 700, color: "#fff" }}>Cenários Pré-configurados:</span>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <div className={isMobile ? "ios-scroll-x" : undefined} style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: isMobile ? "nowrap" : "wrap" }}>
           {[
             { id: "gradual", label: "Conservador (Pé no chão)", icon: ShieldCheck, hint: "Começa com 3 PDVs e cresce gradual" },
             { id: "simulation", label: "Equilibrado (6 PDV + Shark)", icon: Zap, hint: "O modelo da simulação estratégica" },
@@ -765,11 +780,14 @@ export function StrategicGoalsModule({
             return (
               <button
                 key={ps.id}
+                type="button"
+                className="ios-tap"
                 onClick={() => handleApplyPreset(ps.id as any)}
                 title={ps.hint}
                 style={{
+                  minHeight: isMobile ? 40 : 32,
                   padding: "6px 12px",
-                  borderRadius: 6,
+                  borderRadius: 8,
                   background: isSel ? "rgba(139,92,246,0.25)" : "rgba(255,255,255,0.05)",
                   border: "1px solid " + (isSel ? "rgba(139,92,246,0.6)" : "rgba(255,255,255,0.08)"),
                   color: isSel ? "#c4b5fd" : "#a1a1aa",
@@ -779,6 +797,8 @@ export function StrategicGoalsModule({
                   display: "inline-flex",
                   alignItems: "center",
                   gap: 6,
+                  whiteSpace: "nowrap",
+                  flexShrink: 0,
                 }}
               >
                 <IconComp size={13} />
@@ -799,8 +819,8 @@ export function StrategicGoalsModule({
           boxShadow: "0 10px 40px rgba(0,0,0,0.4)",
         }}
       >
-        <div style={{ padding: "18px 22px", borderBottom: "1px solid rgba(255,255,255,0.08)", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-          <div>
+        <div style={{ padding: isMobile ? "14px 16px" : "18px 22px", borderBottom: "1px solid rgba(255,255,255,0.08)", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+          <div style={{ minWidth: 0 }}>
             <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700, color: "#fff" }}>
               Planilha de Metas & Projeção Mensal (6 Meses)
             </h3>
@@ -808,14 +828,143 @@ export function StrategicGoalsModule({
               Ajuste a quantidade de contratos em cada mês. O Caixa Imediato, o Novo MRR e o Acumulado calculam automaticamente.
             </p>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "#a1a1aa" }}>
-            <Info style={{ width: 14, height: 14, color: "#8B5CF6" }} />
-            <span>Empilhamento inteligente: MRR acumula mês a mês</span>
-          </div>
+          {isMobile ? (
+            <div style={{ display: "inline-flex", background: "#141418", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, padding: 2 }}>
+              <button
+                type="button"
+                className="ios-tap"
+                onClick={() => setMobilePlannerView("cards")}
+                style={{ minHeight: 36, padding: "4px 12px", borderRadius: 6, border: "none", background: mobilePlannerView === "cards" ? "#7C5AC2" : "transparent", color: mobilePlannerView === "cards" ? "#fff" : "#a1a1aa", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
+              >
+                Cartões
+              </button>
+              <button
+                type="button"
+                className="ios-tap"
+                onClick={() => setMobilePlannerView("table")}
+                style={{ minHeight: 36, padding: "4px 12px", borderRadius: 6, border: "none", background: mobilePlannerView === "table" ? "#7C5AC2" : "transparent", color: mobilePlannerView === "table" ? "#fff" : "#a1a1aa", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
+              >
+                Tabela
+              </button>
+            </div>
+          ) : (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "#a1a1aa" }}>
+              <Info style={{ width: 14, height: 14, color: "#8B5CF6" }} />
+              <span>Empilhamento inteligente: MRR acumula mês a mês</span>
+            </div>
+          )}
         </div>
 
-        <div style={{ overflowX: "auto" }}>
-          <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left" }}>
+        {isMobile && mobilePlannerView === "cards" ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12, padding: 12 }}>
+            {calculatedRows.map((r) => (
+              <div
+                key={r.monthIndex}
+                style={{
+                  background: "rgba(255,255,255,0.025)",
+                  border: "1px solid rgba(255,255,255,0.08)",
+                  borderRadius: 12,
+                  padding: 14,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
+                  <span style={{ fontSize: 15, fontWeight: 800, color: "#fff" }}>{r.monthLabel}</span>
+                  <span className="tabular-nums" style={{ fontSize: 11, color: "#a1a1aa" }}>Etapa {r.monthIndex}/6</span>
+                </div>
+
+                {/* Steppers ergonômicos 44px */}
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8 }}>
+                  {([
+                    { field: "pdvCount" as const, label: "PDV", value: r.pdvCount, color: "#60a5fa", bg: "rgba(59,130,246,0.1)", border: "rgba(59,130,246,0.3)" },
+                    { field: "sharkSaasCount" as const, label: "Shark SaaS", value: r.sharkSaasCount, color: "#c4b5fd", bg: "rgba(139,92,246,0.1)", border: "rgba(139,92,246,0.3)" },
+                    { field: "sharkPersonnaliteCount" as const, label: "Personnalité", value: r.sharkPersonnaliteCount, color: "#fbbf24", bg: "rgba(245,158,11,0.1)", border: "rgba(245,158,11,0.3)" },
+                    { field: "pdvMultiCount" as const, label: "PDV Multi", value: r.pdvMultiCount, color: "#2dd4bf", bg: "rgba(20,184,166,0.1)", border: "rgba(20,184,166,0.3)" },
+                  ]).map((ctrl) => (
+                    <div key={ctrl.field} style={{ background: ctrl.bg, border: `1px solid ${ctrl.border}`, borderRadius: 10, padding: "8px 8px 6px", display: "flex", flexDirection: "column", gap: 6 }}>
+                      <span style={{ fontSize: 11, fontWeight: 700, color: ctrl.color, textAlign: "center" }}>{ctrl.label}</span>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                        <button
+                          type="button"
+                          className="ios-tap"
+                          aria-label={`Diminuir ${ctrl.label}`}
+                          onClick={() => handleUpdateMonthCount(r.monthIndex, ctrl.field, -1)}
+                          style={{ width: 38, height: 38, borderRadius: 8, border: "none", background: "rgba(255,255,255,0.12)", color: "#fff", fontSize: 18, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}
+                        >
+                          −
+                        </button>
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          min={0}
+                          value={ctrl.value}
+                          onChange={(e) => handleSetMonthCountDirect(r.monthIndex, ctrl.field, Number(e.target.value) || 0)}
+                          className="tabular-nums"
+                          style={{ width: 42, textAlign: "center", background: "transparent", border: "none", color: "#fff", fontWeight: 800, fontSize: 16, outline: "none" }}
+                        />
+                        <button
+                          type="button"
+                          className="ios-tap"
+                          aria-label={`Aumentar ${ctrl.label}`}
+                          onClick={() => handleUpdateMonthCount(r.monthIndex, ctrl.field, 1)}
+                          style={{ width: 38, height: 38, borderRadius: 8, border: "none", background: "rgba(255,255,255,0.12)", color: "#fff", fontSize: 18, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Projeções Financeiras do Mês */}
+                <div className="tabular-nums" style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8, paddingTop: 10, borderTop: "1px solid rgba(255,255,255,0.06)" }}>
+                  <div>
+                    <div style={{ fontSize: 10, color: "#93c5fd", textTransform: "uppercase", fontWeight: 700 }}>Caixa Imediato</div>
+                    <div style={{ fontSize: 14, fontWeight: 800, color: "#60a5fa", marginTop: 2 }}>{formatBRL(r.immediateCash)}</div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 10, color: "#6ee7b7", textTransform: "uppercase", fontWeight: 700 }}>Novo MRR</div>
+                    <div style={{ fontSize: 14, fontWeight: 800, color: "#34d399", marginTop: 2 }}>+{formatBRL(r.newMrr)}</div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 10, color: "#c4b5fd", textTransform: "uppercase", fontWeight: 700 }}>MRR Acumulado</div>
+                    <div style={{ fontSize: 14, fontWeight: 800, color: "#c4b5fd", marginTop: 2 }}>{formatBRL(r.accumulatedMrr)}/m</div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 10, color: "#d4d4d8", textTransform: "uppercase", fontWeight: 700 }}>Faturamento Total</div>
+                    <div style={{ fontSize: 15, fontWeight: 800, color: "#fff", marginTop: 2 }}>{formatBRL(r.totalMonthRevenue)}</div>
+                  </div>
+                </div>
+              </div>
+            ))}
+
+            {/* Card de Totais do Semestre */}
+            <div className="tabular-nums" style={{ background: "rgba(139,92,246,0.12)", border: "1px solid rgba(139,92,246,0.35)", borderRadius: 12, padding: 14, display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ fontSize: 13, fontWeight: 800, color: "#fff" }}>TOTAIS DO CICLO (6M)</div>
+              <div style={{ fontSize: 12, color: "#c4b5fd" }}>
+                {totals.totalContracts} contratos ({totals.totalPdv} PDV • {totals.totalMulti} Multi • {totals.totalSharkSaas} Shark • {totals.totalSharkPersonnalite} Pers.)
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8, paddingTop: 6, borderTop: "1px solid rgba(139,92,246,0.25)" }}>
+                <div>
+                  <div style={{ fontSize: 10, color: "#93c5fd" }}>CAIXA IMEDIATO</div>
+                  <div style={{ fontSize: 15, fontWeight: 800, color: "#60a5fa" }}>{formatBRL(totals.totalImmediateCash)}</div>
+                </div>
+                <div>
+                  <div style={{ fontSize: 10, color: "#c4b5fd" }}>MRR FINAL M6</div>
+                  <div style={{ fontSize: 15, fontWeight: 800, color: "#c4b5fd" }}>{formatBRL(totals.finalMrrMonth6)}/m</div>
+                </div>
+                <div style={{ gridColumn: "1 / -1" }}>
+                  <div style={{ fontSize: 10, color: "#6ee7b7" }}>FATURAMENTO TOTAL DO SEMESTRE</div>
+                  <div style={{ fontSize: 18, fontWeight: 800, color: "#34d399" }}>{formatBRL(totals.totalRevenueSemester)}</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : (
+        <StickyMatrixTable fadeColor="#16161a" style={{ padding: isMobile ? "0 8px 8px" : 0 }}>
+          <table className="tabular-nums" style={{ width: "100%", borderCollapse: "collapse", textAlign: "left", minWidth: 880 }}>
             <thead>
               <tr style={{ background: "rgba(255,255,255,0.03)", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
                 <th style={{ padding: "14px 18px", fontSize: 12, fontWeight: 700, color: "#a1a1aa", width: 140 }}>Mês</th>
@@ -1031,7 +1180,8 @@ export function StrategicGoalsModule({
               </tr>
             </tfoot>
           </table>
-        </div>
+        </StickyMatrixTable>
+        )}
       </div>
 
       {/* ─── Dica Tática para Reunião dos Sócios ──────────────────────────── */}
@@ -1071,6 +1221,7 @@ export function CockpitStrategicGoalsCard({
   onGoToPlanner: () => void;
   workspaceId?: string;
 }) {
+  const { isMobile } = useViewport();
   const plan = useMemo(() => loadStoredPlan(workspaceId), [workspaceId]);
   const month1 = plan.months[0] || { pdvCount: 3, sharkSaasCount: 0, sharkPersonnaliteCount: 0, pdvMultiCount: 0, monthLabel: "Mês 1" };
 
@@ -1115,10 +1266,10 @@ export function CockpitStrategicGoalsCard({
     >
       <div style={{ position: "absolute", top: -20, right: -20, width: 90, height: 90, background: "rgba(139,92,246,0.12)", filter: "blur(30px)", borderRadius: "50%" }} />
 
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+        <div style={{ minWidth: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <Target style={{ width: 16, height: 16, color: "#A78BFA" }} />
+            <Target style={{ width: 16, height: 16, color: "#A78BFA", flexShrink: 0 }} />
             <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700, color: "#fff" }}>
               Metas & Projeção Estratégica (Ciclo 6M)
             </h3>
@@ -1128,6 +1279,8 @@ export function CockpitStrategicGoalsCard({
           </p>
         </div>
         <button
+          type="button"
+          className="ios-tap"
           onClick={onGoToPlanner}
           style={{
             background: "transparent",
@@ -1139,6 +1292,8 @@ export function CockpitStrategicGoalsCard({
             display: "inline-flex",
             alignItems: "center",
             gap: 4,
+            minHeight: isMobile ? 38 : 28,
+            padding: "4px 6px",
           }}
         >
           Planejador 6M <ChevronRight style={{ width: 14, height: 14 }} />
@@ -1147,9 +1302,10 @@ export function CockpitStrategicGoalsCard({
 
       {/* Grid de Resumo do Mês Vigente vs 6M */}
       <div
+        className="tabular-nums"
         style={{
           display: "grid",
-          gridTemplateColumns: "1.2fr 1fr",
+          gridTemplateColumns: isMobile ? "1fr" : "1.2fr 1fr",
           gap: 12,
           background: "rgba(255,255,255,0.03)",
           border: "1px solid rgba(255,255,255,0.06)",
@@ -1157,11 +1313,11 @@ export function CockpitStrategicGoalsCard({
           padding: "12px 14px",
         }}
       >
-        <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
           <span style={{ fontSize: 11, fontWeight: 700, color: "#a1a1aa", textTransform: "uppercase" }}>
             Meta do Mês Vigente ({month1.monthLabel})
           </span>
-          <div style={{ display: "flex", alignItems: "baseline", gap: 6 }}>
+          <div style={{ display: "flex", alignItems: "baseline", flexWrap: "wrap", gap: 6 }}>
             <span style={{ fontSize: 18, fontWeight: 800, color: "#fff" }}>
               {totalContractsM1} Fechamentos
             </span>
@@ -1188,7 +1344,16 @@ export function CockpitStrategicGoalsCard({
           </div>
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 3, borderLeft: "1px solid rgba(255,255,255,0.08)", paddingLeft: 12 }}>
+        <div style={{
+          display: "flex",
+          flexDirection: "column",
+          gap: 3,
+          minWidth: 0,
+          borderLeft: isMobile ? "none" : "1px solid rgba(255,255,255,0.08)",
+          borderTop: isMobile ? "1px solid rgba(255,255,255,0.08)" : "none",
+          paddingLeft: isMobile ? 0 : 12,
+          paddingTop: isMobile ? 10 : 0,
+        }}>
           <span style={{ fontSize: 11, fontWeight: 700, color: "#a1a1aa", textTransform: "uppercase" }}>
             MRR no 6º Mês
           </span>
@@ -1203,15 +1368,18 @@ export function CockpitStrategicGoalsCard({
 
       {/* Botão de Chamada para Ação */}
       <button
+        type="button"
+        className="ios-tap"
         onClick={onGoToPlanner}
         style={{
           width: "100%",
+          minHeight: 44,
           padding: "10px 14px",
           borderRadius: 8,
           background: "linear-gradient(135deg, rgba(139,92,246,0.2) 0%, rgba(124,90,194,0.1) 100%)",
           border: "1px solid rgba(139,92,246,0.4)",
           color: "#c4b5fd",
-          fontSize: 12,
+          fontSize: 12.5,
           fontWeight: 700,
           cursor: "pointer",
           display: "flex",

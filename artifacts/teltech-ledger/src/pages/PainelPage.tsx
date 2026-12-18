@@ -1,7 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { Activity, CheckSquare, Clock, AlertTriangle, Users, Briefcase, TrendingUp } from 'lucide-react';
 import { API } from '../lib/api';
-import { useIsMobile } from '../hooks/use-mobile';
+import { useViewport } from '../hooks/use-mobile';
+import { motion } from 'framer-motion';
+import { getStaggerDelay, MOTION_EASE } from '../lib/motion';
+import { PainelGlobalSkeleton } from '../components/skeletons';
 
 interface Stats {
   tasksOverview: {
@@ -32,29 +35,58 @@ interface Stats {
 }
 
 export const PainelPage: React.FC = () => {
-  const isMobile = useIsMobile();
+  const { isMobile, isTablet } = useViewport();
   const [stats, setStats] = useState<Stats | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     fetchStats();
   }, []);
 
   const fetchStats = async () => {
+    setLoading(true);
+    setError(null);
     try {
       const response = await API.get('/api/workspace/stats');
       setStats(response);
     } catch (err) {
       console.error(err);
+      setError('Não foi possível carregar o painel global. Verifique sua conexão.');
     } finally {
       setLoading(false);
     }
   };
 
-  if (loading || !stats) {
+  if (loading) {
+    return <PainelGlobalSkeleton isMobile={isMobile} />;
+  }
+
+  if (error || !stats) {
     return (
-      <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '40px', color: '#a1a1aa' }}>
-        Carregando painel global...
+      <div className="ios-scroll-y" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: 24, textAlign: 'center', gap: 14 }}>
+        <AlertTriangle size={34} color="#f59e0b" />
+        <p style={{ margin: 0, color: '#d4d4d8', fontSize: 14, maxWidth: 320 }}>
+          {error || 'Nenhum dado disponível no momento.'}
+        </p>
+        <button
+          type="button"
+          className="ios-tap"
+          onClick={fetchStats}
+          style={{
+            minHeight: 44,
+            padding: '10px 20px',
+            borderRadius: 10,
+            background: '#7C5AC2',
+            border: 'none',
+            color: '#fff',
+            fontSize: 13,
+            fontWeight: 600,
+            cursor: 'pointer',
+          }}
+        >
+          Tentar novamente
+        </button>
       </div>
     );
   }
@@ -70,20 +102,18 @@ export const PainelPage: React.FC = () => {
 
   return (
     <div
-      className="responsive-page-pad"
+      className="ios-scroll-y"
       style={{
-        flex: 1,
-        minHeight: 0,
         width: '100%',
         maxWidth: '1400px',
         margin: '0 auto',
-        overflowY: 'auto',
-        WebkitOverflowScrolling: 'touch',
         display: 'flex',
         flexDirection: 'column',
         gap: isMobile ? '16px' : '24px',
-        padding: 'clamp(14px, 2.5vw, 28px)',
-        paddingBottom: isMobile ? 'calc(env(safe-area-inset-bottom, 0px) + 28px)' : '32px',
+        paddingTop: isMobile ? '14px' : 'clamp(14px, 2.5vw, 28px)',
+        paddingBottom: isMobile ? '28px' : '32px',
+        paddingLeft: isMobile ? 'calc(14px + var(--sal))' : 'clamp(14px, 2.5vw, 28px)',
+        paddingRight: isMobile ? 'calc(14px + var(--sar))' : 'clamp(14px, 2.5vw, 28px)',
         boxSizing: 'border-box',
         color: '#fafafa',
         fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
@@ -130,7 +160,7 @@ export const PainelPage: React.FC = () => {
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: isMobile ? 'repeat(2, 1fr)' : 'repeat(auto-fit, minmax(180px, 1fr))',
+          gridTemplateColumns: isMobile ? 'repeat(2, minmax(0, 1fr))' : 'repeat(auto-fit, minmax(180px, 1fr))',
           gap: isMobile ? '10px' : '14px',
         }}
       >
@@ -140,8 +170,11 @@ export const PainelPage: React.FC = () => {
           { label: 'Em Andamento', value: tasksOverview.inProgress, icon: <Clock size={18} color="#7C5AC2" />, bg: 'rgba(124, 90, 194, 0.1)', color: '#A78BFA' },
           { label: 'Atrasadas', value: tasksOverview.overdue, icon: <AlertTriangle size={18} color="#ef4444" />, bg: 'rgba(239, 68, 68, 0.1)', color: tasksOverview.overdue > 0 ? '#ef4444' : '#fafafa' },
         ].map((stat, i) => (
-          <div
+          <motion.div
             key={i}
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.22, ease: MOTION_EASE.iosSheet, delay: getStaggerDelay(i) }}
             style={{
               backgroundColor: '#18181c',
               padding: isMobile ? '12px 14px' : '16px 18px',
@@ -171,11 +204,11 @@ export const PainelPage: React.FC = () => {
               <div style={{ color: '#a1a1aa', fontSize: isMobile ? '11px' : '12px', marginBottom: '2px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                 {stat.label}
               </div>
-              <div style={{ fontSize: isMobile ? '18px' : '22px', fontWeight: 700, color: stat.color }}>
+              <div className="tabular-nums" style={{ fontSize: isMobile ? '18px' : '22px', fontWeight: 700, color: stat.color }}>
                 {stat.value}
               </div>
             </div>
-          </div>
+          </motion.div>
         ))}
       </div>
 
@@ -183,13 +216,14 @@ export const PainelPage: React.FC = () => {
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: isMobile ? '1fr' : 'repeat(2, 1fr)',
+          gridTemplateColumns: isMobile || isTablet ? '1fr' : 'repeat(2, minmax(0, 1fr))',
           gap: isMobile ? '16px' : '20px',
         }}
       >
         {/* Card 1: Team Performance */}
         <div
           style={{
+            minWidth: 0,
             backgroundColor: '#18181c',
             borderRadius: '14px',
             border: '1px solid rgba(255,255,255,0.08)',
@@ -265,12 +299,13 @@ export const PainelPage: React.FC = () => {
                     </div>
                     <div style={{ height: '6px', backgroundColor: '#2b2b2e', borderRadius: '3px', overflow: 'hidden' }}>
                       <div
+                        className="progress-bar-gpu"
                         style={{
                           height: '100%',
                           backgroundColor: '#7C5AC2',
-                          width: `${member.completionRate}%`,
+                          width: '100%',
+                          transform: `scaleX(${Math.max(0, Math.min(1, member.completionRate / 100))})`,
                           borderRadius: '3px',
-                          transition: 'width 0.6s ease',
                         }}
                       />
                     </div>
@@ -287,6 +322,7 @@ export const PainelPage: React.FC = () => {
         {/* Card 2: Projects Health */}
         <div
           style={{
+            minWidth: 0,
             backgroundColor: '#18181c',
             borderRadius: '14px',
             border: '1px solid rgba(255,255,255,0.08)',
@@ -340,12 +376,13 @@ export const PainelPage: React.FC = () => {
                   <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                     <div style={{ flex: 1, height: '6px', backgroundColor: '#2b2b2e', borderRadius: '3px', overflow: 'hidden' }}>
                       <div
+                        className="progress-bar-gpu"
                         style={{
                           height: '100%',
                           backgroundColor: proj.progress >= 70 ? '#10B981' : proj.progress < 30 ? '#ef4444' : '#7C5AC2',
-                          width: `${proj.progress}%`,
+                          width: '100%',
+                          transform: `scaleX(${Math.max(0, Math.min(1, proj.progress / 100))})`,
                           borderRadius: '3px',
-                          transition: 'width 0.6s ease',
                         }}
                       />
                     </div>
@@ -370,8 +407,8 @@ export const PainelPage: React.FC = () => {
           boxShadow: '0 4px 20px rgba(0,0,0,0.3)',
         }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '18px' }}>
-          <div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: '18px' }}>
+          <div style={{ minWidth: 0, flex: 1 }}>
             <h2 style={{ fontSize: '16px', fontWeight: 700, margin: 0, color: '#fff' }}>
               Tarefas Concluídas (Últimos 7 dias)
             </h2>
@@ -379,7 +416,7 @@ export const PainelPage: React.FC = () => {
               Ritmo de entrega diário da equipe no período
             </p>
           </div>
-          <span style={{ fontSize: '12px', color: '#10B981', fontWeight: 600, background: 'rgba(16,185,129,0.1)', padding: '3px 8px', borderRadius: 6 }}>
+          <span className="tabular-nums" style={{ fontSize: '12px', color: '#10B981', fontWeight: 600, background: 'rgba(16,185,129,0.1)', padding: '4px 10px', borderRadius: 6, whiteSpace: 'nowrap', flexShrink: 0 }}>
             {weeklyTrend.reduce((acc, curr) => acc + curr.completions, 0)} entregas
           </span>
         </div>
@@ -410,7 +447,7 @@ export const PainelPage: React.FC = () => {
                   minWidth: 0,
                 }}
               >
-                <div style={{ fontSize: '11px', color: day.completions > 0 ? '#10B981' : '#666', fontWeight: 600 }}>
+                <div className="tabular-nums" style={{ fontSize: '11px', color: day.completions > 0 ? '#10B981' : '#666', fontWeight: 600 }}>
                   {day.completions}
                 </div>
                 <div
@@ -428,14 +465,16 @@ export const PainelPage: React.FC = () => {
                   <div
                     style={{
                       width: '100%',
-                      height: `${heightPct}%`,
+                      height: '100%',
                       background: day.completions > 0 ? 'linear-gradient(180deg, #10B981 0%, rgba(16,185,129,0.5) 100%)' : 'transparent',
                       borderRadius: '4px 4px 0 0',
-                      transition: 'height 0.5s ease',
+                      transformOrigin: 'bottom center',
+                      transform: `scaleY(${Math.max(0.04, Math.min(1, heightPct / 100))})`,
+                      transition: 'transform 320ms cubic-bezier(0.32, 0.72, 0, 1)',
                     }}
                   />
                 </div>
-                <div style={{ fontSize: isMobile ? '10px' : '12px', color: '#888', fontWeight: 500 }}>
+                <div style={{ fontSize: isMobile ? '10px' : '12px', color: '#888', fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}>
                   {day.label}
                 </div>
               </div>

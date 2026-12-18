@@ -18,6 +18,10 @@ import {
 import { AppContext } from "../TeltechLedger";
 import { format, parseISO } from "date-fns";
 import { ptBR } from "date-fns/locale";
+import { useIsMobile } from "../hooks/use-mobile";
+import { SlidingTabs } from "../components/motion";
+import { InicioDashboardSkeleton } from "../components/skeletons";
+import { KpiGrid } from "../components/mobile/KpiGrid";
 
 interface IncomingInstallment {
   id: string;
@@ -61,6 +65,7 @@ interface DashboardData {
 
 export function InicioPage() {
   const { user } = useAuth();
+  const isMobile = useIsMobile();
   const [, navigate] = useLocation();
   const { setSidebarModule, projects } = useContext(AppContext);
   const [data, setData] = useState<DashboardData | null>(null);
@@ -83,11 +88,7 @@ export function InicioPage() {
   }, []);
 
   if (loading || !data) {
-    return (
-      <div style={{ flex: 1, display: "flex", justifyContent: "center", alignItems: "center", color: "#888" }}>
-        Carregando...
-      </div>
-    );
+    return <InicioDashboardSkeleton isMobile={isMobile} />;
   }
 
   const hour = new Date().getHours();
@@ -161,22 +162,20 @@ export function InicioPage() {
     : data.todaysTasks;
 
   return (
-    <div className="responsive-page-pad" style={{
-      flex: 1,
+    <div className="ios-scroll-y responsive-page-pad" style={{
       display: "flex",
       flexDirection: "column",
       backgroundColor: "#111111",
       color: "#e0e0e0",
-      overflowY: "auto",
-      padding: "clamp(16px, 3vw, 32px)",
-      gap: "24px",
+      padding: isMobile ? "14px calc(14px + var(--sar)) 24px calc(14px + var(--sal))" : "clamp(16px, 3vw, 32px)",
+      gap: isMobile ? "16px" : "24px",
       fontFamily: "'Inter', 'SF Pro Display', -apple-system, 'Segoe UI', sans-serif",
-      WebkitOverflowScrolling: "touch"
     }}>
       {/* Welcome Banner */}
       <div style={{
         position: "relative",
-        padding: "clamp(18px, 3vw, 32px)",
+        flexShrink: 0,
+        padding: isMobile ? "16px" : "clamp(18px, 3vw, 32px)",
         borderRadius: "16px",
         border: "1px solid #242424",
         backgroundColor: "#1a1a1a",
@@ -230,42 +229,56 @@ export function InicioPage() {
             )}
           </div>
 
-          <div>
-            <h1 style={{ margin: "0 0 6px 0", fontSize: "clamp(22px, 3.5vw, 28px)", fontWeight: "600", color: "#fafafa", lineHeight: 1.2 }}>
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <h1 style={{ margin: "0 0 6px 0", fontSize: "clamp(20px, 3.5vw, 28px)", fontWeight: "600", color: "#fafafa", lineHeight: 1.2 }}>
               {greeting}, {user?.name?.split(" ")[0] || data.welcomeData.name?.split(" ")[0] || "Usuário"}!
             </h1>
-            <p style={{ margin: 0, color: "#888", fontSize: "15px" }}>
+            <p style={{ margin: 0, color: "#888", fontSize: isMobile ? "13px" : "15px" }}>
               {displayDate}
             </p>
-            <p style={{ margin: "6px 0 0 0", color: "#a1a1aa", fontSize: "14px" }}>
+            <p style={{ margin: "6px 0 0 0", color: "#a1a1aa", fontSize: isMobile ? "13px" : "14px" }}>
               Aqui está o resumo do seu dia.
             </p>
           </div>
         </div>
 
         {/* Quick Actions */}
-        <div style={{ position: "relative", zIndex: 1, display: "flex", flexWrap: "wrap", gap: "10px" }}>
-          <button style={{
-            display: "flex",
-            alignItems: "center",
-            gap: "8px",
-            padding: "10px 16px",
-            backgroundColor: "#2b2b2e",
-            border: "1px solid #313136",
-            borderRadius: "8px",
-            color: "#e0e0e0",
-            cursor: "pointer",
-            fontWeight: "500",
-            transition: "all 0.2s"
-          }}
-          onMouseOver={(e) => e.currentTarget.style.backgroundColor = "#35353a"}
-          onMouseOut={(e) => e.currentTarget.style.backgroundColor = "#2b2b2e"}
+        <div style={{ position: "relative", zIndex: 1, display: "flex", flexWrap: "wrap", gap: "8px", width: isMobile ? "100%" : undefined }}>
+          <button
+            type="button"
+            className="btn-tactile ios-tap"
+            onClick={() => {
+              if (projects && projects.length > 0) {
+                navigate(`/projetos/${projects[0].id}/quadros`);
+              } else {
+                navigate("/minhas-tarefas");
+              }
+            }}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: "8px",
+              minHeight: 44,
+              flex: isMobile ? "1 1 calc(50% - 4px)" : undefined,
+              padding: "10px 14px",
+              backgroundColor: "#2b2b2e",
+              border: "1px solid #313136",
+              borderRadius: "10px",
+              color: "#e0e0e0",
+              cursor: "pointer",
+              fontWeight: "500",
+              fontSize: 13,
+              transition: "all 0.2s",
+            }}
           >
-            <Plus size={18} />
+            <Plus size={17} />
             <span>Nova Tarefa</span>
           </button>
           
           <button 
+            type="button"
+            className="btn-tactile ios-tap"
             onClick={() => {
               if (projects && projects.length > 0) {
                 navigate(`/projetos/${projects[0].id}/quadros`);
@@ -274,180 +287,100 @@ export function InicioPage() {
               }
             }}
             style={{
-            display: "flex",
-            alignItems: "center",
-            gap: "8px",
-            padding: "10px 16px",
-            backgroundColor: "#2b2b2e",
-            border: "1px solid #313136",
-            borderRadius: "8px",
-            color: "#e0e0e0",
-            cursor: "pointer",
-            fontWeight: "500",
-            transition: "all 0.2s"
-          }}
-          onMouseOver={(e) => e.currentTarget.style.backgroundColor = "#35353a"}
-          onMouseOut={(e) => e.currentTarget.style.backgroundColor = "#2b2b2e"}
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: "8px",
+              minHeight: 44,
+              flex: isMobile ? "1 1 calc(50% - 4px)" : undefined,
+              padding: "10px 14px",
+              backgroundColor: "#2b2b2e",
+              border: "1px solid #313136",
+              borderRadius: "10px",
+              color: "#e0e0e0",
+              cursor: "pointer",
+              fontWeight: "500",
+              fontSize: 13,
+              transition: "all 0.2s",
+            }}
           >
-            <Folder size={18} />
+            <Folder size={17} />
             <span>Ver Projetos</span>
           </button>
 
           <button 
+            type="button"
+            className="btn-tactile ios-tap"
             onClick={() => navigate("/minhas-tarefas")}
             style={{
-            display: "flex",
-            alignItems: "center",
-            gap: "8px",
-            padding: "10px 16px",
-            backgroundColor: "#7C5AC2",
-            border: "none",
-            borderRadius: "8px",
-            color: "#ffffff",
-            cursor: "pointer",
-            fontWeight: "500",
-            transition: "all 0.2s"
-          }}
-          onMouseOver={(e) => {
-            e.currentTarget.style.boxShadow = "0 0 20px rgba(124,90,194,0.3)";
-            e.currentTarget.style.transform = "translateY(-1px)";
-          }}
-          onMouseOut={(e) => {
-            e.currentTarget.style.boxShadow = "none";
-            e.currentTarget.style.transform = "none";
-          }}
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: "8px",
+              minHeight: 44,
+              flex: isMobile ? "1 1 100%" : undefined,
+              padding: "10px 16px",
+              backgroundColor: "#7C5AC2",
+              border: "none",
+              borderRadius: "10px",
+              color: "#ffffff",
+              cursor: "pointer",
+              fontWeight: "600",
+              fontSize: 13,
+              transition: "all 0.2s",
+            }}
           >
-            <CheckSquare size={18} />
+            <CheckSquare size={17} />
             <span>Minhas Tarefas</span>
           </button>
         </div>
       </div>
 
       {/* Stats Cards */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: "14px" }}>
-        {/* Card 1 */}
-        <div style={{
-          backgroundColor: "#161618",
-          border: "1px solid #242424",
-          borderRadius: "12px",
-          padding: "20px",
-          display: "flex",
-          alignItems: "center",
-          gap: "16px",
-          transition: "all 0.3s cursor-pointer"
-        }}
-        onMouseOver={(e) => {
-          e.currentTarget.style.borderColor = "#313136";
-          e.currentTarget.style.boxShadow = "0 0 20px rgba(124,90,194,0.05)";
-        }}
-        onMouseOut={(e) => {
-          e.currentTarget.style.borderColor = "#242424";
-          e.currentTarget.style.boxShadow = "none";
-        }}
-        >
-          <div style={{ backgroundColor: "rgba(124, 90, 194, 0.1)", padding: "12px", borderRadius: "10px", color: "#7C5AC2" }}>
-            <CalendarCheck size={24} />
+      <KpiGrid mobileMode="grid" desktopColumns={4} tabletColumns={2} gap={12}>
+        {[
+          { label: "Tarefas para Hoje", value: data.todaysTasks.length, icon: <CalendarCheck size={isMobile ? 20 : 24} />, iconBg: "rgba(124, 90, 194, 0.1)", iconColor: "#7C5AC2", valColor: "#e0e0e0" },
+          { label: "Atrasadas", value: data.overdueTasksCount, icon: <AlertTriangle size={isMobile ? 20 : 24} />, iconBg: data.overdueTasksCount > 0 ? "rgba(239, 68, 68, 0.1)" : "rgba(124, 90, 194, 0.1)", iconColor: data.overdueTasksCount > 0 ? "#ef4444" : "#7C5AC2", valColor: data.overdueTasksCount > 0 ? "#ef4444" : "#e0e0e0" },
+          { label: "Concluídas Hoje", value: data.completedTodayCount, icon: <CheckCircle2 size={isMobile ? 20 : 24} />, iconBg: "rgba(16, 185, 129, 0.1)", iconColor: "#10B981", valColor: "#10B981" },
+          { label: "Projetos Ativos", value: data.totalActiveProjectsCount, icon: <FolderKanban size={isMobile ? 20 : 24} />, iconBg: "rgba(124, 90, 194, 0.1)", iconColor: "#7C5AC2", valColor: "#e0e0e0" },
+        ].map((card) => (
+          <div
+            key={card.label}
+            style={{
+              backgroundColor: "#161618",
+              border: "1px solid #242424",
+              borderRadius: "12px",
+              padding: isMobile ? "14px 12px" : "20px",
+              display: "flex",
+              alignItems: "center",
+              gap: isMobile ? "10px" : "16px",
+              minWidth: 0,
+              height: "100%",
+              transition: "border-color 0.2s ease, box-shadow 0.2s ease",
+            }}
+          >
+            <div style={{ backgroundColor: card.iconBg, padding: isMobile ? "9px" : "12px", borderRadius: "10px", color: card.iconColor, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>
+              {card.icon}
+            </div>
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <p style={{ margin: "0 0 3px 0", color: "#9ca3af", fontSize: isMobile ? "12px" : "14px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {card.label}
+              </p>
+              <p className="tabular-nums" style={{ margin: 0, color: card.valColor, fontSize: isMobile ? "21px" : "24px", fontWeight: "700", lineHeight: 1.15 }}>
+                {card.value}
+              </p>
+            </div>
           </div>
-          <div>
-            <p style={{ margin: "0 0 4px 0", color: "#888", fontSize: "14px" }}>Tarefas para Hoje</p>
-            <p style={{ margin: 0, color: "#e0e0e0", fontSize: "24px", fontWeight: "600" }}>{data.todaysTasks.length}</p>
-          </div>
-        </div>
-
-        {/* Card 2 */}
-        <div style={{
-          backgroundColor: "#161618",
-          border: "1px solid #242424",
-          borderRadius: "12px",
-          padding: "20px",
-          display: "flex",
-          alignItems: "center",
-          gap: "16px",
-          transition: "all 0.3s cursor-pointer"
-        }}
-        onMouseOver={(e) => {
-          e.currentTarget.style.borderColor = "#313136";
-          e.currentTarget.style.boxShadow = data.overdueTasksCount > 0 ? "0 0 20px rgba(239, 68, 68, 0.1)" : "0 0 20px rgba(124,90,194,0.05)";
-        }}
-        onMouseOut={(e) => {
-          e.currentTarget.style.borderColor = "#242424";
-          e.currentTarget.style.boxShadow = "none";
-        }}
-        >
-          <div style={{ backgroundColor: data.overdueTasksCount > 0 ? "rgba(239, 68, 68, 0.1)" : "rgba(124, 90, 194, 0.1)", padding: "12px", borderRadius: "10px", color: data.overdueTasksCount > 0 ? "#ef4444" : "#7C5AC2" }}>
-            <AlertTriangle size={24} />
-          </div>
-          <div>
-            <p style={{ margin: "0 0 4px 0", color: "#888", fontSize: "14px" }}>Atrasadas</p>
-            <p style={{ margin: 0, color: data.overdueTasksCount > 0 ? "#ef4444" : "#e0e0e0", fontSize: "24px", fontWeight: "600" }}>{data.overdueTasksCount}</p>
-          </div>
-        </div>
-
-        {/* Card 3 */}
-        <div style={{
-          backgroundColor: "#161618",
-          border: "1px solid #242424",
-          borderRadius: "12px",
-          padding: "20px",
-          display: "flex",
-          alignItems: "center",
-          gap: "16px",
-          transition: "all 0.3s cursor-pointer"
-        }}
-        onMouseOver={(e) => {
-          e.currentTarget.style.borderColor = "#313136";
-          e.currentTarget.style.boxShadow = "0 0 20px rgba(16, 185, 129, 0.05)";
-        }}
-        onMouseOut={(e) => {
-          e.currentTarget.style.borderColor = "#242424";
-          e.currentTarget.style.boxShadow = "none";
-        }}
-        >
-          <div style={{ backgroundColor: "rgba(16, 185, 129, 0.1)", padding: "12px", borderRadius: "10px", color: "#10B981" }}>
-            <CheckCircle2 size={24} />
-          </div>
-          <div>
-            <p style={{ margin: "0 0 4px 0", color: "#888", fontSize: "14px" }}>Concluídas Hoje</p>
-            <p style={{ margin: 0, color: "#10B981", fontSize: "24px", fontWeight: "600" }}>{data.completedTodayCount}</p>
-          </div>
-        </div>
-
-        {/* Card 4 */}
-        <div style={{
-          backgroundColor: "#161618",
-          border: "1px solid #242424",
-          borderRadius: "12px",
-          padding: "20px",
-          display: "flex",
-          alignItems: "center",
-          gap: "16px",
-          transition: "all 0.3s cursor-pointer"
-        }}
-        onMouseOver={(e) => {
-          e.currentTarget.style.borderColor = "#313136";
-          e.currentTarget.style.boxShadow = "0 0 20px rgba(124,90,194,0.05)";
-        }}
-        onMouseOut={(e) => {
-          e.currentTarget.style.borderColor = "#242424";
-          e.currentTarget.style.boxShadow = "none";
-        }}
-        >
-          <div style={{ backgroundColor: "rgba(124, 90, 194, 0.1)", padding: "12px", borderRadius: "10px", color: "#7C5AC2" }}>
-            <FolderKanban size={24} />
-          </div>
-          <div>
-            <p style={{ margin: "0 0 4px 0", color: "#888", fontSize: "14px" }}>Projetos Ativos</p>
-            <p style={{ margin: 0, color: "#e0e0e0", fontSize: "24px", fontWeight: "600" }}>{data.totalActiveProjectsCount}</p>
-          </div>
-        </div>
-      </div>
+        ))}
+      </KpiGrid>
 
       {/* ─── Vencimentos & Parcelas a Entrar (Fluxo de Recebimentos Prioritário) ─── */}
       <div style={{
+        flexShrink: 0,
         backgroundColor: "#161618",
         border: overdueCount > 0 ? "1px solid rgba(239, 68, 68, 0.3)" : "1px solid #242424",
         borderRadius: "14px",
-        padding: "clamp(16px, 2.5vw, 22px)",
+        padding: isMobile ? "14px" : "clamp(16px, 2.5vw, 22px)",
         display: "flex",
         flexDirection: "column",
         gap: "14px",
@@ -521,35 +454,31 @@ export function InicioPage() {
             </div>
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             {data.incomingInstallmentsSummary?.totalAmountCents !== undefined && (
-              <span style={{ fontSize: 13, fontWeight: 700, color: "#10b981", background: "rgba(16,185,129,0.1)", padding: "4px 8px", borderRadius: 6, border: "1px solid rgba(16,185,129,0.2)" }}>
+              <span className="tabular-nums" style={{ fontSize: 13, fontWeight: 700, color: "#10b981", background: "rgba(16,185,129,0.1)", padding: "6px 10px", borderRadius: 8, border: "1px solid rgba(16,185,129,0.2)", whiteSpace: "nowrap" }}>
                 {formatBRL(data.incomingInstallmentsSummary.totalAmountCents)}
               </span>
             )}
             <button
+              type="button"
+              className="ios-tap"
               onClick={() => navigate("/financeiro")}
               style={{
                 display: "inline-flex",
                 alignItems: "center",
                 gap: "5px",
+                minHeight: isMobile ? 40 : 34,
                 padding: "6px 12px",
-                borderRadius: "8px",
+                borderRadius: "9px",
                 background: "rgba(255,255,255,0.06)",
                 border: "1px solid rgba(255,255,255,0.12)",
                 color: "#e4e4e7",
-                fontSize: "12px",
+                fontSize: "12.5px",
                 fontWeight: "600",
                 cursor: "pointer",
-                transition: "all 0.15s ease"
-              }}
-              onMouseOver={(e) => {
-                e.currentTarget.style.background = "rgba(255,255,255,0.12)";
-                e.currentTarget.style.color = "#fff";
-              }}
-              onMouseOut={(e) => {
-                e.currentTarget.style.background = "rgba(255,255,255,0.06)";
-                e.currentTarget.style.color = "#e4e4e7";
+                transition: "all 0.15s ease",
+                whiteSpace: "nowrap",
               }}
             >
               <span>Financeiro</span>
@@ -558,75 +487,29 @@ export function InicioPage() {
           </div>
         </div>
 
-        {/* Filter Chips (if multiple groups exist) */}
+        {/* Filter Chips — SlidingTabs estilo iOS */}
         {allInstallments.length > 1 && (overdueCount > 0 || todayCount > 0) && (
-          <div style={{ display: "flex", gap: 6, overflowX: "auto", paddingBottom: 2 }}>
-            <button
-              onClick={() => setVencimentoFilter("todos")}
-              style={{
-                padding: "4px 10px",
-                borderRadius: 6,
-                border: vencimentoFilter === "todos" ? "1px solid #7C5AC2" : "1px solid rgba(255,255,255,0.08)",
-                background: vencimentoFilter === "todos" ? "rgba(124,90,194,0.2)" : "rgba(255,255,255,0.04)",
-                color: vencimentoFilter === "todos" ? "#fff" : "#aaa",
-                fontSize: 11,
-                fontWeight: 600,
-                cursor: "pointer"
-              }}
-            >
-              Todas ({allInstallments.length})
-            </button>
-            {overdueCount > 0 && (
-              <button
-                onClick={() => setVencimentoFilter("overdue")}
-                style={{
-                  padding: "4px 10px",
-                  borderRadius: 6,
-                  border: vencimentoFilter === "overdue" ? "1px solid #ef4444" : "1px solid rgba(239,68,68,0.2)",
-                  background: vencimentoFilter === "overdue" ? "rgba(239,68,68,0.25)" : "rgba(239,68,68,0.1)",
-                  color: "#f87171",
-                  fontSize: 11,
-                  fontWeight: 600,
-                  cursor: "pointer"
-                }}
-              >
-                Atrasadas ({overdueCount})
-              </button>
-            )}
-            {todayCount > 0 && (
-              <button
-                onClick={() => setVencimentoFilter("today")}
-                style={{
-                  padding: "4px 10px",
-                  borderRadius: 6,
-                  border: vencimentoFilter === "today" ? "1px solid #f59e0b" : "1px solid rgba(245,158,11,0.2)",
-                  background: vencimentoFilter === "today" ? "rgba(245,158,11,0.25)" : "rgba(245,158,11,0.1)",
-                  color: "#fbbf24",
-                  fontSize: 11,
-                  fontWeight: 600,
-                  cursor: "pointer"
-                }}
-              >
-                Hoje ({todayCount})
-              </button>
-            )}
-            {monthUpcomingCount > 0 && (
-              <button
-                onClick={() => setVencimentoFilter("upcoming")}
-                style={{
-                  padding: "4px 10px",
-                  borderRadius: 6,
-                  border: vencimentoFilter === "upcoming" ? "1px solid #3b82f6" : "1px solid rgba(59,130,246,0.2)",
-                  background: vencimentoFilter === "upcoming" ? "rgba(59,130,246,0.25)" : "rgba(59,130,246,0.1)",
-                  color: "#93c5fd",
-                  fontSize: 11,
-                  fontWeight: 600,
-                  cursor: "pointer"
-                }}
-              >
-                No Mês ({monthUpcomingCount})
-              </button>
-            )}
+          <div className="no-scrollbar" style={{ overflowX: "auto", WebkitOverflowScrolling: "touch", paddingBottom: 2 }}>
+            <SlidingTabs
+              layoutId="inicio-vencimentos-filter"
+              variant="pill"
+              size="sm"
+              value={vencimentoFilter}
+              onChange={(v) => setVencimentoFilter(v)}
+              containerStyle={{ width: "fit-content" }}
+              items={[
+                { id: "todos" as const, label: `Todas (${allInstallments.length})` },
+                ...(overdueCount > 0
+                  ? [{ id: "overdue" as const, label: `Atrasadas (${overdueCount})`, accentColor: "#f87171", activeBg: "rgba(239,68,68,0.22)", activeBorder: "rgba(239,68,68,0.45)" }]
+                  : []),
+                ...(todayCount > 0
+                  ? [{ id: "today" as const, label: `Hoje (${todayCount})`, accentColor: "#fbbf24", activeBg: "rgba(245,158,11,0.22)", activeBorder: "rgba(245,158,11,0.45)" }]
+                  : []),
+                ...(monthUpcomingCount > 0
+                  ? [{ id: "upcoming" as const, label: `No Mês (${monthUpcomingCount})`, accentColor: "#93c5fd", activeBg: "rgba(59,130,246,0.22)", activeBorder: "rgba(59,130,246,0.45)" }]
+                  : []),
+              ]}
+            />
           </div>
         )}
 
@@ -681,7 +564,7 @@ export function InicioPage() {
                     e.currentTarget.style.backgroundColor = isOverdue ? "rgba(239,68,68,0.06)" : "#202024";
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: "10px", minWidth: 180, flex: 1 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "10px", minWidth: 0, flex: "1 1 200px" }}>
                     <div style={{
                       width: "4px",
                       height: "32px",
@@ -690,9 +573,9 @@ export function InicioPage() {
                       flexShrink: 0
                     }} />
 
-                    <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+                    <div style={{ display: "flex", flexDirection: "column", gap: "2px", minWidth: 0, flex: 1 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
-                        <span style={{ fontSize: "14px", fontWeight: "700", color: "#fafafa" }}>
+                        <span style={{ fontSize: "14px", fontWeight: "700", color: "#fafafa", overflowWrap: "anywhere" }}>
                           {item.clientName || "Cliente"}
                         </span>
                         {item.projectName && (
@@ -707,7 +590,7 @@ export function InicioPage() {
                           </span>
                         )}
                         {item.installmentNumber && item.installmentsTotal && (
-                          <span style={{
+                          <span className="tabular-nums" style={{
                             fontSize: "10px",
                             padding: "1px 5px",
                             borderRadius: "4px",
@@ -719,18 +602,18 @@ export function InicioPage() {
                           </span>
                         )}
                       </div>
-                      <span style={{ fontSize: "12px", color: "#888", maxWidth: 280, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      <span style={{ fontSize: "12px", color: "#888", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                         {item.description}
                       </span>
                     </div>
                   </div>
 
-                  <div style={{ display: "flex", alignItems: "center", gap: "12px", justifyContent: "flex-end", flexShrink: 0 }}>
-                    <div style={{ textAlign: "right" }}>
-                      <div style={{ fontSize: "15px", fontWeight: "800", color: isOverdue ? "#f87171" : "#10b981", letterSpacing: "-0.01em" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "10px", justifyContent: "space-between", width: isMobile ? "100%" : undefined, flexShrink: 0 }}>
+                    <div style={{ textAlign: isMobile ? "left" : "right" }}>
+                      <div className="tabular-nums" style={{ fontSize: "15px", fontWeight: "800", color: isOverdue ? "#f87171" : "#10b981", letterSpacing: "-0.01em" }}>
                         {formatBRL(item.amount)}
                       </div>
-                      <div style={{ fontSize: "11px", color: "#888" }}>
+                      <div className="tabular-nums" style={{ fontSize: "11px", color: "#888" }}>
                         {dateStr}
                       </div>
                     </div>
@@ -760,18 +643,20 @@ export function InicioPage() {
       </div>
 
       {/* Two Column Layout */}
-      <div style={{ display: "flex", gap: "20px", flexWrap: "wrap", flex: 1, minHeight: 0 }}>
+      <div style={{ display: "flex", gap: isMobile ? "16px" : "20px", flexWrap: "wrap", flexShrink: 0 }}>
         
         {/* Left Column - Today's Tasks */}
         <div style={{
-          flex: "1 1 320px",
+          flex: isMobile ? "1 1 100%" : "1 1 320px",
+          minWidth: 0,
+          maxWidth: "100%",
           backgroundColor: "#1a1a1a",
           border: "1px solid #242424",
           borderRadius: "12px",
-          padding: "20px",
+          padding: isMobile ? "16px 14px" : "20px",
           display: "flex",
           flexDirection: "column",
-          gap: "16px"
+          gap: "14px"
         }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px", flexWrap: "wrap" }}>
             <div>
@@ -801,14 +686,17 @@ export function InicioPage() {
             {(data.todaysStrictCount || 0) > 0 && (data.allPendingTasks?.length || 0) > (data.todaysStrictCount || 0) && (
               <div style={{ display: "flex", gap: "6px" }}>
                 <button
+                  type="button"
+                  className="ios-tap"
                   onClick={() => setShowAllTasks(false)}
                   style={{
-                    padding: "4px 10px",
-                    borderRadius: "6px",
+                    minHeight: isMobile ? 38 : 30,
+                    padding: "6px 12px",
+                    borderRadius: "8px",
                     border: !showAllTasks ? "1px solid #7C5AC2" : "1px solid rgba(255,255,255,0.08)",
                     background: !showAllTasks ? "rgba(124,90,194,0.2)" : "rgba(255,255,255,0.04)",
                     color: !showAllTasks ? "#fff" : "#aaa",
-                    fontSize: "11px",
+                    fontSize: "12px",
                     fontWeight: 600,
                     cursor: "pointer"
                   }}
@@ -816,14 +704,17 @@ export function InicioPage() {
                   Hoje ({data.todaysStrictCount})
                 </button>
                 <button
+                  type="button"
+                  className="ios-tap"
                   onClick={() => setShowAllTasks(true)}
                   style={{
-                    padding: "4px 10px",
-                    borderRadius: "6px",
+                    minHeight: isMobile ? 38 : 30,
+                    padding: "6px 12px",
+                    borderRadius: "8px",
                     border: showAllTasks ? "1px solid #7C5AC2" : "1px solid rgba(255,255,255,0.08)",
                     background: showAllTasks ? "rgba(124,90,194,0.2)" : "rgba(255,255,255,0.04)",
                     color: showAllTasks ? "#fff" : "#aaa",
-                    fontSize: "11px",
+                    fontSize: "12px",
                     fontWeight: 600,
                     cursor: "pointer"
                   }}
@@ -903,18 +794,20 @@ export function InicioPage() {
 
         {/* Right Column - Recent Activity */}
         <div style={{
-          flex: "1 1 280px",
+          flex: isMobile ? "1 1 100%" : "1 1 280px",
+          minWidth: 0,
+          maxWidth: "100%",
           backgroundColor: "#1a1a1a",
           border: "1px solid #242424",
           borderRadius: "12px",
-          padding: "24px",
+          padding: isMobile ? "16px 14px" : "24px",
           display: "flex",
           flexDirection: "column",
           gap: "16px"
         }}>
           <h2 style={{ margin: 0, fontSize: "18px", fontWeight: "600", color: "#fafafa" }}>Atividade Recente</h2>
           
-          <div style={{ display: "flex", flexDirection: "column", gap: "20px", overflowY: "auto", paddingRight: "8px" }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: "18px", overflowY: isMobile ? "visible" : "auto", paddingRight: isMobile ? 0 : "8px" }}>
             {data.recentActivity.length === 0 ? (
               <div style={{ textAlign: "center", color: "#888", padding: "32px" }}>
                 <p>Nenhuma atividade recente.</p>
@@ -946,8 +839,8 @@ export function InicioPage() {
                       )}
                     </div>
                     
-                    <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                      <div style={{ fontSize: "14px", color: "#e0e0e0" }}>
+                    <div style={{ display: "flex", flexDirection: "column", gap: "4px", minWidth: 0, flex: 1 }}>
+                      <div style={{ fontSize: "13.5px", color: "#e0e0e0", overflowWrap: "anywhere", lineHeight: 1.45 }}>
                         <span style={{ fontWeight: "600" }}>{isSystem ? "Sistema" : activity.user.name}</span>{" "}
                         {activity.action === "created" && "criou a tarefa"}
                         {activity.action === "moved_to" && "moveu a tarefa"}
@@ -956,7 +849,7 @@ export function InicioPage() {
                         {!["created", "moved_to", "added_comment", "changed_priority"].includes(activity.action) && activity.action}{" "}
                         <span style={{ fontWeight: "500", color: "#a1a1aa" }}>{activity.task?.title}</span>
                       </div>
-                      <div style={{ fontSize: "12px", color: "#888" }}>
+                      <div className="tabular-nums" style={{ fontSize: "12px", color: "#888" }}>
                         {format(new Date(activity.createdAt), "dd/MM/yyyy 'às' HH:mm")}
                       </div>
                     </div>

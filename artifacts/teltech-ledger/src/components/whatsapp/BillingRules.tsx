@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { BellRing, CalendarClock, Check, CheckCheck, CircleAlert, Clock3, Copy, Flame, QrCode, ShieldCheck, Sparkles, WalletCards } from "lucide-react";
+import { toast } from "sonner";
 import { API } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { PixKeyTypeSetting, WhatsAppSettings } from "./types";
@@ -56,11 +57,16 @@ export function BillingRules({ settings, onChange }: { settings: WhatsAppSetting
     return () => window.clearTimeout(timer);
   }, [settings.pixKey, settings.pixKeyType, settings.pixMerchantName, settings.pixMerchantCity, settings.companyName]);
 
-  const handleCopyStaticPix = () => {
+  const handleCopyStaticPix = async () => {
     if (!detected?.code) return;
-    navigator.clipboard.writeText(detected.code);
-    setCopiedPixCode(true);
-    window.setTimeout(() => setCopiedPixCode(false), 2500);
+    try {
+      await navigator.clipboard.writeText(detected.code);
+      setCopiedPixCode(true);
+      toast.success("Código Pix Copia e Cola copiado.");
+      window.setTimeout(() => setCopiedPixCode(false), 2500);
+    } catch {
+      toast.error("Não foi possível copiar automaticamente. Toque no código abaixo para selecionar.");
+    }
   };
 
   const number = (value: string) => (value === "" ? Number.NaN : Number(value));
@@ -84,9 +90,9 @@ export function BillingRules({ settings, onChange }: { settings: WhatsAppSetting
             onChange={(value) => onChange({ autoBillingEnabled: value })}
           />
 
-          <div className="relative rounded-xl border border-border bg-background/40 px-4 py-6">
-            <div aria-hidden className="absolute left-[16.6%] right-[16.6%] top-[3.25rem] h-px bg-gradient-to-r from-primary/60 via-amber-500/60 to-destructive/60" />
-            <div className="grid grid-cols-3">
+          <div className="relative rounded-xl border border-border bg-background/40 px-2.5 py-5 sm:px-4 sm:py-6">
+            <div aria-hidden className="absolute left-[16.6%] right-[16.6%] top-[2.9rem] h-px bg-gradient-to-r from-primary/60 via-amber-500/60 to-destructive/60 sm:top-[3.25rem]" />
+            <div className="grid grid-cols-3 gap-2">
               <TimelineStep
                 active={settings.autoBillingEnabled && settings.daysBeforeDue > 0}
                 title="Lembrete"
@@ -144,16 +150,16 @@ export function BillingRules({ settings, onChange }: { settings: WhatsAppSetting
               help="CPF, CNPJ, celular, e-mail ou chave aleatória. O celular é convertido para o formato +55 exigido pelo Pix."
               hint={keyFilled ? undefined : "Cadastre a chave para habilitar cobranças com Pix."}
             >
-              <div className="relative">
+              <div className="relative flex flex-col gap-2 sm:block">
                 <TextInput
                   autoComplete="off"
                   value={settings.pixKey}
                   onChange={(event) => onChange({ pixKey: event.target.value })}
                   placeholder="CNPJ, e-mail, celular ou chave aleatória"
-                  className="pr-28"
+                  className="sm:pr-28"
                 />
                 {keyFilled && settings.pixKeyType === "auto" && detected && (
-                  <span className="absolute inset-y-0 right-2 flex items-center">
+                  <span className="flex items-center sm:absolute sm:inset-y-0 sm:right-2">
                     {detected.type ? (
                       <Badge tone="success">
                         <CheckCheck size={11} /> {detected.label}

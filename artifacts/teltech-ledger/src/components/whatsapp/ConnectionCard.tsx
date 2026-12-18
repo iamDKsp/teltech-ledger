@@ -2,6 +2,7 @@ import { AlertCircle, CheckCircle2, Loader2, MessageCircle, Power, QrCode, Refre
 import { cn } from "@/lib/utils";
 import type { WhatsAppStatus } from "./types";
 import { Badge, Btn, formatPhone, timeAgo } from "./ui";
+import { Skeleton } from "../skeletons";
 
 const statusCopy = {
   disconnected: {
@@ -63,21 +64,21 @@ export function ConnectionCard({
         )}
       />
       <div className="relative flex flex-wrap items-center justify-between gap-5">
-        <div className="flex items-center gap-4">
+        <div className="flex min-w-0 items-center gap-4">
           <div
             className={cn(
-              "flex h-14 w-14 items-center justify-center rounded-2xl border transition-colors",
+              "flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl border transition-colors",
               connected ? "border-success/30 bg-success/10 text-success" : "border-primary/25 bg-primary/10 text-primary",
             )}
           >
             <MessageCircle size={26} />
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2.5">
               <h2 className="text-base font-semibold text-foreground">Número da empresa</h2>
               <span className={cn("inline-flex items-center gap-2 text-sm font-semibold", copy.text)}>
                 <span className={cn("h-2.5 w-2.5 rounded-full", copy.dot)} />
-                {loading ? "Carregando…" : copy.label}
+                {loading ? <Skeleton variant="pill" width={72} height={14} /> : copy.label}
               </span>
             </div>
             <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
@@ -164,10 +165,10 @@ export function ConnectionCard({
             <img
               src={connection.qr ?? undefined}
               alt="Código QR para conectar o WhatsApp da empresa"
-              className="mx-auto h-52 w-52 rounded-xl bg-white p-2.5 shadow-elegant"
+              className="mx-auto aspect-square h-auto w-52 max-w-full rounded-xl bg-white p-2.5 shadow-elegant"
             />
           ) : (
-            <div className="mx-auto flex h-52 w-52 flex-col items-center justify-center gap-2 rounded-xl border border-border bg-input p-4 text-center text-xs text-muted-foreground">
+            <div className="mx-auto flex aspect-square w-52 max-w-full flex-col items-center justify-center gap-2 rounded-xl border border-border bg-input p-4 text-center text-xs text-muted-foreground">
               <Loader2 className="animate-spin text-primary" />
               Gerando o QR Code…
             </div>

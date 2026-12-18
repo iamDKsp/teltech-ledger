@@ -7,6 +7,7 @@ import { cn } from "@/lib/utils";
 import type { WhatsAppContact, WhatsAppSettings, WorkspaceMemberOption } from "./types";
 import { Badge, Btn, Card, Field, formatPhone, SelectInput, TextInput, Tip, ToggleRow } from "./ui";
 import { Switch } from "@/components/ui/switch";
+import { useIsMobile } from "@/hooks/use-mobile";
 
 interface FormState {
   name: string;
@@ -49,6 +50,7 @@ export function PartnerContacts({
   onSettings: (patch: Partial<WhatsAppSettings>) => void;
   onContactsChange: (contacts: WhatsAppContact[]) => void;
 }) {
+  const isMobile = useIsMobile();
   const [editing, setEditing] = useState<"new" | string | null>(null);
   const [form, setForm] = useState<FormState>(emptyForm);
   const [saving, setSaving] = useState(false);
@@ -148,6 +150,13 @@ export function PartnerContacts({
   };
 
   const sendTest = async (contact: WhatsAppContact) => {
+    const ok = await confirmDialog({
+      title: "Enviar aviso de teste?",
+      message: `Enviar uma mensagem real de teste no WhatsApp para ${contact.name} (${formatPhone(contact.phone)}) agora?`,
+      confirmLabel: "Enviar Teste",
+      cancelLabel: "Cancelar",
+    });
+    if (!ok) return;
     setBusyId(contact.id);
     try {
       await API.post("/whatsapp/test", { kind: "withdrawal_alert", target: "contact", contactId: contact.id });
@@ -247,7 +256,7 @@ export function PartnerContacts({
             </div>
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="Nome completo" help="Nome usado nos registros e no campo {socio} das mensagens.">
-                <TextInput value={form.name} onChange={(event) => patchForm({ name: event.target.value })} placeholder="Ex: Lucas Almeida" autoFocus />
+                <TextInput value={form.name} onChange={(event) => patchForm({ name: event.target.value })} placeholder="Ex: Lucas Almeida" autoFocus={!isMobile} />
               </Field>
               <Field label="Como o Nexus deve chamar" help="Opcional. Se vazio, usa o primeiro nome." hint="Ex: “Lu”, “Dr. Lucas”.">
                 <TextInput value={form.nickname} onChange={(event) => patchForm({ nickname: event.target.value })} placeholder="Primeiro nome" maxLength={40} />
@@ -307,11 +316,11 @@ export function PartnerContacts({
                   key={contact.id}
                   className={cn("flex flex-wrap items-center gap-x-5 gap-y-3 rounded-xl border border-border bg-background/40 p-4 transition hover:border-primary/30", !contact.active && "opacity-60")}
                 >
-                  <div className="flex min-w-[14rem] flex-1 items-center gap-3">
+                  <div className="flex w-full min-w-0 flex-1 items-center gap-3 sm:w-auto sm:min-w-[14rem]">
                     <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-primary/25 bg-primary/15 text-sm font-bold text-primary">{initials(contact.name)}</div>
-                    <div className="min-w-0">
-                      <p className="flex flex-wrap items-center gap-2 truncate text-sm font-semibold text-foreground">
-                        {contact.name}
+                    <div className="min-w-0 flex-1">
+                      <p className="flex flex-wrap items-center gap-2 break-words text-sm font-semibold text-foreground">
+                        <span>{contact.name}</span>
                         {contact.roleLabel && <Badge tone="muted">{contact.roleLabel}</Badge>}
                         {contact.userId && (
                           <Tip content="Vinculado a um usuário do sistema.">
@@ -321,49 +330,49 @@ export function PartnerContacts({
                           </Tip>
                         )}
                       </p>
-                      <p className="mt-0.5 flex flex-wrap items-center gap-x-3 text-xs text-muted-foreground">
+                      <p className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
                         <span className="inline-flex items-center gap-1"><Phone size={12} /> {formatPhone(contact.phone)}</span>
                         <span>Nexus chama de <strong className="text-foreground">{contact.callName}</strong></span>
                       </p>
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-4 text-xs">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
                     <Tip content="Receber avisos no WhatsApp quando despesas forem registradas ou pagas.">
-                      <label className="flex cursor-pointer items-center gap-2 text-muted-foreground">
+                      <label className="flex min-h-[40px] cursor-pointer items-center gap-2 text-muted-foreground sm:min-h-0">
                         <Switch checked={contact.notifyExpenses ?? true} disabled={busy} onCheckedChange={(value) => void update(contact, { notifyExpenses: value })} aria-label={`Avisar despesas para ${contact.name}`} />
                         Despesas
                       </label>
                     </Tip>
                     <Tip content="Receber aviso quando uma retirada de sócio for liquidada.">
-                      <label className="flex cursor-pointer items-center gap-2 text-muted-foreground">
+                      <label className="flex min-h-[40px] cursor-pointer items-center gap-2 text-muted-foreground sm:min-h-0">
                         <Switch checked={contact.notifyWithdrawals} disabled={busy} onCheckedChange={(value) => void update(contact, { notifyWithdrawals: value })} aria-label={`Avisar retiradas para ${contact.name}`} />
                         Retiradas
                       </label>
                     </Tip>
                     <Tip content="Receber aviso quando um cliente pagar uma parcela ou receita confirmada.">
-                      <label className="flex cursor-pointer items-center gap-2 text-muted-foreground">
+                      <label className="flex min-h-[40px] cursor-pointer items-center gap-2 text-muted-foreground sm:min-h-0">
                         <Switch checked={contact.notifyPayments} disabled={busy} onCheckedChange={(value) => void update(contact, { notifyPayments: value })} aria-label={`Avisar pagamentos para ${contact.name}`} />
                         Receitas
                       </label>
                     </Tip>
                     <Tip content={contact.active ? "Pausar: esta pessoa deixa de receber qualquer aviso." : "Reativar os avisos desta pessoa."}>
-                      <label className="flex cursor-pointer items-center gap-2 text-muted-foreground">
+                      <label className="flex min-h-[40px] cursor-pointer items-center gap-2 text-muted-foreground sm:min-h-0">
                         <Switch checked={contact.active} disabled={busy} onCheckedChange={(value) => void update(contact, { active: value })} aria-label={`Ativar ${contact.name}`} />
                         Ativo
                       </label>
                     </Tip>
                   </div>
 
-                  <div className="flex items-center gap-1">
-                    <Btn variant="ghost" size="icon" disabled={busy || !contact.active} onClick={() => void sendTest(contact)} tip={`Envia um aviso de teste para ${contact.callName} agora.`} aria-label={`Enviar teste para ${contact.name}`}>
-                      <Send size={15} />
+                  <div className="ml-auto flex items-center gap-2">
+                    <Btn variant="ghost" size="icon" className="h-11 w-11 sm:h-9 sm:w-9" disabled={busy || !contact.active} onClick={() => void sendTest(contact)} tip={`Envia um aviso de teste para ${contact.callName} agora.`} aria-label={`Enviar teste para ${contact.name}`}>
+                      <Send size={16} />
                     </Btn>
-                    <Btn variant="ghost" size="icon" disabled={busy || editing !== null} onClick={() => open(contact)} tip="Editar nome, apelido, número e avisos." aria-label={`Editar ${contact.name}`}>
-                      <Pencil size={15} />
+                    <Btn variant="ghost" size="icon" className="h-11 w-11 sm:h-9 sm:w-9" disabled={busy || editing !== null} onClick={() => open(contact)} tip="Editar nome, apelido, número e avisos." aria-label={`Editar ${contact.name}`}>
+                      <Pencil size={16} />
                     </Btn>
-                    <Btn variant="ghost" size="icon" disabled={busy} onClick={() => void remove(contact)} tip="Remover este sócio." aria-label={`Remover ${contact.name}`} className="hover:text-destructive">
-                      <Trash2 size={15} />
+                    <Btn variant="ghost" size="icon" className="h-11 w-11 text-destructive/80 hover:text-destructive sm:h-9 sm:w-9" disabled={busy} onClick={() => void remove(contact)} tip="Remover este sócio." aria-label={`Remover ${contact.name}`}>
+                      <Trash2 size={16} />
                     </Btn>
                   </div>
                 </li>

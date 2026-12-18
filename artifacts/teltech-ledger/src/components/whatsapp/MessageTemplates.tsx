@@ -4,6 +4,8 @@ import { API } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { PreviewResult, TemplateInfo, TemplateKind, WhatsAppSettings } from "./types";
 import { Badge, Btn, Card, Field, SubHeading, TextInput, Tip, WhatsAppText } from "./ui";
+import { ModalDetailSkeleton } from "../skeletons";
+import { useIsMobile } from "@/hooks/use-mobile";
 
 const MAX_LENGTH = 1800;
 
@@ -74,7 +76,7 @@ function TemplateTab({ info, active, custom, onClick }: { info: TemplateInfo; ac
         onClick={onClick}
         aria-pressed={active}
         className={cn(
-          "flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
+          "flex min-h-[38px] shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border px-3 py-2 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
           active ? "border-primary/60 bg-primary/12 text-foreground" : "border-border bg-background/40 text-muted-foreground hover:border-primary/30 hover:text-foreground",
         )}
       >
@@ -94,6 +96,7 @@ export function MessageTemplates({
   settings: WhatsAppSettings;
   onChange: (patch: Partial<WhatsAppSettings>) => void;
 }) {
+  const isMobile = useIsMobile();
   const [kind, setKind] = useState<TemplateKind>("billing_before");
   const [preview, setPreview] = useState<PreviewResult | null>(null);
   const [loading, setLoading] = useState(false);
@@ -136,7 +139,11 @@ export function MessageTemplates({
   }, [current, customBody, settings.assistantName, settings.companyName, settings.pixKey, settings.pixKeyType, settings.pixMerchantName, settings.pixMerchantCity, settings.pixDeliveryMode, settings.optOutHintEnabled]);
 
   if (!current) {
-    return <Card title="Mensagens do assistente"><p className="text-sm text-muted-foreground">Carregando modelos…</p></Card>;
+    return (
+      <Card title="Mensagens do assistente">
+        <ModalDetailSkeleton compact />
+      </Card>
+    );
   }
 
   const setBody = (value: string) => {
@@ -176,7 +183,7 @@ export function MessageTemplates({
       >
         <div className="flex flex-wrap items-center gap-5">
           <AssistantAvatar size={56} pulse />
-          <div className="grid min-w-[16rem] flex-1 gap-4 sm:grid-cols-2">
+          <div className="grid w-full min-w-0 flex-1 gap-4 sm:grid-cols-2">
             <Field label="Nome do assistente" help="Como ele se apresenta: “Aqui é o Nexus…”.">
               <TextInput maxLength={30} value={settings.assistantName} onChange={(event) => onChange({ assistantName: event.target.value })} placeholder="Nexus" />
             </Field>
@@ -193,13 +200,15 @@ export function MessageTemplates({
       >
         <div className="mb-6 space-y-3">
           {groups.map((group) => (
-            <div key={group.title} className="flex flex-wrap items-center gap-2">
+            <div key={group.title} className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
               <span className="flex w-28 shrink-0 items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
                 {group.icon} {group.title}
               </span>
-              {group.items.map((item) => (
-                <TemplateTab key={item.kind} info={item} active={item.kind === current.kind} custom={settings.templates[item.kind] !== undefined} onClick={() => setKind(item.kind)} />
-              ))}
+              <div className="no-scrollbar flex gap-2 overflow-x-auto pb-1 sm:flex-wrap sm:overflow-visible sm:pb-0">
+                {group.items.map((item) => (
+                  <TemplateTab key={item.kind} info={item} active={item.kind === current.kind} custom={settings.templates[item.kind] !== undefined} onClick={() => setKind(item.kind)} />
+                ))}
+              </div>
             </div>
           ))}
         </div>
@@ -230,10 +239,10 @@ export function MessageTemplates({
                 ref={textareaRef}
                 value={body}
                 onChange={(event) => setBody(event.target.value)}
-                rows={13}
+                rows={isMobile ? 8 : 13}
                 maxLength={MAX_LENGTH}
                 spellCheck
-                className="w-full resize-y rounded-lg border border-border bg-input px-3.5 py-3 font-mono text-[13px] leading-relaxed text-foreground outline-none transition hover:border-primary/40 focus:border-primary focus:ring-2 focus:ring-primary/20"
+                className="w-full resize-y rounded-lg border border-border bg-input px-3.5 py-3 font-mono text-base leading-relaxed text-foreground outline-none transition hover:border-primary/40 focus:border-primary focus:ring-2 focus:ring-primary/20 sm:text-[13px]"
                 aria-label={`Texto de ${current.label}`}
               />
               <div className="mt-1.5 flex items-center justify-between text-[11px] text-muted-foreground">
@@ -252,13 +261,13 @@ export function MessageTemplates({
 
             <div>
               <SubHeading hint="Cada variável é trocada pelo dado real na hora do envio. Se uma variável ficar vazia, a linha dela some sozinha.">Variáveis</SubHeading>
-              <div className="flex flex-wrap gap-1.5">
+              <div className="flex flex-wrap gap-2">
                 {current.variables.map((variable) => (
                   <Tip key={variable.key} content={<><strong>{variable.label}</strong><br />Exemplo: {variable.example}</>}>
                     <button
                       type="button"
                       onClick={() => insertVariable(variable.key)}
-                      className="rounded-md border border-primary/25 bg-primary/10 px-2 py-1 font-mono text-[11px] font-medium text-primary transition hover:border-primary/60 hover:bg-primary/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                      className="min-h-[38px] rounded-md border border-primary/25 bg-primary/10 px-2.5 py-1.5 font-mono text-xs font-medium text-primary transition hover:border-primary/60 hover:bg-primary/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 sm:min-h-0 sm:px-2 sm:py-1 sm:text-[11px]"
                     >
                       {`{${variable.key}}`}
                     </button>

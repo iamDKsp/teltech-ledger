@@ -56,7 +56,11 @@ import {
 import { toast } from "sonner";
 import { API } from "../lib/api";
 import { motion, AnimatePresence } from "framer-motion";
+import { MOTION_EASE, MOTION_SPRING } from "../lib/motion";
+import { MotionCollapse } from "../components/motion";
+import { ListItemSkeleton, ChatThreadSkeleton } from "../components/skeletons";
 import { useIsMobile } from "../hooks/use-mobile";
+import { ResponsiveSheet } from "../components/mobile/ResponsiveSheet";
 import {
   checkPushSupport,
   getCurrentPushSubscription,
@@ -425,6 +429,7 @@ function PixPaymentCard({ pixCode, amount }: { pixCode: string; amount?: number 
               background: "hsl(152 65% 45% / 0.2)",
               border: "1px solid hsl(152 65% 45% / 0.4)",
               color: "hsl(152 65% 60%)",
+              fontVariantNumeric: "tabular-nums",
             }}
           >
             {formatCents(amount)}
@@ -453,23 +458,25 @@ function PixPaymentCard({ pixCode, amount }: { pixCode: string; amount?: number 
       </div>
 
       {/* Action Buttons */}
-      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <button
+          type="button"
           onClick={handleCopy}
           style={{
-            flex: 1,
+            flex: "1 1 130px",
+            minHeight: 40,
             display: "inline-flex",
             alignItems: "center",
             justifyContent: "center",
             gap: 6,
-            padding: "7px 12px",
+            padding: "8px 12px",
             borderRadius: 8,
             background: copied
               ? "linear-gradient(135deg, hsl(152 65% 45%), hsl(152 65% 38%))"
               : "linear-gradient(135deg, hsl(265 85% 62%), hsl(265 85% 52%))",
             border: "none",
             color: "#fff",
-            fontSize: 11,
+            fontSize: 12,
             fontWeight: 700,
             cursor: "pointer",
             transition: "all 0.2s ease",
@@ -481,19 +488,22 @@ function PixPaymentCard({ pixCode, amount }: { pixCode: string; amount?: number 
         </button>
 
         <button
+          type="button"
           onClick={() => setShowQr(!showQr)}
           title="Exibir QR Code para leitura por celular"
           style={{
+            flex: "0 1 auto",
+            minHeight: 40,
             display: "inline-flex",
             alignItems: "center",
             justifyContent: "center",
             gap: 6,
-            padding: "7px 10px",
+            padding: "8px 12px",
             borderRadius: 8,
             background: showQr ? "#322744" : "#202028",
             border: "1px solid #363645",
             color: showQr ? "#c4a3ff" : "#bbb",
-            fontSize: 11,
+            fontSize: 12,
             fontWeight: 600,
             cursor: "pointer",
           }}
@@ -503,37 +513,31 @@ function PixPaymentCard({ pixCode, amount }: { pixCode: string; amount?: number 
         </button>
       </div>
 
-      {/* Expandable QR Code */}
-      <AnimatePresence>
-        {showQr && (
-          <motion.div
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: "auto" }}
-            exit={{ opacity: 0, height: 0 }}
+      {/* Expandable QR Code — GPU-friendly CSS Grid collapse (zero reflow de height) */}
+      <MotionCollapse open={showQr}>
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            paddingTop: 12,
+          }}
+        >
+          <div
             style={{
-              overflow: "hidden",
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "center",
-              paddingTop: 12,
+              padding: 10,
+              background: "#fff",
+              borderRadius: 12,
+              boxShadow: "0 4px 20px rgba(0,0,0,0.6)",
             }}
           >
-            <div
-              style={{
-                padding: 10,
-                background: "#fff",
-                borderRadius: 12,
-                boxShadow: "0 4px 20px rgba(0,0,0,0.6)",
-              }}
-            >
-              <img src={qrUrl} alt="QR Code Pix" style={{ width: 170, height: 170, display: "block" }} />
-            </div>
-            <span style={{ fontSize: 10, color: "#888", marginTop: 6 }}>
-              Aponte o app do banco para pagar instantaneamente
-            </span>
-          </motion.div>
-        )}
-      </AnimatePresence>
+            <img src={qrUrl} alt="QR Code Pix" style={{ width: 170, height: 170, display: "block" }} />
+          </div>
+          <span style={{ fontSize: 10, color: "#888", marginTop: 6 }}>
+            Aponte o app do banco para pagar instantaneamente
+          </span>
+        </div>
+      </MotionCollapse>
     </div>
   );
 }
@@ -643,15 +647,17 @@ function WhatsAppAudioPlayer({
         />
       )}
 
-      <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
         {/* Play / Pause Button */}
         <button
+          type="button"
           onClick={togglePlay}
           disabled={!mediaSrc}
+          aria-label={isPlaying ? "Pausar áudio" : "Ouvir áudio"}
           title={isPlaying ? "Pausar áudio" : "Ouvir áudio"}
           style={{
-            width: 38,
-            height: 38,
+            width: 42,
+            height: 42,
             borderRadius: "50%",
             background: isPlaying
               ? "hsl(152 65% 45%)"
@@ -673,19 +679,23 @@ function WhatsAppAudioPlayer({
         </button>
 
         {/* Waveform Scrubber & Progress */}
-        <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 5 }}>
+        <div style={{ flex: 1, minWidth: 0, overflow: "hidden", display: "flex", flexDirection: "column", gap: 5 }}>
           <div
             onClick={handleSeek}
             style={{
-              height: 24,
+              height: 28,
+              width: "100%",
+              minWidth: 0,
+              overflow: "hidden",
               display: "flex",
               alignItems: "center",
-              gap: 3,
+              justifyContent: "space-between",
+              gap: 2,
               cursor: mediaSrc ? "pointer" : "default",
               position: "relative",
             }}
           >
-            {/* WhatsApp-style audio waveform bars */}
+            {/* WhatsApp-style audio waveform bars (fluid width so it never overflows 320-375px bubbles) */}
             {Array.from({ length: 24 }).map((_, i) => {
               const barProgress = (i / 24) * 100;
               const isFilled = barProgress <= progress;
@@ -695,7 +705,9 @@ function WhatsAppAudioPlayer({
                 <div
                   key={i}
                   style={{
-                    width: 3,
+                    flex: "1 1 0",
+                    maxWidth: 3,
+                    minWidth: 1.5,
                     height: h,
                     borderRadius: 2,
                     background: isFilled
@@ -711,7 +723,7 @@ function WhatsAppAudioPlayer({
           </div>
 
           {/* Time Display */}
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 10, color: "#aaa" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 10, color: "#aaa", fontVariantNumeric: "tabular-nums" }}>
             <span>{formatAudioTime(currentTime)}</span>
             <span>{formatAudioTime(duration || durationSec || 0)}</span>
           </div>
@@ -719,18 +731,22 @@ function WhatsAppAudioPlayer({
 
         {/* Speed Toggle */}
         <button
+          type="button"
           onClick={toggleRate}
           title="Alternar velocidade de reprodução"
           style={{
-            padding: "2px 6px",
+            minWidth: 36,
+            minHeight: 34,
+            padding: "4px 7px",
             borderRadius: 8,
-            fontSize: 10,
+            fontSize: 11,
             fontWeight: 700,
             background: playbackRate > 1 ? "hsl(265 85% 62% / 0.3)" : "rgba(255,255,255,0.08)",
             color: playbackRate > 1 ? "#c4a3ff" : "#888",
             border: "1px solid rgba(255,255,255,0.1)",
             cursor: "pointer",
             flexShrink: 0,
+            fontVariantNumeric: "tabular-nums",
           }}
         >
           {playbackRate}x
@@ -1015,15 +1031,17 @@ function WhatsAppDocumentCard({
         </div>
 
         {mediaSrc && (
-          <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
             <a
               href={mediaSrc}
               target="_blank"
               rel="noreferrer"
+              aria-label="Visualizar arquivo em nova aba"
               title="Visualizar em nova aba"
               style={{
-                padding: 6,
-                borderRadius: 6,
+                width: 38,
+                height: 38,
+                borderRadius: 8,
                 background: "rgba(255,255,255,0.08)",
                 color: "#ddd",
                 display: "flex",
@@ -1032,15 +1050,17 @@ function WhatsAppDocumentCard({
                 textDecoration: "none",
               }}
             >
-              <Eye size={14} />
+              <Eye size={16} />
             </a>
             <a
               href={mediaSrc}
               download={safeName}
+              aria-label="Baixar arquivo"
               title="Baixar arquivo"
               style={{
-                padding: 6,
-                borderRadius: 6,
+                width: 38,
+                height: 38,
+                borderRadius: 8,
                 background: isPdf ? "rgba(239, 68, 68, 0.2)" : "rgba(255,255,255,0.08)",
                 color: isPdf ? "#fca5a5" : "#ddd",
                 display: "flex",
@@ -1049,7 +1069,7 @@ function WhatsAppDocumentCard({
                 textDecoration: "none",
               }}
             >
-              <Download size={14} />
+              <Download size={16} />
             </a>
           </div>
         )}
@@ -1165,6 +1185,7 @@ export function MonitoramentoPage({
   const [isLoadingConversations, setIsLoadingConversations] = useState(true);
   const [isTriggeringBilling, setIsTriggeringBilling] = useState(false);
   const [retryingMessageId, setRetryingMessageId] = useState<string | null>(null);
+  const [expandedErrorMsgId, setExpandedErrorMsgId] = useState<string | null>(null);
 
   // New Drawer & Reconnection Modal States
   const [showClientDrawer, setShowClientDrawer] = useState(false);
@@ -1268,7 +1289,8 @@ export function MonitoramentoPage({
         });
         if (!wasKeyboardOpen) {
           setTimeout(() => {
-            messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+            const scroller = chatScrollRef.current;
+            if (scroller) scroller.scrollTop = scroller.scrollHeight;
           }, 90);
         }
       } else {
@@ -1298,6 +1320,16 @@ export function MonitoramentoPage({
     };
   }, [isMobile]);
 
+  // Push history entry whenever a nested mobile overlay opens so hardware Back / iOS swipe closes one layer at a time
+  const pushMobileHistory = useCallback(
+    (state: Record<string, unknown>) => {
+      if (isMobile && typeof window !== "undefined") {
+        window.history.pushState(state, "");
+      }
+    },
+    [isMobile]
+  );
+
   // Suporte ao botão "Voltar" físico do Android / gesto iOS no mobile
   useEffect(() => {
     if (!isMobile || typeof window === "undefined") return;
@@ -1318,14 +1350,32 @@ export function MonitoramentoPage({
 
   const handleOpenConversation = useCallback(
     (targetId: string) => {
-      if (isMobile && !selectedTarget && typeof window !== "undefined") {
-        window.history.pushState({ whatsappChat: targetId }, "");
+      if (!selectedTarget) {
+        pushMobileHistory({ whatsappChat: targetId });
       }
       setSelectedTarget(targetId);
       setShowInvoiceSelector(false);
       setShowClientDrawer(false);
     },
-    [isMobile, selectedTarget]
+    [pushMobileHistory, selectedTarget]
+  );
+
+  const openClientDrawer = useCallback(() => {
+    if (!showClientDrawer) pushMobileHistory({ whatsappDrawer: true });
+    setShowClientDrawer(true);
+  }, [pushMobileHistory, showClientDrawer]);
+
+  const openInvoiceSelector = useCallback(() => {
+    if (!showInvoiceSelector) pushMobileHistory({ whatsappInvoices: true });
+    setShowInvoiceSelector(true);
+  }, [pushMobileHistory, showInvoiceSelector]);
+
+  const openLightbox = useCallback(
+    (img: { src: string; caption?: string | null }) => {
+      pushMobileHistory({ whatsappLightbox: true });
+      setLightboxImage(img);
+    },
+    [pushMobileHistory]
   );
 
   const handleBackToList = useCallback(() => {
@@ -1459,14 +1509,19 @@ export function MonitoramentoPage({
     }
   }, [selectedTarget, fetchMessages]);
 
-  // Auto-scroll inteligente: só rola para o final se o usuário já estiver perto do fim ou acabou de abrir/enviar
+  // Auto-scroll inteligente: só rola o container interno (nunca desloca o documento inteiro no iOS Safari)
   useEffect(() => {
     if (messages.length === 0) return;
     if (forceScrollBottomRef.current || isNearBottomRef.current) {
-      const behavior = forceScrollBottomRef.current ? "auto" : "smooth";
+      const smooth = !forceScrollBottomRef.current;
       forceScrollBottomRef.current = false;
       requestAnimationFrame(() => {
-        messagesEndRef.current?.scrollIntoView({ behavior });
+        const scroller = chatScrollRef.current;
+        if (!scroller) return;
+        scroller.scrollTo({
+          top: scroller.scrollHeight,
+          behavior: smooth ? "smooth" : "auto",
+        });
       });
     }
   }, [messages]);
@@ -2188,11 +2243,13 @@ export function MonitoramentoPage({
                 {/* Right Action Icons (WhatsApp Mobile top-right bar) */}
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                   <button
+                    type="button"
+                    aria-label="Resumo e Indicadores"
                     onClick={() => setShowMobileStats(!showMobileStats)}
                     title="Resumo e Indicadores"
                     style={{
-                      width: 36,
-                      height: 36,
+                      width: 40,
+                      height: 40,
                       borderRadius: "50%",
                       background: showMobileStats ? "hsl(265 85% 62% / 0.25)" : "rgba(255,255,255,0.05)",
                       border: showMobileStats ? "1px solid hsl(265 85% 62% / 0.5)" : "1px solid rgba(255,255,255,0.08)",
@@ -2204,13 +2261,13 @@ export function MonitoramentoPage({
                       position: "relative",
                     }}
                   >
-                    <TrendingUp size={17} />
+                    <TrendingUp size={18} />
                     {(stats?.overdueCount ?? 0) > 0 && (
                       <span
                         style={{
                           position: "absolute",
-                          top: 5,
-                          right: 5,
+                          top: 6,
+                          right: 6,
                           width: 7,
                           height: 7,
                           borderRadius: "50%",
@@ -2221,12 +2278,14 @@ export function MonitoramentoPage({
                   </button>
 
                   <button
+                    type="button"
+                    aria-label={isPushSubscribed ? "Push Ativo" : "Ativar Notificações Push"}
                     onClick={handleTogglePush}
                     disabled={pushLoading}
                     title={isPushSubscribed ? "Push Ativo" : "Ativar Notificações Push"}
                     style={{
-                      width: 36,
-                      height: 36,
+                      width: 40,
+                      height: 40,
                       borderRadius: "50%",
                       background: isPushSubscribed ? "hsl(265 85% 62% / 0.2)" : "rgba(255,255,255,0.05)",
                       border: isPushSubscribed ? "1px solid hsl(265 85% 62% / 0.45)" : "1px solid rgba(255,255,255,0.08)",
@@ -2237,15 +2296,17 @@ export function MonitoramentoPage({
                       cursor: "pointer",
                     }}
                   >
-                    {isPushSubscribed ? <BellRing size={17} /> : <Bell size={17} />}
+                    {isPushSubscribed ? <BellRing size={18} /> : <Bell size={18} />}
                   </button>
 
                   <button
+                    type="button"
+                    aria-label="Status do Aparelho / QR Code"
                     onClick={() => setShowReconnectModal(true)}
                     title="Status do Aparelho / QR Code"
                     style={{
-                      width: 36,
-                      height: 36,
+                      width: 40,
+                      height: 40,
                       borderRadius: "50%",
                       background: "rgba(255,255,255,0.05)",
                       border: "1px solid rgba(255,255,255,0.08)",
@@ -2256,21 +2317,13 @@ export function MonitoramentoPage({
                       cursor: "pointer",
                     }}
                   >
-                    <QrCode size={17} />
+                    <QrCode size={18} />
                   </button>
                 </div>
               </div>
 
-              {/* Collapsible Mobile KPI Cards Drawer */}
-              <AnimatePresence>
-                {showMobileStats && (
-                  <motion.div
-                    initial={{ height: 0, opacity: 0 }}
-                    animate={{ height: "auto", opacity: 1 }}
-                    exit={{ height: 0, opacity: 0 }}
-                    transition={{ duration: 0.2 }}
-                    style={{ overflow: "hidden" }}
-                  >
+              {/* Collapsible Mobile KPI Cards Drawer — GPU-friendly CSS Grid collapse */}
+              <MotionCollapse open={showMobileStats}>
                     <div
                       style={{
                         display: "grid",
@@ -2374,9 +2427,7 @@ export function MonitoramentoPage({
                         )}
                       </div>
                     </div>
-                  </motion.div>
-                )}
-              </AnimatePresence>
+              </MotionCollapse>
             </div>
           )}
 
@@ -2413,25 +2464,29 @@ export function MonitoramentoPage({
                   border: "none",
                   outline: "none",
                   color: "#eee",
-                  fontSize: isMobile ? 15 : 13,
+                  fontSize: isMobile ? 16 : 13,
                   width: "100%",
                 }}
               />
               {search && (
                 <button
+                  type="button"
+                  aria-label="Limpar busca"
                   onClick={() => setSearch("")}
                   style={{
                     background: "transparent",
                     border: "none",
                     color: "#8a8a93",
                     cursor: "pointer",
-                    padding: "0 4px",
+                    width: isMobile ? 32 : 24,
+                    height: isMobile ? 32 : 24,
                     display: "inline-flex",
                     alignItems: "center",
                     justifyContent: "center",
+                    flexShrink: 0,
                   }}
                 >
-                  <X size={14} />
+                  <X size={15} />
                 </button>
               )}
             </div>
@@ -2443,6 +2498,7 @@ export function MonitoramentoPage({
                 display: "flex",
                 gap: 6,
                 overflowX: "auto",
+                WebkitOverflowScrolling: "touch",
                 paddingBottom: 2,
                 scrollbarWidth: "none",
               }}
@@ -2462,24 +2518,43 @@ export function MonitoramentoPage({
                 return (
                   <button
                     key={tab.id}
+                    type="button"
+                    className="btn-tactile"
                     onClick={() => setFilter(tab.id as any)}
                     style={{
-                      padding: isMobile ? "6px 13px" : "5px 11px",
+                      position: "relative",
+                      padding: isMobile ? "8px 13px" : "5px 11px",
+                      minHeight: isMobile ? 36 : undefined,
                       borderRadius: 18,
                       fontSize: isMobile ? 12 : 11,
                       fontWeight: active ? 700 : 500,
-                      background: active ? "hsl(265 85% 62% / 0.25)" : "#202028",
+                      background: active ? "transparent" : "#202028",
                       color: active ? "#d8c2ff" : "#9ca3af",
-                      border: active ? "1px solid hsl(265 85% 62% / 0.55)" : "1px solid #2c2c36",
+                      border: active ? "1px solid transparent" : "1px solid #2c2c36",
                       cursor: "pointer",
                       whiteSpace: "nowrap",
                       flexShrink: 0,
-                      transition: "all 0.15s ease",
                       display: "inline-flex",
                       alignItems: "center",
                       gap: 5,
+                      zIndex: 1,
                     }}
                   >
+                    {active && (
+                      <motion.span
+                        layoutId="monitoramento-filter-pill"
+                        transition={MOTION_SPRING.tab}
+                        style={{
+                          position: "absolute",
+                          inset: 0,
+                          borderRadius: 18,
+                          background: "hsl(265 85% 62% / 0.26)",
+                          border: "1px solid hsl(265 85% 62% / 0.55)",
+                          zIndex: -1,
+                          pointerEvents: "none",
+                        }}
+                      />
+                    )}
                     {tab.icon}
                     {tab.label}
                   </button>
@@ -2489,11 +2564,10 @@ export function MonitoramentoPage({
           </div>
 
           {/* Conversations List Scroll Area */}
-          <div style={{ flex: 1, overflowY: "auto", WebkitOverflowScrolling: "touch", paddingBottom: isMobile ? 16 : 0 }}>
+          <div className="ios-scroll-y" style={{ flex: 1, minHeight: 0, paddingBottom: isMobile ? 20 : 0 }}>
             {isLoadingConversations ? (
-              <div style={{ padding: 32, textAlign: "center", color: "#666", fontSize: 13 }}>
-                <RefreshCw size={20} className="animate-spin" style={{ margin: "0 auto 8px" }} />
-                Carregando conversas...
+              <div style={{ padding: 12 }}>
+                <ListItemSkeleton rows={7} withAvatar compact />
               </div>
             ) : filteredConversations.length === 0 ? (
               <div style={{ padding: 40, textAlign: "center", color: "#777" }}>
@@ -2941,6 +3015,8 @@ export function MonitoramentoPage({
                 <div style={{ display: "flex", alignItems: "center", gap: isMobile ? 6 : 12, minWidth: 0, flex: 1 }}>
                   {isMobile && (
                     <button
+                      type="button"
+                      aria-label="Voltar para conversas"
                       onClick={handleBackToList}
                       title="Voltar para conversas"
                       style={{
@@ -2951,7 +3027,9 @@ export function MonitoramentoPage({
                         display: "flex",
                         alignItems: "center",
                         justifyContent: "center",
-                        padding: "6px 4px",
+                        width: 40,
+                        height: 40,
+                        marginLeft: -6,
                         borderRadius: 20,
                         flexShrink: 0,
                       }}
@@ -2963,7 +3041,7 @@ export function MonitoramentoPage({
                   {/* Tapping Avatar or Name on Mobile opens the 360° Contact Info screen (just like WhatsApp!) */}
                   <div
                     onClick={() => {
-                      if (isMobile) setShowClientDrawer(true);
+                      if (isMobile) openClientDrawer();
                     }}
                     style={{
                       display: "flex",
@@ -3101,19 +3179,21 @@ export function MonitoramentoPage({
                   {openTransactions.length > 0 && (
                     <div style={{ position: "relative" }}>
                       <button
-                        onClick={() => setShowInvoiceSelector(!showInvoiceSelector)}
+                        type="button"
+                        onClick={() => (showInvoiceSelector ? setShowInvoiceSelector(false) : openInvoiceSelector())}
                         disabled={isTriggeringBilling}
                         title="Selecione qual fatura disparar para o cliente"
                         style={{
                           display: "flex",
                           alignItems: "center",
                           gap: 4,
-                          padding: isMobile ? "7px 11px" : "8px 12px",
-                          borderRadius: isMobile ? 18 : 8,
+                          padding: isMobile ? "8px 12px" : "8px 12px",
+                          minHeight: isMobile ? 38 : undefined,
+                          borderRadius: isMobile ? 19 : 8,
                           background: "linear-gradient(135deg, hsl(265 85% 62%), hsl(265 85% 52%))",
                           border: "none",
                           color: "#fff",
-                          fontSize: isMobile ? 11.5 : 12,
+                          fontSize: isMobile ? 12 : 12,
                           fontWeight: 700,
                           cursor: isTriggeringBilling ? "not-allowed" : "pointer",
                           boxShadow: "0 0 14px hsl(265 85% 62% / 0.35)",
@@ -3200,7 +3280,9 @@ export function MonitoramentoPage({
 
                   {/* Client 360° Drawer Toggle Button */}
                   <button
-                    onClick={() => setShowClientDrawer(!showClientDrawer)}
+                    type="button"
+                    aria-label="Abrir painel 360°"
+                    onClick={() => (showClientDrawer ? setShowClientDrawer(false) : openClientDrawer())}
                     title="Abrir painel 360° com histórico de faturas e baixas"
                     style={{
                       display: "flex",
@@ -3210,7 +3292,9 @@ export function MonitoramentoPage({
                       background: showClientDrawer ? "hsl(265 85% 62% / 0.2)" : isMobile ? "rgba(255,255,255,0.06)" : "#22222a",
                       border: showClientDrawer ? "1px solid hsl(265 85% 62% / 0.5)" : "1px solid #333342",
                       color: showClientDrawer ? "#c4a3ff" : "#ccc",
-                      padding: isMobile ? 8 : "8px 12px",
+                      width: isMobile ? 40 : undefined,
+                      height: isMobile ? 40 : undefined,
+                      padding: isMobile ? 0 : "8px 12px",
                       borderRadius: isMobile ? "50%" : 8,
                       fontSize: 12,
                       fontWeight: 600,
@@ -3243,7 +3327,7 @@ export function MonitoramentoPage({
               {/* ─── Mobile Contextual Financial Strip (when client has open invoices) ─── */}
               {isMobile && openTransactions.length > 0 && (
                 <div
-                  onClick={() => setShowClientDrawer(true)}
+                  onClick={() => openClientDrawer()}
                   style={{
                     padding: "6px 12px",
                     background: hasOverdueOpenTx
@@ -3281,10 +3365,10 @@ export function MonitoramentoPage({
                 <div
                   ref={chatScrollRef}
                   onScroll={handleChatScroll}
+                  className="ios-scroll-y"
                   style={{
                     flex: 1,
-                    overflowY: "auto",
-                    WebkitOverflowScrolling: "touch",
+                    minHeight: 0,
                     padding: isMobile ? "12px 12px 16px" : "20px 24px",
                     display: "flex",
                     flexDirection: "column",
@@ -3294,10 +3378,7 @@ export function MonitoramentoPage({
                   }}
                 >
                 {isLoadingMessages ? (
-                  <div style={{ textAlign: "center", padding: 40, color: "#666" }}>
-                    <RefreshCw size={24} className="animate-spin" style={{ margin: "0 auto 8px" }} />
-                    Carregando mensagens da conversa...
-                  </div>
+                  <ChatThreadSkeleton rows={6} />
                 ) : messages.length === 0 ? (
                   <div style={{ textAlign: "center", padding: 40, color: "#777", maxWidth: 360, margin: "auto" }}>
                     <Bot size={42} style={{ margin: "0 auto 12px", opacity: 0.3, color: "#c4a3ff" }} />
@@ -3468,7 +3549,7 @@ export function MonitoramentoPage({
                                     src={msg.mediaUrl}
                                     caption={caption}
                                     isOutbound={isOutbound}
-                                    onOpenLightbox={(src, cap) => setLightboxImage({ src, caption: cap })}
+                                    onOpenLightbox={(src, cap) => openLightbox({ src, caption: cap })}
                                   />
                                 );
                               }
@@ -3567,28 +3648,54 @@ export function MonitoramentoPage({
                               }}
                             >
                               {isOutbound && msg.status === "failed" && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleRetryMessage(msg.id)}
-                                  disabled={retryingMessageId === msg.id}
-                                  title={msg.lastError || "Falha no envio. Toque para reenviar."}
-                                  style={{
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    gap: 4,
-                                    padding: "2px 7px",
-                                    borderRadius: 10,
-                                    background: "hsl(0 70% 58% / 0.18)",
-                                    border: "1px solid hsl(0 70% 58% / 0.45)",
-                                    color: "hsl(0 70% 72%)",
-                                    fontSize: 10,
-                                    fontWeight: 700,
-                                    cursor: "pointer",
-                                  }}
-                                >
-                                  <AlertCircle size={11} />
-                                  {retryingMessageId === msg.id ? "Reenviando..." : "Falhou • Reenviar"}
-                                </button>
+                                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                  {msg.lastError && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setExpandedErrorMsgId((prev) => (prev === msg.id ? null : msg.id))}
+                                      style={{
+                                        display: "inline-flex",
+                                        alignItems: "center",
+                                        gap: 4,
+                                        padding: "4px 8px",
+                                        minHeight: isMobile ? 32 : undefined,
+                                        borderRadius: 10,
+                                        background: "rgba(255,255,255,0.06)",
+                                        border: "1px solid rgba(255,255,255,0.12)",
+                                        color: "#fca5a5",
+                                        fontSize: 10,
+                                        fontWeight: 600,
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      <HelpCircle size={11} />
+                                      {expandedErrorMsgId === msg.id ? "Ocultar erro" : "Ver erro"}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRetryMessage(msg.id)}
+                                    disabled={retryingMessageId === msg.id}
+                                    title={msg.lastError || "Falha no envio. Toque para reenviar."}
+                                    style={{
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      gap: 4,
+                                      padding: isMobile ? "5px 10px" : "2px 7px",
+                                      minHeight: isMobile ? 32 : undefined,
+                                      borderRadius: 10,
+                                      background: "hsl(0 70% 58% / 0.18)",
+                                      border: "1px solid hsl(0 70% 58% / 0.45)",
+                                      color: "hsl(0 70% 72%)",
+                                      fontSize: 10,
+                                      fontWeight: 700,
+                                      cursor: "pointer",
+                                    }}
+                                  >
+                                    <AlertCircle size={11} />
+                                    {retryingMessageId === msg.id ? "Reenviando..." : "Falhou • Reenviar"}
+                                  </button>
+                                </div>
                               )}
                               {isOutbound && (msg.status === "queued" || msg.status === "processing" || msg.status === "retry") && (
                                 <span
@@ -3611,6 +3718,24 @@ export function MonitoramentoPage({
                                 <CheckCheck size={13} color="hsl(152 65% 55%)" />
                               )}
                             </div>
+
+                            {isOutbound && msg.status === "failed" && msg.lastError && expandedErrorMsgId === msg.id && (
+                              <div
+                                style={{
+                                  marginTop: 6,
+                                  padding: "6px 8px",
+                                  borderRadius: 8,
+                                  background: "rgba(239,68,68,0.12)",
+                                  border: "1px solid rgba(239,68,68,0.28)",
+                                  color: "#fca5a5",
+                                  fontSize: 11,
+                                  lineHeight: 1.4,
+                                  overflowWrap: "anywhere",
+                                }}
+                              >
+                                {msg.lastError}
+                              </div>
+                            )}
                           </div>
                         </motion.div>
                       </div>
@@ -3631,15 +3756,17 @@ export function MonitoramentoPage({
                       onClick={() => {
                         isNearBottomRef.current = true;
                         setShowScrollDownBtn(false);
-                        messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+                        const scroller = chatScrollRef.current;
+                        if (scroller) scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
                       }}
+                      aria-label="Ir para última mensagem"
                       title="Ir para última mensagem"
                       style={{
                         position: "absolute",
                         right: 14,
                         bottom: 14,
-                        width: 38,
-                        height: 38,
+                        width: 42,
+                        height: 42,
                         borderRadius: "50%",
                         background: "rgba(24, 24, 32, 0.94)",
                         backdropFilter: "blur(12px)",
@@ -3678,7 +3805,7 @@ export function MonitoramentoPage({
               >
                 {/* Quick Reply Pills */}
                 {(!isMobile || showMobileQuickReplies) && (
-                  <div style={{ display: "flex", gap: 6, overflowX: "auto", paddingBottom: 2, scrollbarWidth: "none" }}>
+                  <div className="no-scrollbar" style={{ display: "flex", gap: 6, overflowX: "auto", WebkitOverflowScrolling: "touch", paddingBottom: 2, scrollbarWidth: "none" }}>
                     {[
                       { text: "Olá! Segue o lembrete da sua fatura.", icon: <Bell size={12} color="#c4a3ff" />, isPix: false },
                       { text: "Enviar Chave Pix e Copia e Cola", icon: <QrCode size={12} color="#c4a3ff" />, isPix: true },
@@ -3688,15 +3815,17 @@ export function MonitoramentoPage({
                     ].map((item, i) => (
                       <button
                         key={i}
+                        type="button"
                         onClick={() => item.isPix ? handleTriggerBilling(openTransactions[0]?.id ?? null) : handleSendMessage(item.text)}
                         disabled={isSending || isTriggeringBilling}
                         style={{
-                          padding: isMobile ? "5px 10px" : "5px 12px",
-                          borderRadius: 14,
+                          padding: isMobile ? "8px 12px" : "5px 12px",
+                          minHeight: isMobile ? 36 : undefined,
+                          borderRadius: 16,
                           background: "#1e1e26",
                           border: "1px solid #2d2d3a",
                           color: "#b4b4be",
-                          fontSize: 11,
+                          fontSize: isMobile ? 12 : 11,
                           cursor: "pointer",
                           whiteSpace: "nowrap",
                           flexShrink: 0,
@@ -3800,11 +3929,12 @@ export function MonitoramentoPage({
                     >
                       <button
                         type="button"
+                        aria-label="Respostas rápidas"
                         onClick={() => setShowMobileQuickReplies(!showMobileQuickReplies)}
                         title="Respostas rápidas"
                         style={{
-                          width: 30,
-                          height: 30,
+                          width: 38,
+                          height: 38,
                           borderRadius: "50%",
                           background: showMobileQuickReplies ? "hsl(265 85% 62% / 0.22)" : "transparent",
                           border: "none",
@@ -3817,7 +3947,7 @@ export function MonitoramentoPage({
                           padding: 0,
                         }}
                       >
-                        <Sparkles size={17} />
+                        <Sparkles size={18} />
                       </button>
 
                       <textarea
@@ -3853,12 +3983,13 @@ export function MonitoramentoPage({
 
                       <button
                         type="button"
+                        aria-label="Anexar arquivo ou mídia"
                         onClick={() => fileInputRef.current?.click()}
                         disabled={isSending}
                         title="Anexar arquivo ou mídia"
                         style={{
-                          width: 30,
-                          height: 30,
+                          width: 38,
+                          height: 38,
                           borderRadius: "50%",
                           background: selectedAttachment ? "hsl(265 85% 62% / 0.25)" : "transparent",
                           border: "none",
@@ -4021,29 +4152,31 @@ export function MonitoramentoPage({
                   borderTopLeftRadius: 20,
                   borderTopRightRadius: 20,
                   padding: "16px 16px calc(env(safe-area-inset-bottom, 0px) + 20px)",
-                  maxHeight: "75vh",
+                  maxHeight: "75dvh",
                   display: "flex",
                   flexDirection: "column",
                   gap: 12,
                 }}
               >
                 <div style={{ width: 38, height: 4, borderRadius: 2, background: "#3a3a48", margin: "0 auto 4px" }} />
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                  <div>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <div style={{ minWidth: 0 }}>
                     <div style={{ fontSize: 15, fontWeight: 700, color: "#fff" }}>Disparar Cobrança Pix</div>
                     <div style={{ fontSize: 12, color: "#8a8a93" }}>
                       Escolha qual fatura o Nexus deve cobrar agora no WhatsApp:
                     </div>
                   </div>
                   <button
+                    type="button"
+                    aria-label="Fechar seletor de faturas"
                     onClick={() => setShowInvoiceSelector(false)}
-                    style={{ background: "transparent", border: "none", color: "#888", padding: 4, cursor: "pointer" }}
+                    style={{ background: "rgba(255,255,255,0.06)", border: "none", borderRadius: 8, color: "#a1a1aa", width: 40, height: 40, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer", flexShrink: 0 }}
                   >
                     <X size={20} />
                   </button>
                 </div>
 
-                <div style={{ display: "flex", flexDirection: "column", gap: 8, overflowY: "auto" }}>
+                <div className="ios-scroll-y" style={{ display: "flex", flexDirection: "column", gap: 8, minHeight: 0, flex: 1 }}>
                   {openTransactions.map((tx) => {
                     const isOverdue = new Date(tx.dueDate) < new Date();
                     return (
@@ -4088,14 +4221,15 @@ export function MonitoramentoPage({
           )}
         </AnimatePresence>
 
-        {/* ─── Right Drawer: Painel 360° do Cliente ("Dados do Contato" on Mobile) ─── */}
+        {/* ─── Right Drawer: Painel 360° do Cliente (100% GPU translateX — zero reflow de width) ─── */}
         <AnimatePresence>
           {showClientDrawer && selectedTarget && (
             <motion.div
-              initial={isMobile ? { x: "100%", opacity: 0 } : { width: 0, opacity: 0 }}
-              animate={isMobile ? { x: 0, opacity: 1 } : { width: 340, opacity: 1 }}
-              exit={isMobile ? { x: "100%", opacity: 0 } : { width: 0, opacity: 0 }}
-              transition={{ duration: 0.24 }}
+              key="monitoramento-client-drawer"
+              initial={{ x: "100%", opacity: 0.4 }}
+              animate={{ x: 0, opacity: 1 }}
+              exit={{ x: "100%", opacity: 0.4, pointerEvents: "none" as const }}
+              transition={{ duration: 0.28, ease: MOTION_EASE.iosSheet }}
               style={
                 isMobile
                   ? {
@@ -4108,8 +4242,14 @@ export function MonitoramentoPage({
                       height: "100dvh",
                       width: "100vw",
                       overflow: "hidden",
+                      willChange: "transform, opacity",
                     }
                   : {
+                      position: "absolute",
+                      top: 0,
+                      right: 0,
+                      bottom: 0,
+                      zIndex: 40,
                       width: 340,
                       borderLeft: "1px solid #27272e",
                       background: "#16161b",
@@ -4117,6 +4257,8 @@ export function MonitoramentoPage({
                       flexDirection: "column",
                       height: "100%",
                       overflow: "hidden",
+                      boxShadow: "-16px 0 48px rgba(0,0,0,0.65)",
+                      willChange: "transform, opacity",
                     }
               }
             >
@@ -4135,16 +4277,21 @@ export function MonitoramentoPage({
                 <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                   {isMobile && (
                     <button
+                      type="button"
+                      aria-label="Voltar para o chat"
                       onClick={() => setShowClientDrawer(false)}
                       style={{
                         background: "transparent",
                         border: "none",
                         color: "#e4e4e7",
                         cursor: "pointer",
-                        padding: 4,
-                        marginLeft: -4,
+                        width: 40,
+                        height: 40,
+                        marginLeft: -8,
+                        borderRadius: 20,
                         display: "flex",
                         alignItems: "center",
+                        justifyContent: "center",
                       }}
                     >
                       <ArrowLeft size={20} />
@@ -4165,8 +4312,10 @@ export function MonitoramentoPage({
                   )}
                 </div>
                 <button
+                  type="button"
+                  aria-label="Fechar painel do cliente"
                   onClick={() => setShowClientDrawer(false)}
-                  style={{ background: "transparent", border: "none", color: "#888", cursor: "pointer", padding: 4 }}
+                  style={{ background: "transparent", border: "none", color: "#888", cursor: "pointer", width: 40, height: 40, display: "flex", alignItems: "center", justifyContent: "center", borderRadius: 10 }}
                 >
                   <X size={18} />
                 </button>
@@ -4174,10 +4323,10 @@ export function MonitoramentoPage({
 
               {/* Drawer Content */}
               <div
+                className="ios-scroll-y"
                 style={{
                   flex: 1,
-                  overflowY: "auto",
-                  WebkitOverflowScrolling: "touch",
+                  minHeight: 0,
                   padding: "16px 20px calc(env(safe-area-inset-bottom, 0px) + 24px)",
                   display: "flex",
                   flexDirection: "column",
@@ -4516,111 +4665,78 @@ export function MonitoramentoPage({
         </AnimatePresence>
       </div>
 
-      {/* ─── WhatsApp Reconnection Modal ─── */}
-      <AnimatePresence>
-        {showReconnectModal && (
-          <div
-            style={{
-              position: "fixed",
-              inset: 0,
-              background: "rgba(0,0,0,0.75)",
-              backdropFilter: "blur(6px)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              zIndex: 10030,
-              padding: 20,
-            }}
-          >
-            <motion.div
-              initial={{ scale: 0.95, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.95, opacity: 0 }}
-              style={{
-                background: "#18181e",
-                border: "1px solid #333342",
-                borderRadius: 16,
-                padding: 24,
-                width: 380,
-                maxWidth: "100%",
-                boxShadow: "0 20px 50px rgba(0,0,0,0.8)",
-                display: "flex",
-                flexDirection: "column",
-                alignItems: "center",
-                textAlign: "center",
-              }}
-            >
-              <div style={{ width: "100%", display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
-                <span style={{ fontSize: 16, fontWeight: 700, color: "#fff" }}>Conexão WhatsApp Nexus</span>
-                <button
-                  onClick={() => setShowReconnectModal(false)}
-                  style={{ background: "transparent", border: "none", color: "#888", cursor: "pointer" }}
-                >
-                  <X size={18} />
-                </button>
+      {/* ─── WhatsApp Reconnection Modal (ResponsiveSheet com backdrop close e safe-area) ─── */}
+      <ResponsiveSheet
+        open={showReconnectModal}
+        onClose={() => setShowReconnectModal(false)}
+        title="Conexão WhatsApp Nexus"
+        icon={<QrCode size={18} />}
+        desktopWidth={400}
+        layer="nested"
+        mobileVariant="sheet"
+      >
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", textAlign: "center" }}>
+          {stats?.status.connected ? (
+            <div style={{ padding: "16px 0" }}>
+              <CheckCircle2 size={48} color="hsl(152 65% 55%)" style={{ margin: "0 auto 12px" }} />
+              <div style={{ fontSize: 16, fontWeight: 700, color: "#fff" }}>WhatsApp Conectado!</div>
+              <div style={{ fontSize: 13, color: "#888", marginTop: 4 }}>
+                Número pareado: {formatPhoneDisplay(stats.status.phone || "")}
               </div>
-
-              {stats?.status.connected ? (
-                <div style={{ padding: "20px 0" }}>
-                  <CheckCircle2 size={48} color="hsl(152 65% 55%)" style={{ margin: "0 auto 12px" }} />
-                  <div style={{ fontSize: 16, fontWeight: 700, color: "#fff" }}>WhatsApp Conectado!</div>
-                  <div style={{ fontSize: 12, color: "#888", marginTop: 4 }}>
-                    Número pareado: {formatPhoneDisplay(stats.status.phone || "")}
-                  </div>
-                </div>
-              ) : stats?.status.qr ? (
-                <div style={{ padding: "10px 0" }}>
-                  <div style={{ padding: 12, background: "#fff", borderRadius: 12, display: "inline-block", boxShadow: "0 4px 20px rgba(0,0,0,0.5)" }}>
-                    <img src={stats.status.qr} alt="QR Code WhatsApp" style={{ width: 220, height: 220, display: "block" }} />
-                  </div>
-                  <p style={{ fontSize: 12, color: "#aaa", marginTop: 12 }}>
-                    Abra o WhatsApp no celular <ChevronRight size={12} style={{ display: "inline", verticalAlign: "middle" }} /> Aparelhos Conectados <ChevronRight size={12} style={{ display: "inline", verticalAlign: "middle" }} /> Conectar Aparelho e aponte para o código.
-                  </p>
-                </div>
-              ) : (
-                <div style={{ padding: "20px 0" }}>
-                  <Bot size={44} color="#c4a3ff" style={{ margin: "0 auto 12px" }} />
-                  <div style={{ fontSize: 14, fontWeight: 600, color: "#eee" }}>
-                    {stats?.status.paired
-                      ? "Reconectando sessão pareada..."
-                      : "WhatsApp está desconectado"}
-                  </div>
-                  <p style={{ fontSize: 12, color: "#888", marginTop: 4 }}>
-                    {stats?.status.paired
-                      ? "Seu aparelho já está pareado. O sistema está restabelecendo a conexão automaticamente."
-                      : "Clique no botão abaixo para gerar um novo QR Code de conexão."}
-                  </p>
-                  <button
-                    onClick={handleReconnectWhatsApp}
-                    disabled={isReconnecting}
-                    style={{
-                      marginTop: 14,
-                      padding: "9px 18px",
-                      borderRadius: 8,
-                      background: "linear-gradient(135deg, hsl(265 85% 62%), hsl(265 85% 52%))",
-                      border: "none",
-                      color: "#fff",
-                      fontSize: 12,
-                      fontWeight: 700,
-                      cursor: "pointer",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 6,
-                    }}
-                  >
-                    <RefreshCw size={14} className={isReconnecting || stats?.status.status === "connecting" ? "animate-spin" : ""} />
-                    {isReconnecting
-                      ? "Solicitando..."
-                      : stats?.status.paired
-                        ? "Reconectar Agora"
-                        : "Gerar QR Code Agora"}
-                  </button>
-                </div>
-              )}
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+            </div>
+          ) : stats?.status.qr ? (
+            <div style={{ padding: "8px 0" }}>
+              <div style={{ padding: 12, background: "#fff", borderRadius: 12, display: "inline-block", boxShadow: "0 4px 20px rgba(0,0,0,0.5)", maxWidth: "100%" }}>
+                <img src={stats.status.qr} alt="QR Code WhatsApp" style={{ width: 220, maxWidth: "100%", height: "auto", aspectRatio: "1 / 1", display: "block" }} />
+              </div>
+              <p style={{ fontSize: 12, color: "#aaa", marginTop: 12, lineHeight: 1.5 }}>
+                Abra o WhatsApp no celular <ChevronRight size={12} style={{ display: "inline", verticalAlign: "middle" }} /> Aparelhos Conectados <ChevronRight size={12} style={{ display: "inline", verticalAlign: "middle" }} /> Conectar Aparelho e aponte para o código.
+              </p>
+            </div>
+          ) : (
+            <div style={{ padding: "16px 0" }}>
+              <Bot size={44} color="#c4a3ff" style={{ margin: "0 auto 12px" }} />
+              <div style={{ fontSize: 15, fontWeight: 600, color: "#eee" }}>
+                {stats?.status.paired
+                  ? "Reconectando sessão pareada..."
+                  : "WhatsApp está desconectado"}
+              </div>
+              <p style={{ fontSize: 12, color: "#888", marginTop: 4, lineHeight: 1.5 }}>
+                {stats?.status.paired
+                  ? "Seu aparelho já está pareado. O sistema está restabelecendo a conexão automaticamente."
+                  : "Toque no botão abaixo para gerar um novo QR Code de conexão."}
+              </p>
+              <button
+                type="button"
+                onClick={handleReconnectWhatsApp}
+                disabled={isReconnecting}
+                style={{
+                  marginTop: 14,
+                  padding: "10px 20px",
+                  minHeight: 44,
+                  borderRadius: 10,
+                  background: "linear-gradient(135deg, hsl(265 85% 62%), hsl(265 85% 52%))",
+                  border: "none",
+                  color: "#fff",
+                  fontSize: 13,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                }}
+              >
+                <RefreshCw size={15} className={isReconnecting || stats?.status.status === "connecting" ? "animate-spin" : ""} />
+                {isReconnecting
+                  ? "Solicitando..."
+                  : stats?.status.paired
+                    ? "Reconectar Agora"
+                    : "Gerar QR Code Agora"}
+              </button>
+            </div>
+          )}
+        </div>
+      </ResponsiveSheet>
 
       {/* ─── Lightbox Modal para Visualização de Imagens ─── */}
       <AnimatePresence>
@@ -4630,14 +4746,15 @@ export function MonitoramentoPage({
             style={{
               position: "fixed",
               inset: 0,
-              background: "rgba(0,0,0,0.88)",
+              background: "rgba(0,0,0,0.92)",
               backdropFilter: "blur(8px)",
+              WebkitBackdropFilter: "blur(8px)",
               display: "flex",
               flexDirection: "column",
               alignItems: "center",
               justifyContent: "center",
-              zIndex: 10040,
-              padding: 24,
+              zIndex: 10350,
+              padding: "calc(env(safe-area-inset-top, 0px) + 16px) 16px calc(env(safe-area-inset-bottom, 0px) + 16px)",
             }}
           >
             <motion.div
@@ -4646,8 +4763,8 @@ export function MonitoramentoPage({
               exit={{ scale: 0.9, opacity: 0 }}
               onClick={(e) => e.stopPropagation()}
               style={{
-                maxWidth: "90vw",
-                maxHeight: "85vh",
+                maxWidth: "94vw",
+                maxHeight: "88dvh",
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "center",
@@ -4659,26 +4776,30 @@ export function MonitoramentoPage({
                   href={lightboxImage.src}
                   download="imagem-whatsapp.jpg"
                   style={{
+                    minHeight: 42,
                     padding: "8px 14px",
-                    borderRadius: 8,
-                    background: "rgba(255,255,255,0.15)",
+                    borderRadius: 10,
+                    background: "rgba(255,255,255,0.16)",
                     color: "#fff",
                     textDecoration: "none",
-                    fontSize: 12,
+                    fontSize: 13,
                     fontWeight: 600,
                     display: "inline-flex",
                     alignItems: "center",
                     gap: 6,
                   }}
                 >
-                  <Download size={15} /> Baixar
+                  <Download size={16} /> Baixar
                 </a>
                 <button
+                  type="button"
+                  aria-label="Fechar imagem"
                   onClick={() => setLightboxImage(null)}
                   style={{
-                    padding: "8px 12px",
-                    borderRadius: 8,
-                    background: "rgba(255,255,255,0.15)",
+                    width: 42,
+                    height: 42,
+                    borderRadius: 10,
+                    background: "rgba(255,255,255,0.16)",
                     border: "none",
                     color: "#fff",
                     cursor: "pointer",
@@ -4687,7 +4808,7 @@ export function MonitoramentoPage({
                     justifyContent: "center",
                   }}
                 >
-                  <X size={18} />
+                  <X size={20} />
                 </button>
               </div>
 
@@ -4696,7 +4817,7 @@ export function MonitoramentoPage({
                 alt="Visualização"
                 style={{
                   maxWidth: "100%",
-                  maxHeight: "75vh",
+                  maxHeight: "74dvh",
                   borderRadius: 12,
                   boxShadow: "0 25px 60px rgba(0,0,0,0.9)",
                   objectFit: "contain",
@@ -4712,8 +4833,9 @@ export function MonitoramentoPage({
                     background: "rgba(0,0,0,0.6)",
                     color: "#eee",
                     fontSize: 13,
-                    maxWidth: "80%",
+                    maxWidth: "90%",
                     textAlign: "center",
+                    wordBreak: "break-word",
                   }}
                 >
                   {lightboxImage.caption}
@@ -4724,221 +4846,86 @@ export function MonitoramentoPage({
         )}
       </AnimatePresence>
 
-      {/* ─── Modal Guia iPhone Web Push ─── */}
-      <AnimatePresence>
-        {showIosPushModal && (
+      {/* ─── Modal Guia iPhone Web Push (ResponsiveSheet) ─── */}
+      <ResponsiveSheet
+        open={showIosPushModal}
+        onClose={() => setShowIosPushModal(false)}
+        title="Notificações no iPhone"
+        subtitle="Requisito da Apple para Web Push nativo no iOS 16.4+"
+        icon={<BellRing size={18} />}
+        desktopWidth={480}
+        layer="nested"
+        mobileVariant="sheet"
+        footer={
+          <button
+            type="button"
+            onClick={() => setShowIosPushModal(false)}
+            style={{
+              width: isMobile ? "100%" : undefined,
+              minHeight: 44,
+              padding: "10px 20px",
+              borderRadius: 10,
+              background: "hsl(265 85% 62%)",
+              border: "none",
+              color: "#fff",
+              fontSize: 13,
+              fontWeight: 700,
+              cursor: "pointer",
+            }}
+          >
+            Entendi
+          </button>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div style={{ fontSize: 13, color: "#ccc", lineHeight: 1.6 }}>
+            A Apple só permite que aplicativos web enviem notificações push reais (que tocam e vibram com tela bloqueada) quando adicionados à Tela de Início.
+          </div>
+
           <div
             style={{
-              position: "fixed",
-              inset: 0,
-              zIndex: 10050,
-              background: "rgba(0, 0, 0, 0.75)",
-              backdropFilter: "blur(6px)",
               display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              padding: 20,
+              flexDirection: "column",
+              gap: 12,
+              background: "#101014",
+              border: "1px solid #22222a",
+              borderRadius: 12,
+              padding: 16,
             }}
-            onClick={() => setShowIosPushModal(false)}
           >
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95, y: 15 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 15 }}
-              onClick={(e) => e.stopPropagation()}
-              style={{
-                width: "100%",
-                maxWidth: 480,
-                background: "#16161b",
-                border: "1px solid #2e2e38",
-                borderRadius: 16,
-                padding: 24,
-                boxShadow: "0 25px 50px -12px rgba(0, 0, 0, 0.7)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 16,
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <div
-                    style={{
-                      width: 36,
-                      height: 36,
-                      borderRadius: 10,
-                      background: "hsl(265 85% 62% / 0.2)",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      color: "hsl(265 85% 65%)",
-                    }}
-                  >
-                    <BellRing size={20} />
-                  </div>
-                  <div>
-                    <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#fff" }}>
-                      Notificações no iPhone
-                    </h3>
-                    <p style={{ margin: 0, fontSize: 12, color: "#888" }}>
-                      Requisito da Apple para Web Push nativo no iOS 16.4+
-                    </p>
-                  </div>
-                </div>
-                <button
-                  onClick={() => setShowIosPushModal(false)}
+            {[
+              { step: 1, title: "Abra no Safari", desc: <>Certifique-se de estar acessando pelo navegador <strong>Safari</strong> do iPhone.</>, bg: "hsl(265 85% 62%)" },
+              { step: 2, title: "Toque em Compartilhar", desc: <>Na barra inferior do Safari, toque no ícone de <strong>Compartilhar</strong> (quadrado com seta para cima).</>, bg: "hsl(265 85% 62%)" },
+              { step: 3, title: "Adicionar à Tela de Início", desc: <>Role a lista e toque em <strong>&quot;Adicionar à Tela de Início&quot;</strong>.</>, bg: "hsl(265 85% 62%)" },
+              { step: 4, title: "Abra o App e Ative", desc: <>Abra o Teltech pelo ícone criado na tela inicial e toque em <strong>&quot;Ativar Push Celular&quot;</strong>.</>, bg: "hsl(152 65% 45%)" },
+            ].map((s) => (
+              <div key={s.step} style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
+                <span
                   style={{
-                    background: "none",
-                    border: "none",
-                    color: "#888",
-                    cursor: "pointer",
-                    padding: 4,
-                  }}
-                >
-                  <X size={18} />
-                </button>
-              </div>
-
-              <div style={{ fontSize: 13, color: "#ccc", lineHeight: 1.6 }}>
-                A Apple só permite que aplicativos web enviem notificações push reais (que tocam e vibram com tela bloqueada) quando adicionados à Tela de Início.
-              </div>
-
-              <div
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 12,
-                  background: "#101014",
-                  border: "1px solid #22222a",
-                  borderRadius: 12,
-                  padding: 16,
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
-                  <span
-                    style={{
-                      width: 22,
-                      height: 22,
-                      borderRadius: 11,
-                      background: "hsl(265 85% 62%)",
-                      color: "#fff",
-                      fontSize: 12,
-                      fontWeight: 700,
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      flexShrink: 0,
-                    }}
-                  >
-                    1
-                  </span>
-                  <div>
-                    <div style={{ fontWeight: 600, color: "#fff", fontSize: 13 }}>Abra no Safari</div>
-                    <div style={{ fontSize: 12, color: "#999" }}>
-                      Certifique-se de estar acessando pelo navegador <strong>Safari</strong> do iPhone.
-                    </div>
-                  </div>
-                </div>
-
-                <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
-                  <span
-                    style={{
-                      width: 22,
-                      height: 22,
-                      borderRadius: 11,
-                      background: "hsl(265 85% 62%)",
-                      color: "#fff",
-                      fontSize: 12,
-                      fontWeight: 700,
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      flexShrink: 0,
-                    }}
-                  >
-                    2
-                  </span>
-                  <div>
-                    <div style={{ fontWeight: 600, color: "#fff", fontSize: 13 }}>Toque em Compartilhar</div>
-                    <div style={{ fontSize: 12, color: "#999" }}>
-                      Na barra inferior do Safari, toque no ícone de <strong>Compartilhar</strong> (quadrado com seta para cima).
-                    </div>
-                  </div>
-                </div>
-
-                <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
-                  <span
-                    style={{
-                      width: 22,
-                      height: 22,
-                      borderRadius: 11,
-                      background: "hsl(265 85% 62%)",
-                      color: "#fff",
-                      fontSize: 12,
-                      fontWeight: 700,
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      flexShrink: 0,
-                    }}
-                  >
-                    3
-                  </span>
-                  <div>
-                    <div style={{ fontWeight: 600, color: "#fff", fontSize: 13 }}>Adicionar à Tela de Início</div>
-                    <div style={{ fontSize: 12, color: "#999" }}>
-                      Role a lista e toque em <strong>"Adicionar à Tela de Início"</strong>.
-                    </div>
-                  </div>
-                </div>
-
-                <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
-                  <span
-                    style={{
-                      width: 22,
-                      height: 22,
-                      borderRadius: 11,
-                      background: "hsl(152 65% 45%)",
-                      color: "#fff",
-                      fontSize: 12,
-                      fontWeight: 700,
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      flexShrink: 0,
-                    }}
-                  >
-                    4
-                  </span>
-                  <div>
-                    <div style={{ fontWeight: 600, color: "#fff", fontSize: 13 }}>Abra o App e Ative</div>
-                    <div style={{ fontSize: 12, color: "#999" }}>
-                      Abra o Teltech pelo ícone criado na tela inicial e toque em <strong>"Ativar Push Celular"</strong>.
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                <button
-                  onClick={() => setShowIosPushModal(false)}
-                  style={{
-                    padding: "8px 18px",
-                    borderRadius: 10,
-                    background: "hsl(265 85% 62%)",
-                    border: "none",
+                    width: 24,
+                    height: 24,
+                    borderRadius: 12,
+                    background: s.bg,
                     color: "#fff",
-                    fontSize: 13,
-                    fontWeight: 600,
-                    cursor: "pointer",
+                    fontSize: 12,
+                    fontWeight: 700,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexShrink: 0,
                   }}
                 >
-                  Entendi
-                </button>
+                  {s.step}
+                </span>
+                <div>
+                  <div style={{ fontWeight: 600, color: "#fff", fontSize: 13 }}>{s.title}</div>
+                  <div style={{ fontSize: 12, color: "#999", lineHeight: 1.45 }}>{s.desc}</div>
+                </div>
               </div>
-            </motion.div>
+            ))}
           </div>
-        )}
-      </AnimatePresence>
+        </div>
+      </ResponsiveSheet>
     </div>
   );
 }

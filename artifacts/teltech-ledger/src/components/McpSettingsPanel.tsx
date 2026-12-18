@@ -19,6 +19,9 @@ import { toast } from "sonner";
 import { API } from "../lib/api";
 import { confirmDialog } from "./finance-ui";
 import { McpApiLibraryPanel } from "./McpApiLibraryPanel";
+import { MotionButton, MotionCollapse, SlidingTabs, TabTransition } from "./motion";
+import { ListItemSkeleton } from "./skeletons";
+import { useIsMobile } from "../hooks/use-mobile";
 
 interface McpWorkspaceMember {
   id: string;
@@ -212,6 +215,7 @@ const MODULE_OPTIONS = [
 ];
 
 export function McpSettingsPanel() {
+  const isMobile = useIsMobile();
   const [activeTab, setActiveTab] = useState<"keys" | "audit" | "docs">("keys");
   const [keys, setKeys] = useState<McpApiKeyRow[]>([]);
   const [members, setMembers] = useState<McpWorkspaceMember[]>([]);
@@ -400,11 +404,12 @@ export function McpSettingsPanel() {
         background: "linear-gradient(135deg, rgba(28,28,34,0.94), rgba(18,18,23,0.94))",
         border: "1px solid hsl(240 4% 20%)",
         borderRadius: 14,
-        padding: 24,
+        padding: isMobile ? 16 : 24,
         display: "flex",
         flexDirection: "column",
         gap: 20,
         boxShadow: "0 10px 40px -10px rgba(0,0,0,0.55)",
+        minWidth: 0,
       }}
     >
       {/* Header */}
@@ -450,70 +455,31 @@ export function McpSettingsPanel() {
           </div>
         </div>
 
-        {/* Tab switcher */}
-        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+        {/* Tab switcher — SlidingTabs estilo iOS */}
+        <div style={{ display: "flex", gap: 6, alignItems: "center", maxWidth: "100%", minWidth: 0 }}>
+          <div className="no-scrollbar" style={{ overflowX: "auto", WebkitOverflowScrolling: "touch", maxWidth: "100%", minWidth: 0 }}>
+            <SlidingTabs
+              layoutId="mcp-settings-tabs"
+              variant="pill"
+              size="sm"
+              value={activeTab}
+              onChange={(next) => setActiveTab(next)}
+              items={[
+                { id: "keys", label: "Chaves & Escopos", icon: <KeyRound size={13} /> },
+                { id: "audit", label: "Auditoria da Muse", icon: <Activity size={13} /> },
+                { id: "docs", label: "Biblioteca API & Payloads", icon: <BookOpen size={13} /> },
+              ]}
+            />
+          </div>
           <button
             type="button"
-            onClick={() => setActiveTab("keys")}
-            style={{
-              padding: "7px 12px",
-              borderRadius: 8,
-              background: activeTab === "keys" ? "hsl(265 85% 62% / 0.2)" : "rgba(255,255,255,0.04)",
-              border: `1px solid ${activeTab === "keys" ? "hsl(265 85% 62% / 0.5)" : "hsl(240 4% 20%)"}`,
-              color: activeTab === "keys" ? "#e9d5ff" : "#a1a1aa",
-              fontSize: 12,
-              fontWeight: 600,
-              cursor: "pointer",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-            }}
-          >
-            <KeyRound size={13} /> Chaves & Escopos
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab("audit")}
-            style={{
-              padding: "7px 12px",
-              borderRadius: 8,
-              background: activeTab === "audit" ? "hsl(265 85% 62% / 0.2)" : "rgba(255,255,255,0.04)",
-              border: `1px solid ${activeTab === "audit" ? "hsl(265 85% 62% / 0.5)" : "hsl(240 4% 20%)"}`,
-              color: activeTab === "audit" ? "#e9d5ff" : "#a1a1aa",
-              fontSize: 12,
-              fontWeight: 600,
-              cursor: "pointer",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-            }}
-          >
-            <Activity size={13} /> Auditoria da Muse
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab("docs")}
-            style={{
-              padding: "7px 12px",
-              borderRadius: 8,
-              background: activeTab === "docs" ? "hsl(265 85% 62% / 0.2)" : "rgba(255,255,255,0.04)",
-              border: `1px solid ${activeTab === "docs" ? "hsl(265 85% 62% / 0.5)" : "hsl(240 4% 20%)"}`,
-              color: activeTab === "docs" ? "#e9d5ff" : "#a1a1aa",
-              fontSize: 12,
-              fontWeight: 600,
-              cursor: "pointer",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-            }}
-          >
-            <BookOpen size={13} /> Biblioteca API & Payloads
-          </button>
-          <button
-            type="button"
+            aria-label="Atualizar dados MCP"
+            className="btn-tactile"
             onClick={() => (activeTab === "keys" ? void loadKeys() : void loadAudit())}
             style={{
-              padding: "7px 10px",
+              width: isMobile ? 40 : 34,
+              height: isMobile ? 40 : 34,
+              flexShrink: 0,
               borderRadius: 8,
               background: "rgba(255,255,255,0.05)",
               border: "1px solid hsl(240 4% 20%)",
@@ -522,10 +488,10 @@ export function McpSettingsPanel() {
               cursor: "pointer",
               display: "inline-flex",
               alignItems: "center",
-              gap: 6,
+              justifyContent: "center",
             }}
           >
-            <RefreshCw size={13} />
+            <RefreshCw size={14} className={loading || auditLoading ? "animate-spin" : ""} />
           </button>
         </div>
       </div>
@@ -544,33 +510,35 @@ export function McpSettingsPanel() {
           flexWrap: "wrap",
         }}
       >
-        <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0, flex: "1 1 220px" }}>
           <span style={{ fontSize: 10, textTransform: "uppercase", fontWeight: 700, color: "hsl(240 5% 65%)" }}>
             Endpoint MCP Único (Streamable HTTP · filtro opcional ?modulos=financeiro,projetos,whatsapp)
           </span>
-          <code style={{ fontSize: 13, color: "hsl(265 85% 74%)", fontWeight: 600 }}>{mcpUrl}</code>
+          <code style={{ fontSize: 13, color: "hsl(265 85% 74%)", fontWeight: 600, wordBreak: "break-all" }}>{mcpUrl}</code>
         </div>
-        <button
+        <MotionButton
           type="button"
+          status={copiedUrl ? "success" : "idle"}
+          successLabel="Copiado"
           onClick={() => void copyText(mcpUrl, "url")}
           style={{
-            padding: "6px 12px",
-            borderRadius: 7,
+            padding: "8px 14px",
+            minHeight: isMobile ? 42 : undefined,
+            borderRadius: 8,
             background: "hsl(265 85% 62% / 0.15)",
             border: "1px solid hsl(265 85% 62% / 0.35)",
             color: "#e9d5ff",
             fontSize: 12,
             fontWeight: 600,
             cursor: "pointer",
-            display: "inline-flex",
-            alignItems: "center",
             gap: 6,
           }}
         >
-          {copiedUrl ? <Check size={13} /> : <Copy size={13} />} {copiedUrl ? "Copiado" : "Copiar URL"}
-        </button>
+          <Copy size={13} /> Copiar URL
+        </MotionButton>
       </div>
 
+      <TabTransition activeKey={activeTab}>
       {activeTab === "docs" ? (
         <McpApiLibraryPanel />
       ) : activeTab === "keys" ? (
@@ -655,7 +623,8 @@ export function McpSettingsPanel() {
                     type="button"
                     onClick={() => setSelectedScopes([...preset.scopes])}
                     style={{
-                      padding: "4px 10px",
+                      padding: isMobile ? "7px 11px" : "4px 10px",
+                      minHeight: isMobile ? 36 : undefined,
                       borderRadius: 16,
                       fontSize: 11,
                       fontWeight: 600,
@@ -671,8 +640,8 @@ export function McpSettingsPanel() {
               </div>
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 12 }}>
-              <div>
+            <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "2fr 1fr", gap: 12 }}>
+              <div style={{ minWidth: 0 }}>
                 <label style={{ display: "block", fontSize: 11, color: "hsl(240 5% 65%)", marginBottom: 4 }}>Nome da chave</label>
                 <input
                   type="text"
@@ -686,40 +655,42 @@ export function McpSettingsPanel() {
                     borderRadius: 8,
                     padding: "9px 11px",
                     color: "#fff",
-                    fontSize: 13,
+                    fontSize: isMobile ? 16 : 13,
                     boxSizing: "border-box",
                   }}
                 />
               </div>
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <label style={{ display: "block", fontSize: 11, color: "hsl(240 5% 65%)", marginBottom: 4 }}>
                   Usuário dono da chave (ator na auditoria)
                 </label>
-                <select
-                  value={ownerUserId}
-                  onChange={(e) => {
-                    const uid = e.target.value;
-                    setOwnerUserId(uid);
-                    const picked = members.find((m) => m.id === uid);
-                    if (picked) setName(`Muse — ${picked.name}`);
-                  }}
-                  style={{
-                    width: "100%",
-                    background: "#111113",
-                    border: "1px solid hsl(240 4% 20%)",
-                    borderRadius: 8,
-                    padding: "9px 11px",
-                    color: "#fff",
-                    fontSize: 13,
-                    boxSizing: "border-box",
-                  }}
-                >
-                  {members.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name} ({m.role.toUpperCase()})
-                    </option>
-                  ))}
-                </select>
+                <div className="ios-select-wrap">
+                  <select
+                    value={ownerUserId}
+                    onChange={(e) => {
+                      const uid = e.target.value;
+                      setOwnerUserId(uid);
+                      const picked = members.find((m) => m.id === uid);
+                      if (picked) setName(`Muse — ${picked.name}`);
+                    }}
+                    style={{
+                      width: "100%",
+                      background: "#111113",
+                      border: "1px solid hsl(240 4% 20%)",
+                      borderRadius: 8,
+                      padding: "9px 32px 9px 11px",
+                      color: "#fff",
+                      fontSize: isMobile ? 16 : 13,
+                      boxSizing: "border-box",
+                    }}
+                  >
+                    {members.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name} ({m.role.toUpperCase()})
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             </div>
 
@@ -734,7 +705,7 @@ export function McpSettingsPanel() {
                   <div style={{ fontSize: 11, fontWeight: 700, color: "hsl(240 5% 70%)", textTransform: "uppercase", letterSpacing: 0.4 }}>
                     {groupName}
                   </div>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 8 }}>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(240px, 100%), 1fr))", gap: 8 }}>
                     {entries.map(([scopeKey, meta]) => {
                       const checked = selectedScopes.includes(scopeKey);
                       const count = toolsByScope[scopeKey];
@@ -779,9 +750,10 @@ export function McpSettingsPanel() {
               <span style={{ fontSize: 11, color: "hsl(240 5% 58%)" }}>
                 Travas vermelhas permanentes no MCP: <code>reset-all</code>, chaves MCP e troca de senha de terceiros.
               </span>
-              <button
+              <MotionButton
                 type="submit"
-                disabled={creating}
+                status={creating ? "loading" : "idle"}
+                loadingLabel="Gerando..."
                 style={{
                   padding: "9px 18px",
                   borderRadius: 8,
@@ -791,14 +763,12 @@ export function McpSettingsPanel() {
                   fontSize: 13,
                   fontWeight: 700,
                   cursor: creating ? "not-allowed" : "pointer",
-                  display: "inline-flex",
-                  alignItems: "center",
                   gap: 6,
                   boxShadow: "0 0 24px hsl(265 85% 62% / 0.35)",
                 }}
               >
-                <Plus size={15} /> {creating ? "Gerando..." : "Gerar Chave MCP"}
-              </button>
+                <Plus size={15} /> Gerar Chave MCP
+              </MotionButton>
             </div>
           </form>
 
@@ -808,7 +778,7 @@ export function McpSettingsPanel() {
               <AlertTriangle size={15} /> {error}
             </div>
           ) : loading ? (
-            <div style={{ fontSize: 13, color: "hsl(240 5% 65%)" }}>Carregando chaves MCP...</div>
+            <ListItemSkeleton rows={3} compact />
           ) : keys.length === 0 ? (
             <div style={{ fontSize: 13, color: "hsl(240 5% 65%)", padding: 14, borderRadius: 10, border: "1px dashed hsl(240 4% 20%)", textAlign: "center" }}>
               Nenhuma chave MCP criada ainda. Escolha um preset acima (ex.: <strong>Somente Leitura Total</strong> ou <strong>Super Muse</strong>) e clique em <strong>Gerar Chave MCP</strong>.
@@ -912,7 +882,8 @@ export function McpSettingsPanel() {
                             onClick={() => void handleToggleKeyScope(k, sc)}
                             title={has ? "Clique para remover este escopo" : "Clique para liberar este escopo"}
                             style={{
-                              padding: "3px 9px",
+                              padding: isMobile ? "7px 11px" : "3px 9px",
+                              minHeight: isMobile ? 36 : undefined,
                               borderRadius: 20,
                               fontSize: 11,
                               fontWeight: 600,
@@ -938,67 +909,76 @@ export function McpSettingsPanel() {
         /* Audit Log Tab */
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-            <select
-              value={auditModule}
-              onChange={(e) => setAuditModule(e.target.value)}
-              style={{
-                background: "#111113",
-                border: "1px solid hsl(240 4% 20%)",
-                borderRadius: 8,
-                padding: "7px 10px",
-                color: "#fafafa",
-                fontSize: 12,
-              }}
-            >
-              {MODULE_OPTIONS.map((m) => (
-                <option key={m} value={m}>
-                  Módulo: {m}
-                </option>
-              ))}
-            </select>
-            <select
-              value={auditStatus}
-              onChange={(e) => setAuditStatus(e.target.value)}
-              style={{
-                background: "#111113",
-                border: "1px solid hsl(240 4% 20%)",
-                borderRadius: 8,
-                padding: "7px 10px",
-                color: "#fafafa",
-                fontSize: 12,
-              }}
-            >
-              <option value="todos">Status: todos</option>
-              <option value="ok">OK</option>
-              <option value="denied">Negado</option>
-              <option value="error">Erro</option>
-            </select>
-            <select
-              value={auditActor}
-              onChange={(e) => setAuditActor(e.target.value)}
-              style={{
-                background: "#111113",
-                border: "1px solid hsl(240 4% 20%)",
-                borderRadius: 8,
-                padding: "7px 10px",
-                color: "#fafafa",
-                fontSize: 12,
-              }}
-            >
-              <option value="todos">Ator: todos</option>
-              {members.map((m) => (
-                <option key={m.id} value={m.name}>
-                  {m.name} ({m.role.toUpperCase()})
-                </option>
-              ))}
-            </select>
-            <span style={{ fontSize: 11, color: "hsl(240 5% 65%)", marginLeft: "auto" }}>
+            <div className="ios-select-wrap" style={{ flex: isMobile ? "1 1 100%" : undefined }}>
+              <select
+                value={auditModule}
+                onChange={(e) => setAuditModule(e.target.value)}
+                style={{
+                  width: isMobile ? "100%" : undefined,
+                  background: "#111113",
+                  border: "1px solid hsl(240 4% 20%)",
+                  borderRadius: 8,
+                  padding: "8px 30px 8px 10px",
+                  color: "#fafafa",
+                  fontSize: isMobile ? 16 : 12,
+                }}
+              >
+                {MODULE_OPTIONS.map((m) => (
+                  <option key={m} value={m}>
+                    Módulo: {m}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="ios-select-wrap" style={{ flex: isMobile ? "1 1 140px" : undefined }}>
+              <select
+                value={auditStatus}
+                onChange={(e) => setAuditStatus(e.target.value)}
+                style={{
+                  width: isMobile ? "100%" : undefined,
+                  background: "#111113",
+                  border: "1px solid hsl(240 4% 20%)",
+                  borderRadius: 8,
+                  padding: "8px 30px 8px 10px",
+                  color: "#fafafa",
+                  fontSize: isMobile ? 16 : 12,
+                }}
+              >
+                <option value="todos">Status: todos</option>
+                <option value="ok">OK</option>
+                <option value="denied">Negado</option>
+                <option value="error">Erro</option>
+              </select>
+            </div>
+            <div className="ios-select-wrap" style={{ flex: isMobile ? "1 1 140px" : undefined }}>
+              <select
+                value={auditActor}
+                onChange={(e) => setAuditActor(e.target.value)}
+                style={{
+                  width: isMobile ? "100%" : undefined,
+                  background: "#111113",
+                  border: "1px solid hsl(240 4% 20%)",
+                  borderRadius: 8,
+                  padding: "8px 30px 8px 10px",
+                  color: "#fafafa",
+                  fontSize: isMobile ? 16 : 12,
+                }}
+              >
+                <option value="todos">Ator: todos</option>
+                {members.map((m) => (
+                  <option key={m.id} value={m.name}>
+                    {m.name} ({m.role.toUpperCase()})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <span style={{ fontSize: 11, color: "hsl(240 5% 65%)", marginLeft: isMobile ? 0 : "auto" }}>
               Exibindo {auditRows.length} registros recentes (parâmetros sensíveis mascarados)
             </span>
           </div>
 
           {auditLoading ? (
-            <div style={{ fontSize: 13, color: "hsl(240 5% 65%)", padding: 14 }}>Carregando auditoria da Muse...</div>
+            <ListItemSkeleton rows={4} compact />
           ) : auditRows.length === 0 ? (
             <div style={{ fontSize: 13, color: "hsl(240 5% 65%)", padding: 20, borderRadius: 10, border: "1px dashed hsl(240 4% 20%)", textAlign: "center" }}>
               Nenhuma chamada MCP registrada ainda com os filtros selecionados.
@@ -1055,7 +1035,7 @@ export function McpSettingsPanel() {
                         {row.dry_run ? "DRY_RUN" : row.status.toUpperCase()}
                       </span>
                       <span style={{ fontSize: 11, fontWeight: 700, color: "hsl(265 85% 74%)" }}>{row.modulo}</span>
-                      <code style={{ fontSize: 12, color: "#fafafa", fontWeight: 600 }}>{row.ferramenta}</code>
+                      <code style={{ fontSize: 12, color: "#fafafa", fontWeight: 600, wordBreak: "break-all" }}>{row.ferramenta}</code>
                       <span style={{ fontSize: 11, color: "hsl(240 5% 65%)" }}>
                         {row.ator_exibicao || `${row.ator} (via Muse)`} · {row.duracao_ms}ms
                       </span>
@@ -1063,18 +1043,18 @@ export function McpSettingsPanel() {
                         {row.criado_em ?? ""}
                       </span>
                     </button>
-                    {isExpanded && (
-                      <div style={{ padding: "10px 14px", borderTop: "1px solid hsl(240 4% 18%)", fontSize: 11, color: "#d4d4d8", display: "flex", flexDirection: "column", gap: 8 }}>
-                        <div>
+                    <MotionCollapse open={isExpanded}>
+                      <div style={{ padding: "10px 14px", borderTop: "1px solid hsl(240 4% 18%)", fontSize: 11, color: "#d4d4d8", display: "flex", flexDirection: "column", gap: 8, minWidth: 0 }}>
+                        <div style={{ wordBreak: "break-word" }}>
                           <strong style={{ color: "hsl(240 5% 65%)" }}>Nível de risco:</strong> {row.nivel_risco}
-                          {row.idempotency_key && <> · <strong>idempotency_key:</strong> <code>{row.idempotency_key}</code></>}
+                          {row.idempotency_key && <> · <strong>idempotency_key:</strong> <code style={{ wordBreak: "break-all" }}>{row.idempotency_key}</code></>}
                           {row.codigo_erro && <> · <strong style={{ color: "hsl(0 75% 62%)" }}>erro:</strong> {row.codigo_erro}</>}
                         </div>
-                        <pre style={{ margin: 0, padding: 10, borderRadius: 7, background: "#09090b", overflowX: "auto", fontSize: 11 }}>
+                        <pre style={{ margin: 0, padding: 10, borderRadius: 7, background: "#09090b", overflowX: "auto", fontSize: 11, maxWidth: "100%" }}>
                           {JSON.stringify({ parametros: row.parametros, resumo_resultado: row.resumo_resultado }, null, 2)}
                         </pre>
                       </div>
-                    )}
+                    </MotionCollapse>
                   </div>
                 );
               })}
@@ -1082,6 +1062,7 @@ export function McpSettingsPanel() {
           )}
         </div>
       )}
+      </TabTransition>
     </div>
   );
 }

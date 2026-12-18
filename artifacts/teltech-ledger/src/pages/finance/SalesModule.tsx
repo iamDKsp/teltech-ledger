@@ -3,6 +3,8 @@ import { Plus, Trash2, Repeat2, Receipt, AlertTriangle, ChevronDown, Layers, Spa
 import { toast } from "sonner";
 import { API } from "../../lib/api";
 import { Drawer, Select, Checkbox, DateInput, drawerBtn, confirmDialog } from "../../components/finance-ui";
+import { ModalDetailSkeleton } from "../../components/skeletons";
+import { useViewport } from "../../hooks/use-mobile";
 
 // ─── Tipos ────────────────────────────────────────────────────────────────────
 
@@ -201,6 +203,7 @@ export function SalesWizardModal({
   onClose: () => void;
   onSaved: () => void;
 }) {
+  const { isMobile } = useViewport();
   const activeClients = useMemo(() => clients.filter((c) => c.status !== "inactive"), [clients]);
 
   const [clientId, setClientId] = useState(initialClientId && activeClients.some((c) => c.id === initialClientId) ? initialClientId : "");
@@ -491,23 +494,51 @@ export function SalesWizardModal({
           </div>
 
           {entryMode === "installments" ? (
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 12 }}>
+            <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "repeat(auto-fit, minmax(150px, 1fr))", gap: 12 }}>
               <div>
                 <label style={labelStyle}>Valor total (R$) *</label>
                 <input type="text" inputMode="decimal" placeholder="0,00" value={entryTotal} onChange={(e) => setEntryTotal(e.target.value)} style={inputStyle} />
               </div>
               <div>
                 <label style={labelStyle}>Nº de parcelas</label>
-                <input type="number" min={1} max={60} value={entryCount} onChange={(e) => setEntryCount(e.target.value)} style={inputStyle} />
+                <input type="number" inputMode="numeric" min={1} max={60} value={entryCount} onChange={(e) => setEntryCount(e.target.value)} style={inputStyle} />
               </div>
               <div>
                 <label style={labelStyle}>1º vencimento *</label>
-                <DateInput  value={entryFirstDue} onChange={(e) => setEntryFirstDue(e.target.value)} style={inputStyle} />
+                <DateInput value={entryFirstDue} onChange={(e) => setEntryFirstDue(e.target.value)} style={inputStyle} />
               </div>
             </div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               {milestones.map((m, i) => (
+                isMobile ? (
+                  <div key={i} style={{ display: "flex", flexDirection: "column", gap: 8, padding: 10, borderRadius: 10, background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.06)" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <input type="text" value={m.label} placeholder={`Marco ${i + 1}`} onChange={(e) => setMilestones(milestones.map((x, j) => (j === i ? { ...x, label: e.target.value } : x)))} style={{ ...inputStyle, flex: 1, minWidth: 0 }} />
+                      <button
+                        type="button"
+                        className="ios-tap"
+                        disabled={milestones.length <= 1}
+                        onClick={() => setMilestones(milestones.filter((_, j) => j !== i))}
+                        aria-label="Remover marco"
+                        style={{ background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.2)", borderRadius: 8, color: milestones.length <= 1 ? "#555" : "#f87171", cursor: milestones.length <= 1 ? "not-allowed" : "pointer", width: 40, height: 40, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}
+                        title="Remover marco"
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                      <div>
+                        <label style={labelStyle}>Valor (R$)</label>
+                        <input type="text" inputMode="decimal" value={m.amount} placeholder="0,00" onChange={(e) => setMilestones(milestones.map((x, j) => (j === i ? { ...x, amount: e.target.value } : x)))} style={inputStyle} />
+                      </div>
+                      <div>
+                        <label style={labelStyle}>Vencimento</label>
+                        <DateInput value={m.dueDate} onChange={(e) => setMilestones(milestones.map((x, j) => (j === i ? { ...x, dueDate: e.target.value } : x)))} style={inputStyle} />
+                      </div>
+                    </div>
+                  </div>
+                ) : (
                 <div key={i} style={{ display: "grid", gridTemplateColumns: "minmax(0,1.3fr) minmax(0,1fr) minmax(0,1.1fr) auto", gap: 8, alignItems: "end" }}>
                   <div>
                     {i === 0 && <label style={labelStyle}>Marco</label>}
@@ -519,7 +550,7 @@ export function SalesWizardModal({
                   </div>
                   <div>
                     {i === 0 && <label style={labelStyle}>Vencimento</label>}
-                    <DateInput  value={m.dueDate} onChange={(e) => setMilestones(milestones.map((x, j) => (j === i ? { ...x, dueDate: e.target.value } : x)))} style={inputStyle} />
+                    <DateInput value={m.dueDate} onChange={(e) => setMilestones(milestones.map((x, j) => (j === i ? { ...x, dueDate: e.target.value } : x)))} style={inputStyle} />
                   </div>
                   <button
                     type="button"
@@ -531,11 +562,13 @@ export function SalesWizardModal({
                     <Trash2 size={14} />
                   </button>
                 </div>
+                )
               ))}
               <button
                 type="button"
+                className="ios-tap"
                 onClick={() => setMilestones([...milestones, { label: "", amount: "", dueDate: "" }])}
-                style={{ alignSelf: "flex-start", display: "inline-flex", alignItems: "center", gap: 5, padding: "6px 10px", borderRadius: 8, background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.1)", color: "#ccc", fontSize: 12, cursor: "pointer" }}
+                style={{ alignSelf: "flex-start", minHeight: isMobile ? 40 : 32, display: "inline-flex", alignItems: "center", gap: 5, padding: "6px 12px", borderRadius: 8, background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.1)", color: "#ccc", fontSize: 12, cursor: "pointer" }}
               >
                 <Plus size={12} /> Adicionar marco
               </button>
@@ -601,11 +634,11 @@ export function SalesWizardModal({
                 {catalog.map((m) => {
                   const checked = m.id in selectedModules;
                   return (
-                    <div key={m.id} style={{ display: "grid", gridTemplateColumns: "1fr 130px", gap: 8, alignItems: "center", padding: "7px 10px", borderRadius: 8, background: checked ? "rgba(139,92,246,0.08)" : "rgba(255,255,255,0.03)", border: `1px solid ${checked ? "rgba(139,92,246,0.3)" : "rgba(255,255,255,0.06)"}` }}>
-                      <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 13, color: "#eee" }}>
-                        <Checkbox  checked={checked} onChange={() => toggleModule(m)} style={{ accentColor: "#8B5CF6" }} />
+                    <div key={m.id} style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 130px", gap: 8, alignItems: "center", padding: "8px 10px", borderRadius: 8, background: checked ? "rgba(139,92,246,0.08)" : "rgba(255,255,255,0.03)", border: `1px solid ${checked ? "rgba(139,92,246,0.3)" : "rgba(255,255,255,0.06)"}` }}>
+                      <label style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8, cursor: "pointer", fontSize: 13, color: "#eee", minHeight: 34 }}>
+                        <Checkbox checked={checked} onChange={() => toggleModule(m)} style={{ accentColor: "#8B5CF6" }} />
                         <span>{m.name}</span>
-                        <span style={{ fontSize: 11, color: "#666" }}>tabela {brl(m.defaultPrice)}</span>
+                        <span className="tabular-nums" style={{ fontSize: 11, color: "#777" }}>tabela {brl(m.defaultPrice)}</span>
                       </label>
                       <input
                         type="text"
@@ -614,7 +647,7 @@ export function SalesWizardModal({
                         value={checked ? selectedModules[m.id] : ""}
                         placeholder="—"
                         onChange={(e) => setSelectedModules({ ...selectedModules, [m.id]: e.target.value })}
-                        style={{ ...inputStyle, padding: "6px 8px", opacity: checked ? 1 : 0.4 }}
+                        style={{ ...inputStyle, padding: "8px 10px", opacity: checked ? 1 : 0.4 }}
                       />
                     </div>
                   );
@@ -715,7 +748,7 @@ export function SalesWizardModal({
 
 // ─── Catálogo de módulos SaaS ─────────────────────────────────────────────────
 
-function ModuleRow({ module, onSaved }: { module: SaasModule; onSaved: () => void }) {
+function ModuleRow({ module, onSaved, isMobile }: { module: SaasModule; onSaved: () => void; isMobile: boolean }) {
   const [name, setName] = useState(module.name);
   const [price, setPrice] = useState(centsToInput(module.defaultPrice));
   const [busy, setBusy] = useState(false);
@@ -732,6 +765,37 @@ function ModuleRow({ module, onSaved }: { module: SaasModule; onSaved: () => voi
       setBusy(false);
     }
   };
+
+  if (isMobile) {
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: 10, borderRadius: 10, background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.07)", opacity: module.isActive ? 1 : 0.55 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 110px", gap: 8 }}>
+          <input type="text" value={name} onChange={(e) => setName(e.target.value)} style={inputStyle} />
+          <input type="text" inputMode="decimal" value={price} onChange={(e) => setPrice(e.target.value)} style={inputStyle} />
+        </div>
+        <div style={{ display: "flex", gap: 8 }}>
+          <button
+            type="button"
+            className="ios-tap"
+            disabled={!dirty || busy || !name.trim()}
+            onClick={() => save({ name: name.trim(), defaultPrice: parseMoney(price) })}
+            style={{ flex: 1, minHeight: 40, borderRadius: 8, background: dirty ? "rgba(139,92,246,0.22)" : "rgba(255,255,255,0.04)", border: "1px solid rgba(139,92,246,0.3)", color: dirty ? "#c4b5fd" : "#666", fontSize: 12, fontWeight: 700, cursor: dirty ? "pointer" : "default" }}
+          >
+            Salvar
+          </button>
+          <button
+            type="button"
+            className="ios-tap"
+            disabled={busy}
+            onClick={() => save({ isActive: !module.isActive })}
+            style={{ flex: 1, minHeight: 40, borderRadius: 8, background: "transparent", border: "1px solid rgba(255,255,255,0.12)", color: module.isActive ? "#bbb" : "#10B981", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
+          >
+            {module.isActive ? "Desativar" : "Reativar"}
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr) 110px auto auto", gap: 8, alignItems: "center", opacity: module.isActive ? 1 : 0.55 }}>
@@ -758,6 +822,7 @@ function ModuleRow({ module, onSaved }: { module: SaasModule; onSaved: () => voi
 }
 
 export function ModulesCatalogModal({ onClose, onChanged }: { onClose: () => void; onChanged: () => void }) {
+  const { isMobile } = useViewport();
   const [modules, setModules] = useState<SaasModule[]>([]);
   const [loading, setLoading] = useState(true);
   const [newName, setNewName] = useState("");
@@ -795,7 +860,7 @@ export function ModulesCatalogModal({ onClose, onChanged }: { onClose: () => voi
 
   return (
     <Drawer title="Módulos do SaaS" subtitle="Preço de tabela. O valor de cada cliente é definido na venda." icon={<Layers size={18} />} onClose={onClose} width={560}>
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 120px auto", gap: 8, alignItems: "end" }}>
+        <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 120px auto", gap: 8, alignItems: "end" }}>
           <div>
             <label style={labelStyle}>Novo módulo</label>
             <input type="text" placeholder="Ex: Financeiro, CRM, Agenda..." value={newName} onChange={(e) => setNewName(e.target.value)} style={inputStyle} />
@@ -804,18 +869,18 @@ export function ModulesCatalogModal({ onClose, onChanged }: { onClose: () => voi
             <label style={labelStyle}>Preço (R$)</label>
             <input type="text" inputMode="decimal" placeholder="0,00" value={newPrice} onChange={(e) => setNewPrice(e.target.value)} style={inputStyle} />
           </div>
-          <button type="button" onClick={handleAdd} disabled={adding || !newName.trim()} style={{ padding: "9px 14px", borderRadius: 8, background: "#8B5CF6", border: "none", color: "#fff", fontSize: 12, fontWeight: 700, cursor: "pointer", opacity: adding || !newName.trim() ? 0.55 : 1 }}>
+          <button type="button" className="ios-tap" onClick={handleAdd} disabled={adding || !newName.trim()} style={{ minHeight: isMobile ? 44 : 38, padding: "9px 14px", borderRadius: 8, background: "#8B5CF6", border: "none", color: "#fff", fontSize: 12.5, fontWeight: 700, cursor: "pointer", opacity: adding || !newName.trim() ? 0.55 : 1 }}>
             Adicionar
           </button>
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           {loading ? (
-            <span style={{ fontSize: 12, color: "#777" }}>Carregando...</span>
+            <ModalDetailSkeleton compact />
           ) : modules.length === 0 ? (
             <span style={{ fontSize: 12, color: "#777" }}>Nenhum módulo cadastrado ainda.</span>
           ) : (
-            modules.map((m) => <ModuleRow key={m.id} module={m} onSaved={() => { load(); onChanged(); }} />)
+            modules.map((m) => <ModuleRow key={m.id} module={m} isMobile={isMobile} onSaved={() => { load(); onChanged(); }} />)
           )}
         </div>
     </Drawer>
@@ -825,6 +890,7 @@ export function ModulesCatalogModal({ onClose, onChanged }: { onClose: () => voi
 // ─── Gerenciar uma venda (módulos, início da mensalidade, pausar/cancelar) ────
 
 function SubscriptionManager({ item, catalog, onChanged }: { item: SaleItemView; catalog: SaasModule[]; onChanged: () => void }) {
+  const { isMobile } = useViewport();
   const activeMods = item.modules.filter((m) => m.active && m.endDate === null);
   const [selected, setSelected] = useState<Record<string, string>>(() =>
     Object.fromEntries(activeMods.map((m) => [m.moduleId, centsToInput(m.price)])),
@@ -899,10 +965,9 @@ function SubscriptionManager({ item, catalog, onChanged }: { item: SaleItemView;
               {catalog.map((m) => {
                 const checked = m.id in selected;
                 return (
-                  <div key={m.id} style={{ display: "grid", gridTemplateColumns: "1fr 120px", gap: 8, alignItems: "center" }}>
-                    <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "#ddd", cursor: "pointer" }}>
+                  <div key={m.id} style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 120px", gap: 8, alignItems: "center" }}>
+                    <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "#ddd", cursor: "pointer", minHeight: 34 }}>
                       <Checkbox
-                        
                         checked={checked}
                         style={{ accentColor: "#8B5CF6" }}
                         onChange={() => {
@@ -914,7 +979,7 @@ function SubscriptionManager({ item, catalog, onChanged }: { item: SaleItemView;
                       />
                       {m.name}
                     </label>
-                    <input type="text" inputMode="decimal" disabled={!checked} value={checked ? selected[m.id] : ""} onChange={(e) => setSelected({ ...selected, [m.id]: e.target.value })} style={{ ...inputStyle, padding: "6px 8px", opacity: checked ? 1 : 0.4 }} />
+                    <input type="text" inputMode="decimal" disabled={!checked} value={checked ? selected[m.id] : ""} onChange={(e) => setSelected({ ...selected, [m.id]: e.target.value })} style={{ ...inputStyle, padding: "8px 10px", opacity: checked ? 1 : 0.4 }} />
                   </div>
                 );
               })}
@@ -1048,20 +1113,21 @@ export function ClientSalesSummary({
 
   return (
     <div style={{ border: "1px solid rgba(139,92,246,0.2)", borderRadius: 10, background: "rgba(139,92,246,0.04)" }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "8px 10px", gap: 8 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", padding: "8px 10px", gap: 8 }}>
         <button
           type="button"
+          className="ios-tap tabular-nums"
           onClick={() => setOpen(!open)}
           disabled={sales.length === 0}
-          style={{ display: "inline-flex", alignItems: "center", gap: 6, background: "transparent", border: "none", color: "#A78BFA", fontSize: 12, fontWeight: 700, cursor: sales.length ? "pointer" : "default", padding: 0 }}
+          style={{ display: "inline-flex", alignItems: "center", flexWrap: "wrap", gap: 6, background: "transparent", border: "none", color: "#A78BFA", fontSize: 12, fontWeight: 700, cursor: sales.length ? "pointer" : "default", minHeight: 36, padding: 0, textAlign: "left" }}
         >
-          {sales.length > 0 && <ChevronDown size={13} style={{ transform: open ? "rotate(0deg)" : "rotate(-90deg)", transition: "0.2s" }} />}
-          {sales.length === 0 ? "Sem contratos" : `Contratos (${live.length})`}
+          {sales.length > 0 && <ChevronDown size={13} style={{ transform: open ? "rotate(0deg)" : "rotate(-90deg)", transition: "0.2s", flexShrink: 0 }} />}
+          <span>{sales.length === 0 ? "Sem contratos" : `Contratos (${live.length})`}</span>
           {mrr > 0 && <span style={{ color: "#10B981", fontWeight: 800 }}>· {brl(mrr)}/mês</span>}
           {awaiting > 0 && <span style={{ color: "#F59E0B", fontWeight: 700 }}>· {awaiting} aguardando início</span>}
         </button>
-        <button type="button" onClick={onNewSale} style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "4px 9px", borderRadius: 7, background: "rgba(139,92,246,0.2)", border: "1px solid rgba(139,92,246,0.35)", color: "#A78BFA", fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
-          <Plus size={11} /> Venda
+        <button type="button" className="ios-tap" onClick={onNewSale} style={{ minHeight: 36, display: "inline-flex", alignItems: "center", gap: 4, padding: "6px 12px", borderRadius: 8, background: "rgba(139,92,246,0.2)", border: "1px solid rgba(139,92,246,0.35)", color: "#c4b5fd", fontSize: 12, fontWeight: 700, cursor: "pointer", flexShrink: 0 }}>
+          <Plus size={12} /> Venda
         </button>
       </div>
 

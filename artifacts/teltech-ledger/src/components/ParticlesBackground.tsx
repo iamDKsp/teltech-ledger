@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { prefersReducedMotion } from "../lib/motion";
 
 type Particle = {
   x: number;
@@ -67,25 +68,29 @@ export function ParticlesBackground({
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseleave", onLeave);
 
+    const reduced = prefersReducedMotion();
+
     const tick = () => {
       ctx.clearRect(0, 0, width, height);
       const ps = particlesRef.current;
       const mouse = mouseRef.current;
 
       for (const p of ps) {
-        p.x += p.vx;
-        p.y += p.vy;
-        if (p.x < 0 || p.x > width) p.vx *= -1;
-        if (p.y < 0 || p.y > height) p.vy *= -1;
+        if (!reduced) {
+          p.x += p.vx;
+          p.y += p.vy;
+          if (p.x < 0 || p.x > width) p.vx *= -1;
+          if (p.y < 0 || p.y > height) p.vy *= -1;
 
-        if (mouse) {
-          const dx = p.x - mouse.x;
-          const dy = p.y - mouse.y;
-          const d2 = dx * dx + dy * dy;
-          if (d2 < 14000) {
-            const f = (1 - d2 / 14000) * 0.6;
-            p.x += (dx / Math.sqrt(d2 || 1)) * f;
-            p.y += (dy / Math.sqrt(d2 || 1)) * f;
+          if (mouse) {
+            const dx = p.x - mouse.x;
+            const dy = p.y - mouse.y;
+            const d2 = dx * dx + dy * dy;
+            if (d2 < 14000) {
+              const f = (1 - d2 / 14000) * 0.6;
+              p.x += (dx / Math.sqrt(d2 || 1)) * f;
+              p.y += (dy / Math.sqrt(d2 || 1)) * f;
+            }
           }
         }
 
@@ -115,7 +120,9 @@ export function ParticlesBackground({
         }
       }
 
-      rafRef.current = requestAnimationFrame(tick);
+      if (!reduced) {
+        rafRef.current = requestAnimationFrame(tick);
+      }
     };
     rafRef.current = requestAnimationFrame(tick);
 

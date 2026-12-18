@@ -26,11 +26,12 @@
 .fui-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.62);
-  backdrop-filter: blur(3px);
-  animation: fui-fade-in 180ms ease-out both;
+  background: rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  animation: fui-fade-in 180ms cubic-bezier(0.32, 0.72, 0, 1) both;
 }
-.fui-overlay[data-closing="true"] { animation: fui-fade-out 180ms ease-in both; }
+.fui-overlay[data-closing="true"] { animation: fui-fade-out 160ms cubic-bezier(0.32, 0, 0.67, 0) both; }
 
 .fui-drawer {
   position: fixed;
@@ -43,10 +44,11 @@
   background: linear-gradient(180deg, var(--fui-bg), var(--fui-bg-2));
   border-right: 1px solid var(--fui-border);
   box-shadow: 24px 0 60px -20px rgba(0, 0, 0, 0.7);
-  animation: fui-slide-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: fui-slide-in 280ms cubic-bezier(0.32, 0.72, 0, 1) both;
   color: var(--fui-text);
+  will-change: transform;
 }
-.fui-drawer[data-closing="true"] { animation: fui-slide-out 180ms ease-in both; }
+.fui-drawer[data-closing="true"] { animation: fui-slide-out 200ms cubic-bezier(0.32, 0.72, 0, 1) both; }
 
 .fui-drawer-header {
   flex-shrink: 0;
@@ -62,6 +64,8 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
   padding: 18px 20px 24px;
   display: flex;
   flex-direction: column;
@@ -92,21 +96,64 @@
   border: 1px solid transparent;
   color: #888;
   cursor: pointer;
-  transition: background 120ms, color 120ms;
+  transition: background 120ms, color 120ms, transform 120ms cubic-bezier(0.32, 0.72, 0, 1);
 }
 .fui-close:hover { background: rgba(255, 255, 255, 0.08); color: #fff; }
+.fui-close:active { transform: scale(0.92); }
 
-@media (max-width: 640px) {
-  .fui-drawer-header { padding: 14px 14px 12px; }
-  .fui-drawer-body { padding: 14px 14px 20px; }
-  .fui-drawer-footer { padding: 10px 14px; }
+@media (max-width: 768px), (pointer: coarse) {
+  .fui-drawer-header {
+    padding: calc(14px + env(safe-area-inset-top, 0px)) 14px 12px;
+  }
+  .fui-drawer-body {
+    padding: 14px 14px 20px;
+  }
+  .fui-drawer-footer {
+    padding: 10px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+  .fui-drawer-footer button {
+    min-height: 44px;
+  }
+  .fui-close {
+    width: 44px;
+    height: 44px;
+  }
+  .fui-trigger {
+    min-height: 44px;
+  }
+  .fui-item {
+    min-height: 44px;
+    padding: 10px 12px;
+    font-size: 14px;
+  }
+  .fui-cal-nav {
+    width: 40px;
+    height: 40px;
+  }
+  .fui-day {
+    min-height: 38px;
+    font-size: 14px;
+  }
+  .fui-link-btn {
+    min-height: 40px;
+    padding: 6px 12px;
+    font-size: 13px;
+  }
 }
 
 @keyframes fui-slide-in { from { transform: translateX(-100%); } to { transform: translateX(0); } }
 @keyframes fui-slide-out { from { transform: translateX(0); } to { transform: translateX(-100%); } }
 @keyframes fui-fade-in { from { opacity: 0; } to { opacity: 1; } }
 @keyframes fui-fade-out { from { opacity: 1; } to { opacity: 0; } }
-@keyframes fui-pop-in { from { opacity: 0; transform: translateY(-4px) scale(0.98); } to { opacity: 1; transform: none; } }
+@keyframes fui-pop-in { from { opacity: 0; transform: translateY(-4px) scale(0.96); } to { opacity: 1; transform: translateY(0) scale(1); } }
+@keyframes fui-pop-out { from { opacity: 1; transform: translateY(0) scale(1); } to { opacity: 0; transform: translateY(-4px) scale(0.96); } }
+
+.fui-drawer-footer button {
+  transition: transform 140ms cubic-bezier(0.32, 0.72, 0, 1), opacity 140ms ease, background-color 150ms ease;
+}
+.fui-drawer-footer button:active:not(:disabled) {
+  transform: scale(0.965);
+}
 
 /* ── Select (gatilho + lista) ───────────────────────────────────────────────── */
 
@@ -134,14 +181,18 @@
 .fui-trigger[data-state="open"] .fui-trigger-icon { transform: rotate(180deg); color: #bbb; }
 
 .fui-popover {
-  z-index: 2000;
+  z-index: var(--z-popover, 10300);
   background: #19191d;
   border: 1px solid var(--fui-border);
   border-radius: 12px;
   box-shadow: 0 16px 44px -8px rgba(0, 0, 0, 0.8);
   color: var(--fui-text);
-  animation: fui-pop-in 130ms ease-out both;
+  animation: fui-pop-in 150ms cubic-bezier(0.32, 0.72, 0, 1) both;
   outline: none;
+  will-change: transform, opacity;
+}
+.fui-popover[data-state="closed"] {
+  animation: fui-pop-out 120ms cubic-bezier(0.32, 0, 0.67, 0) both;
 }
 .fui-list {
   width: var(--radix-popover-trigger-width);
@@ -193,6 +244,7 @@
 /* ── Checkbox ───────────────────────────────────────────────────────────────── */
 
 .fui-check {
+  position: relative;
   flex-shrink: 0;
   width: 18px;
   height: 18px;
@@ -206,6 +258,11 @@
   color: #fff;
   cursor: pointer;
   transition: background 120ms, border-color 120ms, box-shadow 120ms, transform 120ms;
+}
+.fui-check::after {
+  content: "";
+  position: absolute;
+  inset: -12px;
 }
 .fui-check:hover:not(:disabled) { border-color: #a78bfa; }
 .fui-check:active:not(:disabled) { transform: scale(0.92); }
@@ -308,7 +365,7 @@
 .fui-confirm-wrap {
   position: fixed;
   inset: 0;
-  z-index: 3000;
+  z-index: var(--z-confirm, 10400);
   display: flex;
   align-items: center;
   justify-content: center;

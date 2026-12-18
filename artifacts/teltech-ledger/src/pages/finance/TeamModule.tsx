@@ -34,6 +34,12 @@ import {
 import { toast } from "sonner";
 import { API } from "../../lib/api";
 import { Drawer, Select, DateInput, drawerBtn, confirmDialog } from "../../components/finance-ui";
+import { AnimatePresence } from "framer-motion";
+import { SkeletonCrossfade, KpiCardSkeleton, TableRowSkeleton } from "../../components/skeletons";
+import { useViewport } from "../../hooks/use-mobile";
+import { KpiGrid } from "../../components/mobile/KpiGrid";
+import { ScrollableTabs } from "../../components/mobile/ScrollableTabs";
+import { StickyMatrixTable } from "../../components/mobile/StickyMatrixTable";
 
 // ─── Tipos ────────────────────────────────────────────────────────────────────
 
@@ -157,6 +163,7 @@ export function TeamModule({
   onGoToTransactions?: () => void;
   currentCash?: number;
 }) {
+  const { isMobile } = useViewport();
   const now = new Date();
   const [selectedMonth, setSelectedMonth] = useState(now.getMonth() + 1);
   const [selectedYear, setSelectedYear] = useState(now.getFullYear());
@@ -292,60 +299,73 @@ export function TeamModule({
   const commitmentPercent = effectiveCash > 0 ? Math.min(100, Math.round((maxPayroll / effectiveCash) * 100)) : (maxPayroll > 0 ? 100 : 0);
 
   return (
-    <div style={{ flex: 1, display: "flex", flexDirection: "column", padding: "16px 20px", gap: 20, width: "100%", boxSizing: "border-box" }}>
+    <div style={{ flex: 1, display: "flex", flexDirection: "column", padding: isMobile ? "12px calc(12px + var(--sar)) 24px calc(12px + var(--sal))" : "16px 20px", gap: isMobile ? 16 : 20, width: "100%", boxSizing: "border-box", minWidth: 0 }}>
       {/* ─── Header & Controles de Período ─────────────────────────────────── */}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 14 }}>
-        <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: isMobile ? "stretch" : "center", flexDirection: isMobile ? "column" : "row", flexWrap: "wrap", gap: 14 }}>
+        <div style={{ minWidth: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            <h2 style={{ margin: 0, fontSize: 18, fontWeight: 800, color: "#fff", display: "flex", alignItems: "center", gap: 8 }}>
-              <Users style={{ width: 20, height: 20, color: "#8B5CF6" }} />
+            <h2 style={{ margin: 0, fontSize: isMobile ? 17 : 18, fontWeight: 800, color: "#fff", display: "flex", alignItems: "center", gap: 8 }}>
+              <Users style={{ width: 20, height: 20, color: "#8B5CF6", flexShrink: 0 }} />
               Equipe, Metas & Comissões
             </h2>
             <span style={{ fontSize: 11, fontWeight: 700, padding: "2px 8px", borderRadius: 12, background: "rgba(139,92,246,0.15)", color: "#A78BFA", border: "1px solid rgba(139,92,246,0.3)" }}>
               Motor de Carreira & Provisão
             </span>
           </div>
-          <p style={{ margin: "4px 0 0", fontSize: 12, color: "#a1a1aa" }}>
+          <p style={{ margin: "4px 0 0", fontSize: 12, color: "#a1a1aa", lineHeight: 1.45 }}>
             Controle de remuneração de Pós-Venda, Vendedores (1ª parcela + bônus de 4 clientes), Hunters e Personnalité (25%).
           </p>
         </div>
 
         {/* Controles de Ação e Seletor de Competência */}
-        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", width: isMobile ? "100%" : undefined }}>
           {/* Seletor de Mês/Ano */}
-          <div style={{ display: "inline-flex", alignItems: "center", background: "#18181b", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 10, padding: "3px 4px" }}>
+          <div style={{ display: "inline-flex", alignItems: "center", justifyContent: "space-between", flex: isMobile ? "1 1 100%" : undefined, background: "#18181b", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 10, padding: "3px 4px" }}>
             <button
+              type="button"
+              className="ios-tap"
               onClick={handlePrevMonth}
-              style={{ width: 28, height: 28, display: "flex", alignItems: "center", justifyContent: "center", background: "transparent", border: "none", color: "#a1a1aa", cursor: "pointer", borderRadius: 6 }}
+              aria-label="Mês anterior"
+              style={{ width: isMobile ? 40 : 28, height: isMobile ? 40 : 28, display: "flex", alignItems: "center", justifyContent: "center", background: "transparent", border: "none", color: "#ccc", cursor: "pointer", borderRadius: 6 }}
               title="Mês anterior"
             >
-              <ChevronLeft size={16} />
+              <ChevronLeft size={18} />
             </button>
-            <span style={{ padding: "0 10px", fontSize: 13, fontWeight: 700, color: "#fff", minWidth: 130, textAlign: "center" }}>
+            <span className="tabular-nums" style={{ padding: "0 10px", fontSize: 13, fontWeight: 700, color: "#fff", minWidth: 130, textAlign: "center" }}>
               {MONTH_NAMES[selectedMonth - 1]} {selectedYear}
             </span>
             <button
+              type="button"
+              className="ios-tap"
               onClick={handleNextMonth}
-              style={{ width: 28, height: 28, display: "flex", alignItems: "center", justifyContent: "center", background: "transparent", border: "none", color: "#a1a1aa", cursor: "pointer", borderRadius: 6 }}
+              aria-label="Próximo mês"
+              style={{ width: isMobile ? 40 : 28, height: isMobile ? 40 : 28, display: "flex", alignItems: "center", justifyContent: "center", background: "transparent", border: "none", color: "#ccc", cursor: "pointer", borderRadius: 6 }}
               title="Próximo mês"
             >
-              <ChevronRight size={16} />
+              <ChevronRight size={18} />
             </button>
           </div>
 
           <button
+            type="button"
+            className="ios-tap"
             onClick={() => { setEditingMember(null); setMemberModalOpen(true); }}
-            style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "8px 14px", borderRadius: 9, background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.12)", color: "#fff", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
+            style={{ flex: isMobile ? 1 : undefined, minHeight: isMobile ? 44 : 36, display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6, padding: "8px 14px", borderRadius: 9, background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.12)", color: "#fff", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
           >
             <Plus size={14} /> Novo Colaborador
           </button>
 
           <button
+            type="button"
+            className="ios-tap"
             onClick={() => setPayrollModalOpen(true)}
             disabled={performance.length === 0}
             style={{
+              flex: isMobile ? 1 : undefined,
+              minHeight: isMobile ? 44 : 36,
               display: "inline-flex",
               alignItems: "center",
+              justifyContent: "center",
               gap: 6,
               padding: "8px 14px",
               borderRadius: 9,
@@ -359,12 +379,21 @@ export function TeamModule({
               boxShadow: "0 4px 14px rgba(124,90,194,0.35)",
             }}
           >
-            <CreditCard size={14} /> Fechar Folha & Lançar
+            <CreditCard size={14} /> Fechar Folha
           </button>
         </div>
       </div>
 
-      {/* ─── Banner se Lista Vazia ─────────────────────────────────────────── */}
+      {/* ─── Banner se Lista Vazia / Skeleton ──────────────────────────────── */}
+      <SkeletonCrossfade
+        isLoading={loading && performance.length === 0}
+        skeleton={
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            <KpiCardSkeleton count={4} />
+            <TableRowSkeleton rows={4} columns={5} withAvatar />
+          </div>
+        }
+      >
       {!loading && performance.length === 0 && (
         <div style={{ background: "linear-gradient(135deg, rgba(139,92,246,0.12), rgba(17,17,19,0.95))", border: "1px dashed rgba(139,92,246,0.4)", borderRadius: 14, padding: "28px 24px", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", textAlign: "center", gap: 12 }}>
           <Sparkles size={32} style={{ color: "#8B5CF6" }} />
@@ -393,20 +422,20 @@ export function TeamModule({
 
       {/* ─── 4 Top Metric Cards (KPIs) ─────────────────────────────────────── */}
       {summary && (
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 14 }}>
+        <KpiGrid mobileMode="carousel" desktopColumns="repeat(auto-fit, minmax(240px, 1fr))" tabletColumns={2} gap={14}>
           {/* Card 1: Folha Realizada */}
-          <div style={{ background: "rgba(22,22,26,0.85)", border: "1px solid rgba(255,255,255,0.07)", borderRadius: 12, padding: "16px 18px", display: "flex", flexDirection: "column", gap: 8, position: "relative", overflow: "hidden" }}>
+          <div style={{ flex: 1, background: "rgba(22,22,26,0.85)", border: "1px solid rgba(255,255,255,0.07)", borderRadius: 12, padding: "16px 18px", display: "flex", flexDirection: "column", gap: 8, position: "relative", overflow: "hidden" }}>
             <div style={{ position: "absolute", top: 0, left: 0, right: 0, height: 3, background: "#8B5CF6" }} />
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <span style={{ fontSize: 11, fontWeight: 700, color: "#a1a1aa", textTransform: "uppercase" }}>
                 Folha Realizada no Mês
               </span>
-              <DollarSign size={16} style={{ color: "#8B5CF6" }} />
+              <DollarSign size={16} style={{ color: "#8B5CF6", flexShrink: 0 }} />
             </div>
-            <div style={{ fontSize: 22, fontWeight: 800, color: "#fff" }}>
+            <div className="tabular-nums" style={{ fontSize: 22, fontWeight: 800, color: "#fff" }}>
               {brl(summary.totalRealizedPayroll)}
             </div>
-            <div style={{ fontSize: 11, color: "#71717a", display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <div className="tabular-nums" style={{ fontSize: 11, color: "#71717a", display: "flex", gap: 8, flexWrap: "wrap" }}>
               <span>Fixos: {brl(summary.totalFixedSalaries)}</span>
               <span>•</span>
               <span>Comissões: {brl(summary.totalFirstInstallmentCommissions + summary.totalProjectCommissions)}</span>
@@ -416,6 +445,7 @@ export function TeamModule({
           {/* Card 2: Provisão Máxima vs. Caixa Atual */}
           <div
             style={{
+              flex: 1,
               background: "rgba(22,22,26,0.85)",
               border: `1px solid ${isCashHealthy ? "rgba(245,158,11,0.22)" : "rgba(239,68,68,0.3)"}`,
               borderRadius: 12,
@@ -439,7 +469,7 @@ export function TeamModule({
             />
 
             {/* Cabeçalho */}
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <span style={{ fontSize: 11, fontWeight: 700, color: "#a1a1aa", textTransform: "uppercase", letterSpacing: "0.4px" }}>
                 Provisão Máxima vs. Caixa
               </span>
@@ -455,6 +485,7 @@ export function TeamModule({
                   display: "inline-flex",
                   alignItems: "center",
                   gap: 4,
+                  flexShrink: 0,
                 }}
               >
                 {isCashHealthy ? (
@@ -470,33 +501,35 @@ export function TeamModule({
             </div>
 
             {/* Comparativo lado a lado: Provisão Máxima vs Caixa Atual */}
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, alignItems: "flex-end" }}>
-              <div>
+            <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr) minmax(0,1fr)", gap: 10, alignItems: "flex-end" }}>
+              <div style={{ minWidth: 0 }}>
                 <div style={{ fontSize: 10, fontWeight: 600, color: "#a1a1aa", textTransform: "uppercase" }}>
                   Provisão Máxima
                 </div>
-                <div style={{ fontSize: 20, fontWeight: 800, color: "#FBBF24", lineHeight: 1.2, marginTop: 2 }}>
+                <div className="tabular-nums" style={{ fontSize: isMobile ? 17 : 20, fontWeight: 800, color: "#FBBF24", lineHeight: 1.2, marginTop: 2 }}>
                   {brl(summary.totalMaxProjectedPayroll)}
                 </div>
               </div>
 
-              <div style={{ borderLeft: "1px solid rgba(255,255,255,0.08)", paddingLeft: 10 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <div style={{ borderLeft: "1px solid rgba(255,255,255,0.08)", paddingLeft: 10, minWidth: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
                   <span style={{ fontSize: 10, fontWeight: 600, color: "#a1a1aa", textTransform: "uppercase" }}>
                     Caixa Atual
                   </span>
                   {summary.accountsBreakdown && summary.accountsBreakdown.length > 0 && (
                     <button
                       type="button"
+                      className="ios-tap"
                       onClick={() => setShowCashBreakdown(true)}
                       style={{
-                        background: "rgba(255,255,255,0.06)",
-                        border: "1px solid rgba(255,255,255,0.1)",
-                        borderRadius: 4,
-                        padding: "1px 5px",
+                        background: "rgba(139,92,246,0.14)",
+                        border: "1px solid rgba(139,92,246,0.3)",
+                        borderRadius: 6,
+                        minHeight: isMobile ? 28 : 20,
+                        padding: isMobile ? "3px 8px" : "1px 6px",
                         color: "#c4b5fd",
-                        fontSize: 9,
-                        fontWeight: 600,
+                        fontSize: isMobile ? 10.5 : 9,
+                        fontWeight: 700,
                         cursor: "pointer",
                       }}
                       title="Ver contas bancárias"
@@ -505,7 +538,7 @@ export function TeamModule({
                     </button>
                   )}
                 </div>
-                <div style={{ fontSize: 20, fontWeight: 800, color: isCashHealthy ? "#10B981" : "#EF4444", lineHeight: 1.2, marginTop: 2 }}>
+                <div className="tabular-nums" style={{ fontSize: isMobile ? 17 : 20, fontWeight: 800, color: isCashHealthy ? "#10B981" : "#EF4444", lineHeight: 1.2, marginTop: 2 }}>
                   {brl(effectiveCash)}
                 </div>
               </div>
@@ -515,29 +548,30 @@ export function TeamModule({
             <div>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, color: "#71717a", marginBottom: 3 }}>
                 <span>Comprometimento do Caixa</span>
-                <span style={{ fontWeight: 700, color: !isCashHealthy ? "#EF4444" : commitmentPercent > 65 ? "#F59E0B" : "#10B981" }}>
+                <span className="tabular-nums" style={{ fontWeight: 700, color: !isCashHealthy ? "#EF4444" : commitmentPercent > 65 ? "#F59E0B" : "#10B981" }}>
                   {effectiveCash > 0 ? `${commitmentPercent}% da liquidez` : "100% (Sem saldo)"}
                 </span>
               </div>
               <div style={{ height: 5, borderRadius: 999, background: "rgba(255,255,255,0.08)", overflow: "hidden" }}>
                 <div
+                  className="progress-bar-gpu"
                   style={{
                     height: "100%",
-                    width: `${Math.min(100, commitmentPercent)}%`,
+                    width: "100%",
+                    transform: `scaleX(${Math.max(0, Math.min(1, commitmentPercent / 100))})`,
                     background: !isCashHealthy
                       ? "linear-gradient(90deg, #F59E0B, #EF4444)"
                       : commitmentPercent > 65
                       ? "linear-gradient(90deg, #10B981, #F59E0B)"
                       : "linear-gradient(90deg, #059669, #10B981)",
                     borderRadius: 999,
-                    transition: "width 0.4s ease",
                   }}
                 />
               </div>
             </div>
 
             {/* Linha Inferior com Sobra/Déficit e Bônus em Risco */}
-            <div style={{ fontSize: 11, color: "#a1a1aa", display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: 4, borderTop: "1px solid rgba(255,255,255,0.05)" }}>
+            <div className="tabular-nums" style={{ fontSize: 11, color: "#a1a1aa", display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 6, alignItems: "center", paddingTop: 4, borderTop: "1px solid rgba(255,255,255,0.05)" }}>
               <span>
                 {isCashHealthy ? "Sobra Líquida:" : "Déficit:"}{" "}
                 <strong style={{ color: isCashHealthy ? "#10B981" : "#EF4444", fontWeight: 700 }}>
@@ -551,15 +585,15 @@ export function TeamModule({
           </div>
 
           {/* Card 3: Vendas Fechadas */}
-          <div style={{ background: "rgba(22,22,26,0.85)", border: "1px solid rgba(255,255,255,0.07)", borderRadius: 12, padding: "16px 18px", display: "flex", flexDirection: "column", gap: 8, position: "relative", overflow: "hidden" }}>
+          <div style={{ flex: 1, background: "rgba(22,22,26,0.85)", border: "1px solid rgba(255,255,255,0.07)", borderRadius: 12, padding: "16px 18px", display: "flex", flexDirection: "column", gap: 8, position: "relative", overflow: "hidden" }}>
             <div style={{ position: "absolute", top: 0, left: 0, right: 0, height: 3, background: "#10B981" }} />
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <span style={{ fontSize: 11, fontWeight: 700, color: "#a1a1aa", textTransform: "uppercase" }}>
                 Novos Clientes Fechados
               </span>
-              <TrendingUp size={16} style={{ color: "#10B981" }} />
+              <TrendingUp size={16} style={{ color: "#10B981", flexShrink: 0 }} />
             </div>
-            <div style={{ fontSize: 22, fontWeight: 800, color: "#10B981" }}>
+            <div className="tabular-nums" style={{ fontSize: 22, fontWeight: 800, color: "#10B981" }}>
               {summary.totalClientsClosed} clientes
             </div>
             <div style={{ fontSize: 11, color: "#71717a" }}>
@@ -568,42 +602,53 @@ export function TeamModule({
           </div>
 
           {/* Card 4: Batedores de Meta */}
-          <div style={{ background: "rgba(22,22,26,0.85)", border: "1px solid rgba(255,255,255,0.07)", borderRadius: 12, padding: "16px 18px", display: "flex", flexDirection: "column", gap: 8, position: "relative", overflow: "hidden" }}>
+          <div style={{ flex: 1, background: "rgba(22,22,26,0.85)", border: "1px solid rgba(255,255,255,0.07)", borderRadius: 12, padding: "16px 18px", display: "flex", flexDirection: "column", gap: 8, position: "relative", overflow: "hidden" }}>
             <div style={{ position: "absolute", top: 0, left: 0, right: 0, height: 3, background: "#EC4899" }} />
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <span style={{ fontSize: 11, fontWeight: 700, color: "#a1a1aa", textTransform: "uppercase" }}>
                 Batedores de Meta (4+ Vendas)
               </span>
-              <Trophy size={16} style={{ color: "#EC4899" }} />
+              <Trophy size={16} style={{ color: "#EC4899", flexShrink: 0 }} />
             </div>
-            <div style={{ fontSize: 22, fontWeight: 800, color: "#fff" }}>
+            <div className="tabular-nums" style={{ fontSize: 22, fontWeight: 800, color: "#fff" }}>
               {summary.membersHittingTargetCount} <span style={{ fontSize: 14, color: "#71717a", fontWeight: 500 }}>/ {summary.activeMembersCount} colaboradores</span>
             </div>
-            <div style={{ fontSize: 11, color: "#71717a" }}>
+            <div className="tabular-nums" style={{ fontSize: 11, color: "#71717a" }}>
               Bônus Desbloqueados: <span style={{ color: "#10B981", fontWeight: 700 }}>{brl(summary.totalTargetBonusesUnlocked)}</span>
             </div>
           </div>
-        </div>
+        </KpiGrid>
       )}
 
-      {/* ─── Sub-Navegação de Visualizações ─────────────────────────────────── */}
-      <div style={{ display: "flex", borderBottom: "1px solid rgba(255,255,255,0.08)", gap: 4 }}>
+      {/* ─── Sub-Navegação de Visualizações (Swipeable) ─────────────────────── */}
+      <ScrollableTabs
+        activeKey={activeSubTab}
+        fadeColor="#111113"
+        padding="0"
+        gap={4}
+        style={{ borderBottom: "1px solid rgba(255,255,255,0.08)" }}
+        ariaLabel="Sub-abas de Equipe"
+      >
         {[
-          { key: "tracker", label: "Metas & Carreira (Live Tracker)", icon: Target },
-          { key: "payroll", label: "Fechamento de Folha & Livro Caixa", icon: FileText },
-          { key: "members", label: "Quadro de Colaboradores", icon: Users },
+          { key: "tracker", label: isMobile ? "Metas & Carreira" : "Metas & Carreira (Live Tracker)", icon: Target },
+          { key: "payroll", label: isMobile ? "Folha & Caixa" : "Fechamento de Folha & Livro Caixa", icon: FileText },
+          { key: "members", label: isMobile ? "Colaboradores" : "Quadro de Colaboradores", icon: Users },
         ].map((tab) => {
           const Icon = tab.icon;
           const isActive = activeSubTab === tab.key;
           return (
             <button
               key={tab.key}
+              type="button"
+              data-active={isActive ? "true" : "false"}
+              className="ios-tap"
               onClick={() => setActiveSubTab(tab.key as any)}
               style={{
                 display: "inline-flex",
                 alignItems: "center",
-                gap: 8,
-                padding: "10px 16px",
+                gap: 7,
+                minHeight: 44,
+                padding: "10px 14px",
                 border: "none",
                 background: "transparent",
                 color: isActive ? "#fafafa" : "#71717a",
@@ -612,6 +657,8 @@ export function TeamModule({
                 borderBottom: isActive ? "2px solid #8B5CF6" : "2px solid transparent",
                 cursor: "pointer",
                 transition: "all 0.15s ease",
+                whiteSpace: "nowrap",
+                flexShrink: 0,
               }}
             >
               <Icon size={15} style={{ color: isActive ? "#8B5CF6" : "#71717a" }} />
@@ -619,7 +666,7 @@ export function TeamModule({
             </button>
           );
         })}
-      </div>
+      </ScrollableTabs>
 
       {/* ─── Visão 1: Live Tracker de Metas e Carreira ──────────────────────── */}
       {activeSubTab === "tracker" && (
@@ -684,18 +731,18 @@ export function TeamModule({
                       </div>
 
                       {/* Subtítulo com Chave Pix ou Email */}
-                      <p style={{ margin: "2px 0 0", fontSize: 12, color: "#71717a" }}>
+                      <p style={{ margin: "2px 0 0", fontSize: 12, color: "#71717a", wordBreak: "break-all" }}>
                         {m.pixKey ? `Pix: ${m.pixKey}` : m.email || "Sem dados de contato"}
                       </p>
                     </div>
                   </div>
 
                   {/* Proventos do Mês / Total a Receber */}
-                  <div style={{ textAlign: "right", display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
+                  <div style={{ textAlign: isMobile ? "left" : "right", display: "flex", flexDirection: "column", alignItems: isMobile ? "flex-start" : "flex-end", gap: 4 }}>
                     <span style={{ fontSize: 11, color: "#a1a1aa", textTransform: "uppercase", fontWeight: 700 }}>
                       Total a Receber ({MONTH_NAMES[selectedMonth - 1]})
                     </span>
-                    <div style={{ fontSize: 20, fontWeight: 800, color: met.targetAchieved ? "#10B981" : "#fafafa" }}>
+                    <div className="tabular-nums" style={{ fontSize: 20, fontWeight: 800, color: met.targetAchieved ? "#10B981" : "#fafafa" }}>
                       {brl(fin.totalPayable)}
                     </div>
                     {fin.hasPaidOrPendingTx && (
@@ -729,28 +776,31 @@ export function TeamModule({
                     {/* Barra Visual */}
                     <div style={{ width: "100%", height: 8, background: "rgba(255,255,255,0.08)", borderRadius: 4, overflow: "hidden" }}>
                       <div
+                        className="progress-bar-gpu"
                         style={{
-                          width: `${met.progressPercent}%`,
+                          width: "100%",
                           height: "100%",
+                          transform: `scaleX(${Math.max(0, Math.min(1, met.progressPercent / 100))})`,
                           background: met.targetAchieved
                             ? "linear-gradient(90deg, #10B981, #34D399)"
                             : "linear-gradient(90deg, #7C5AC2, #A78BFA)",
                           borderRadius: 4,
-                          transition: "width 0.4s ease",
                         }}
                       />
                     </div>
 
                     {/* Rastreamento de Consistência (3 Meses Seguidos para Level Up) */}
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: 4, fontSize: 11, color: "#a1a1aa" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, paddingTop: 4, fontSize: 11, color: "#a1a1aa" }}>
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                        <Flame size={13} style={{ color: "#F59E0B" }} />
-                        Consistência de Carreira: <strong style={{ color: "#fff" }}>{met.consecutiveMonths} de 3 meses</strong> batendo a meta para subir de nível!
+                        <Flame size={13} style={{ color: "#F59E0B", flexShrink: 0 }} />
+                        <span>Consistência de Carreira: <strong className="tabular-nums" style={{ color: "#fff" }}>{met.consecutiveMonths} de 3 meses</strong> batendo a meta!</span>
                       </span>
 
                       <button
+                        type="button"
+                        className="ios-tap"
                         onClick={() => handlePromote(m)}
-                        style={{ background: "transparent", border: "none", color: "#8B5CF6", fontSize: 11, fontWeight: 700, cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 3 }}
+                        style={{ background: "rgba(139,92,246,0.12)", border: "1px solid rgba(139,92,246,0.28)", borderRadius: 7, minHeight: isMobile ? 36 : 26, padding: "4px 10px", color: "#c4b5fd", fontSize: 11.5, fontWeight: 700, cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 4 }}
                       >
                         Promover Manualmente <ArrowUpRight size={12} />
                       </button>
@@ -759,31 +809,31 @@ export function TeamModule({
                 )}
 
                 {/* Grid de Proventos Discriminados */}
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 10, background: "rgba(255,255,255,0.02)", padding: 12, borderRadius: 10, border: "1px solid rgba(255,255,255,0.04)" }}>
-                  <div>
+                <div style={{ display: "grid", gridTemplateColumns: isMobile ? "repeat(2, minmax(0, 1fr))" : "repeat(auto-fit, minmax(160px, 1fr))", gap: 10, background: "rgba(255,255,255,0.02)", padding: 12, borderRadius: 10, border: "1px solid rgba(255,255,255,0.04)" }}>
+                  <div style={{ minWidth: 0 }}>
                     <span style={{ fontSize: 10, color: "#71717a", textTransform: "uppercase", fontWeight: 700 }}>Salário Fixo / Base</span>
-                    <div style={{ fontSize: 14, fontWeight: 700, color: fin.baseSalary > 0 ? "#fff" : "#52525b", marginTop: 2 }}>
+                    <div className="tabular-nums" style={{ fontSize: 14, fontWeight: 700, color: fin.baseSalary > 0 ? "#fff" : "#52525b", marginTop: 2 }}>
                       {brl(fin.baseSalary)}
                     </div>
                   </div>
 
-                  <div>
+                  <div style={{ minWidth: 0 }}>
                     <span style={{ fontSize: 10, color: "#71717a", textTransform: "uppercase", fontWeight: 700 }}>1ªs Parcelas (Vendas)</span>
-                    <div style={{ fontSize: 14, fontWeight: 700, color: fin.firstInstallmentCommission > 0 ? "#10B981" : "#52525b", marginTop: 2 }}>
+                    <div className="tabular-nums" style={{ fontSize: 14, fontWeight: 700, color: fin.firstInstallmentCommission > 0 ? "#10B981" : "#52525b", marginTop: 2 }}>
                       {brl(fin.firstInstallmentCommission)}
                     </div>
                   </div>
 
-                  <div>
+                  <div style={{ minWidth: 0 }}>
                     <span style={{ fontSize: 10, color: "#71717a", textTransform: "uppercase", fontWeight: 700 }}>Bônus por Meta</span>
-                    <div style={{ fontSize: 14, fontWeight: 700, color: fin.bonusEarned > 0 ? "#10B981" : fin.bonusAtRisk > 0 ? "#F59E0B" : "#52525b", marginTop: 2 }}>
-                      {fin.bonusEarned > 0 ? `+${brl(fin.bonusEarned)}` : fin.bonusAtRisk > 0 ? `0 (Pendente ${brl(fin.bonusAtRisk)})` : "R$ 0,00"}
+                    <div className="tabular-nums" style={{ fontSize: 14, fontWeight: 700, color: fin.bonusEarned > 0 ? "#10B981" : fin.bonusAtRisk > 0 ? "#F59E0B" : "#52525b", marginTop: 2 }}>
+                      {fin.bonusEarned > 0 ? `+${brl(fin.bonusEarned)}` : fin.bonusAtRisk > 0 ? `0 (Pend. ${brl(fin.bonusAtRisk)})` : "R$ 0,00"}
                     </div>
                   </div>
 
-                  <div>
+                  <div style={{ minWidth: 0 }}>
                     <span style={{ fontSize: 10, color: "#71717a", textTransform: "uppercase", fontWeight: 700 }}>Comissão Projeto (25%)</span>
-                    <div style={{ fontSize: 14, fontWeight: 700, color: fin.projectCommission > 0 ? "#10B981" : "#52525b", marginTop: 2 }}>
+                    <div className="tabular-nums" style={{ fontSize: 14, fontWeight: 700, color: fin.projectCommission > 0 ? "#10B981" : "#52525b", marginTop: 2 }}>
                       {brl(fin.projectCommission)}
                     </div>
                   </div>
@@ -793,8 +843,10 @@ export function TeamModule({
                 {met.salesDetails.length > 0 && (
                   <div>
                     <button
+                      type="button"
+                      className="ios-tap"
                       onClick={() => toggleExpand(m.id)}
-                      style={{ background: "transparent", border: "none", color: "#a1a1aa", fontSize: 12, fontWeight: 600, display: "flex", alignItems: "center", gap: 6, cursor: "pointer", padding: "4px 0" }}
+                      style={{ background: "transparent", border: "none", color: "#a1a1aa", fontSize: 12, fontWeight: 600, display: "flex", alignItems: "center", gap: 6, cursor: "pointer", minHeight: isMobile ? 38 : 28, padding: "4px 0" }}
                     >
                       {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                       <span>{met.salesDetails.length} venda(s) registrada(s) no mês</span>
@@ -809,21 +861,23 @@ export function TeamModule({
                               background: "rgba(0,0,0,0.3)",
                               border: "1px solid rgba(255,255,255,0.05)",
                               borderRadius: 8,
-                              padding: "8px 12px",
+                              padding: "10px 12px",
                               display: "flex",
                               justifyContent: "space-between",
                               alignItems: "center",
+                              flexWrap: "wrap",
+                              gap: 8,
                               fontSize: 12,
                             }}
                           >
-                            <div>
+                            <div style={{ minWidth: 0 }}>
                               <strong style={{ color: "#fff" }}>{s.clientName}</strong>
-                              <span style={{ color: "#71717a", marginLeft: 8 }}>({s.title})</span>
+                              <span style={{ color: "#71717a", marginLeft: 6 }}>({s.title})</span>
                             </div>
-                            <div style={{ display: "flex", gap: 14, alignItems: "center" }}>
-                              <span style={{ color: "#a1a1aa" }}>Valor Venda: {brl(s.totalAmount)}</span>
+                            <div className="tabular-nums" style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
+                              <span style={{ color: "#a1a1aa" }}>Venda: {brl(s.totalAmount)}</span>
                               <span style={{ color: "#10B981", fontWeight: 700 }}>
-                                1ª Parcela (Comissão): {brl(s.firstInstallmentAmount)}
+                                Comissão: {brl(s.firstInstallmentAmount)}
                               </span>
                             </div>
                           </div>
@@ -841,10 +895,10 @@ export function TeamModule({
       {/* ─── Visão 2: Fechamento de Folha & Lançamento no Livro Caixa ────────── */}
       {activeSubTab === "payroll" && (
         <div style={{ background: "rgba(22,22,26,0.9)", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 14, overflow: "hidden" }}>
-          <div style={{ padding: "16px 20px", borderBottom: "1px solid rgba(255,255,255,0.08)", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+          <div style={{ padding: isMobile ? "14px 16px" : "16px 20px", borderBottom: "1px solid rgba(255,255,255,0.08)", display: "flex", justifyContent: "space-between", alignItems: isMobile ? "stretch" : "center", flexDirection: isMobile ? "column" : "row", flexWrap: "wrap", gap: 10 }}>
             <div>
               <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: "#fff" }}>
-                Espelho da Folha de Pagamento — {MONTH_NAMES[selectedMonth - 1]} / {selectedYear}
+                Espelho da Folha — {MONTH_NAMES[selectedMonth - 1]} / {selectedYear}
               </h3>
               <p style={{ margin: "2px 0 0", fontSize: 12, color: "#71717a" }}>
                 Valores calculados automaticamente pelo fechamento de metas e vendas do período.
@@ -852,81 +906,148 @@ export function TeamModule({
             </div>
 
             <button
+              type="button"
+              className="ios-tap"
               onClick={() => setPayrollModalOpen(true)}
-              style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "8px 16px", borderRadius: 8, background: "#8B5CF6", border: "none", color: "#fff", fontSize: 12, fontWeight: 700, cursor: "pointer" }}
+              style={{ minHeight: isMobile ? 44 : 36, display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6, padding: "8px 16px", borderRadius: 8, background: "#8B5CF6", border: "none", color: "#fff", fontSize: 12, fontWeight: 700, cursor: "pointer" }}
             >
-              <CreditCard size={14} /> Fechar Folha Oficial & Gerar no Caixa
+              <CreditCard size={14} /> Fechar Folha Oficial
             </button>
           </div>
 
-          <div style={{ overflowX: "auto" }}>
-            <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left", fontSize: 12 }}>
-              <thead>
-                <tr style={{ background: "rgba(255,255,255,0.02)", borderBottom: "1px solid rgba(255,255,255,0.06)", color: "#71717a", textTransform: "uppercase", fontSize: 10, fontWeight: 700 }}>
-                  <th style={{ padding: "12px 16px" }}>Colaborador</th>
-                  <th style={{ padding: "12px 14px" }}>Cargo</th>
-                  <th style={{ padding: "12px 14px" }}>Nível Carreira</th>
-                  <th style={{ padding: "12px 14px", textAlign: "right" }}>Salário Fixo</th>
-                  <th style={{ padding: "12px 14px", textAlign: "right" }}>1ªs Parcelas</th>
-                  <th style={{ padding: "12px 14px", textAlign: "right" }}>Bônus Meta</th>
-                  <th style={{ padding: "12px 14px", textAlign: "right" }}>Personnalité (25%)</th>
-                  <th style={{ padding: "12px 16px", textAlign: "right" }}>Total a Pagar</th>
-                  <th style={{ padding: "12px 16px", textAlign: "center" }}>Status Caixa</th>
-                </tr>
-              </thead>
-              <tbody>
-                {performance.map((item) => {
-                  const m = item.member;
-                  const fin = item.financials;
-                  const met = item.metrics;
+          {isMobile ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10, padding: 12 }}>
+              {performance.map((item) => {
+                const m = item.member;
+                const fin = item.financials;
+                const met = item.metrics;
+                return (
+                  <div
+                    key={m.id}
+                    style={{
+                      background: "rgba(0,0,0,0.28)",
+                      border: "1px solid rgba(255,255,255,0.07)",
+                      borderRadius: 12,
+                      padding: 14,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 14, fontWeight: 800, color: "#fff" }}>{m.name}</div>
+                        <div style={{ fontSize: 11.5, color: "#a1a1aa", marginTop: 2 }}>
+                          {m.roleTitle} {m.role !== "pos_venda" && `• Nível ${m.careerLevel}`}
+                        </div>
+                        {m.pixKey && <div style={{ fontSize: 10.5, color: "#71717a", marginTop: 2, wordBreak: "break-all" }}>Pix: {m.pixKey}</div>}
+                      </div>
+                      {fin.hasPaidOrPendingTx ? (
+                        <span style={{ fontSize: 10.5, fontWeight: 700, padding: "3px 8px", borderRadius: 8, background: fin.txStatus === "paid" ? "rgba(16,185,129,0.15)" : "rgba(245,158,11,0.15)", color: fin.txStatus === "paid" ? "#10B981" : "#F59E0B", flexShrink: 0 }}>
+                          {fin.txStatus === "paid" ? "Liquidado" : "Pendente"}
+                        </span>
+                      ) : (
+                        <span style={{ fontSize: 10.5, color: "#71717a", flexShrink: 0 }}>Aguardando</span>
+                      )}
+                    </div>
 
-                  return (
-                    <tr key={m.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.04)" }}>
-                      <td style={{ padding: "12px 16px", fontWeight: 700, color: "#fff" }}>
-                        {m.name}
-                        {m.pixKey && <div style={{ fontSize: 10, color: "#71717a", fontWeight: 400 }}>Pix: {m.pixKey}</div>}
-                      </td>
-                      <td style={{ padding: "12px 14px", color: "#a1a1aa" }}>{m.roleTitle}</td>
-                      <td style={{ padding: "12px 14px", color: "#F59E0B", fontWeight: 700 }}>
-                        {m.role !== "pos_venda" ? `Nível ${m.careerLevel}` : "—"}
-                      </td>
-                      <td style={{ padding: "12px 14px", textAlign: "right", color: "#fafafa" }}>
-                        {brl(fin.baseSalary)}
-                      </td>
-                      <td style={{ padding: "12px 14px", textAlign: "right", color: fin.firstInstallmentCommission > 0 ? "#10B981" : "#52525b" }}>
-                        {brl(fin.firstInstallmentCommission)}
-                      </td>
-                      <td style={{ padding: "12px 14px", textAlign: "right", color: fin.bonusEarned > 0 ? "#10B981" : "#52525b", fontWeight: fin.bonusEarned > 0 ? 700 : 400 }}>
-                        {brl(fin.bonusEarned)}
-                        {met.targetAchieved && <Check size={11} style={{ display: "inline", marginLeft: 4, color: "#10B981", verticalAlign: "middle" }} />}
-                      </td>
-                      <td style={{ padding: "12px 14px", textAlign: "right", color: fin.projectCommission > 0 ? "#10B981" : "#52525b" }}>
-                        {brl(fin.projectCommission)}
-                      </td>
-                      <td style={{ padding: "12px 16px", textAlign: "right", fontWeight: 800, color: "#fff", fontSize: 13 }}>
-                        {brl(fin.totalPayable)}
-                      </td>
-                      <td style={{ padding: "12px 16px", textAlign: "center" }}>
-                        {fin.hasPaidOrPendingTx ? (
-                          <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 8, background: fin.txStatus === "paid" ? "rgba(16,185,129,0.15)" : "rgba(245,158,11,0.15)", color: fin.txStatus === "paid" ? "#10B981" : "#F59E0B" }}>
-                            {fin.txStatus === "paid" ? "Liquidado" : "Pendente"}
-                          </span>
-                        ) : (
-                          <span style={{ fontSize: 10, color: "#71717a" }}>Aguardando Fechamento</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                    <div className="tabular-nums" style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8, padding: "10px 0", borderTop: "1px solid rgba(255,255,255,0.05)", borderBottom: "1px solid rgba(255,255,255,0.05)", fontSize: 12 }}>
+                      <div>
+                        <div style={{ fontSize: 10, color: "#71717a" }}>Salário Fixo</div>
+                        <div style={{ fontWeight: 600, color: "#fafafa" }}>{brl(fin.baseSalary)}</div>
+                      </div>
+                      <div>
+                        <div style={{ fontSize: 10, color: "#71717a" }}>1ªs Parcelas</div>
+                        <div style={{ fontWeight: 600, color: fin.firstInstallmentCommission > 0 ? "#10B981" : "#666" }}>{brl(fin.firstInstallmentCommission)}</div>
+                      </div>
+                      <div>
+                        <div style={{ fontSize: 10, color: "#71717a" }}>Bônus Meta {met.targetAchieved ? "✓" : ""}</div>
+                        <div style={{ fontWeight: 600, color: fin.bonusEarned > 0 ? "#10B981" : "#666" }}>{brl(fin.bonusEarned)}</div>
+                      </div>
+                      <div>
+                        <div style={{ fontSize: 10, color: "#71717a" }}>Personnalité (25%)</div>
+                        <div style={{ fontWeight: 600, color: fin.projectCommission > 0 ? "#10B981" : "#666" }}>{brl(fin.projectCommission)}</div>
+                      </div>
+                    </div>
+
+                    <div className="tabular-nums" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <span style={{ fontSize: 11, fontWeight: 700, color: "#a1a1aa", textTransform: "uppercase" }}>Total a Pagar</span>
+                      <span style={{ fontSize: 16, fontWeight: 800, color: "#fff" }}>{brl(fin.totalPayable)}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <StickyMatrixTable fadeColor="#16161a">
+              <table className="tabular-nums" style={{ width: "100%", borderCollapse: "collapse", textAlign: "left", fontSize: 12, minWidth: 840 }}>
+                <thead>
+                  <tr style={{ background: "rgba(255,255,255,0.02)", borderBottom: "1px solid rgba(255,255,255,0.06)", color: "#71717a", textTransform: "uppercase", fontSize: 10, fontWeight: 700 }}>
+                    <th style={{ padding: "12px 16px" }}>Colaborador</th>
+                    <th style={{ padding: "12px 14px" }}>Cargo</th>
+                    <th style={{ padding: "12px 14px" }}>Nível Carreira</th>
+                    <th style={{ padding: "12px 14px", textAlign: "right" }}>Salário Fixo</th>
+                    <th style={{ padding: "12px 14px", textAlign: "right" }}>1ªs Parcelas</th>
+                    <th style={{ padding: "12px 14px", textAlign: "right" }}>Bônus Meta</th>
+                    <th style={{ padding: "12px 14px", textAlign: "right" }}>Personnalité (25%)</th>
+                    <th style={{ padding: "12px 16px", textAlign: "right" }}>Total a Pagar</th>
+                    <th style={{ padding: "12px 16px", textAlign: "center" }}>Status Caixa</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {performance.map((item) => {
+                    const m = item.member;
+                    const fin = item.financials;
+                    const met = item.metrics;
+
+                    return (
+                      <tr key={m.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.04)" }}>
+                        <td style={{ padding: "12px 16px", fontWeight: 700, color: "#fff" }}>
+                          {m.name}
+                          {m.pixKey && <div style={{ fontSize: 10, color: "#71717a", fontWeight: 400, wordBreak: "break-all" }}>Pix: {m.pixKey}</div>}
+                        </td>
+                        <td style={{ padding: "12px 14px", color: "#a1a1aa" }}>{m.roleTitle}</td>
+                        <td style={{ padding: "12px 14px", color: "#F59E0B", fontWeight: 700 }}>
+                          {m.role !== "pos_venda" ? `Nível ${m.careerLevel}` : "—"}
+                        </td>
+                        <td style={{ padding: "12px 14px", textAlign: "right", color: "#fafafa", whiteSpace: "nowrap" }}>
+                          {brl(fin.baseSalary)}
+                        </td>
+                        <td style={{ padding: "12px 14px", textAlign: "right", color: fin.firstInstallmentCommission > 0 ? "#10B981" : "#52525b", whiteSpace: "nowrap" }}>
+                          {brl(fin.firstInstallmentCommission)}
+                        </td>
+                        <td style={{ padding: "12px 14px", textAlign: "right", color: fin.bonusEarned > 0 ? "#10B981" : "#52525b", fontWeight: fin.bonusEarned > 0 ? 700 : 400, whiteSpace: "nowrap" }}>
+                          {brl(fin.bonusEarned)}
+                          {met.targetAchieved && <Check size={11} style={{ display: "inline", marginLeft: 4, color: "#10B981", verticalAlign: "middle" }} />}
+                        </td>
+                        <td style={{ padding: "12px 14px", textAlign: "right", color: fin.projectCommission > 0 ? "#10B981" : "#52525b", whiteSpace: "nowrap" }}>
+                          {brl(fin.projectCommission)}
+                        </td>
+                        <td style={{ padding: "12px 16px", textAlign: "right", fontWeight: 800, color: "#fff", fontSize: 13, whiteSpace: "nowrap" }}>
+                          {brl(fin.totalPayable)}
+                        </td>
+                        <td style={{ padding: "12px 16px", textAlign: "center" }}>
+                          {fin.hasPaidOrPendingTx ? (
+                            <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 8, background: fin.txStatus === "paid" ? "rgba(16,185,129,0.15)" : "rgba(245,158,11,0.15)", color: fin.txStatus === "paid" ? "#10B981" : "#F59E0B" }}>
+                              {fin.txStatus === "paid" ? "Liquidado" : "Pendente"}
+                            </span>
+                          ) : (
+                            <span style={{ fontSize: 10, color: "#71717a" }}>Aguardando Fechamento</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </StickyMatrixTable>
+          )}
         </div>
       )}
 
       {/* ─── Visão 3: Quadro de Colaboradores ───────────────────────────────── */}
       {activeSubTab === "members" && (
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(320px, 1fr))", gap: 14 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 300px), 1fr))", gap: 14 }}>
           {performance.map((item) => {
             const m = item.member;
             const roleBadge = ROLE_BADGES[m.role] || ROLE_BADGES.custom;
@@ -943,43 +1064,49 @@ export function TeamModule({
                   flexDirection: "column",
                   justifyContent: "space-between",
                   gap: 12,
+                  minWidth: 0,
                 }}
               >
                 <div>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
-                    <div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                    <div style={{ minWidth: 0 }}>
                       <h4 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: "#fff" }}>{m.name}</h4>
                       <span style={{ fontSize: 11, fontWeight: 700, padding: "2px 8px", borderRadius: 6, background: roleBadge.bg, color: roleBadge.color, marginTop: 4, display: "inline-block" }}>
                         {m.roleTitle}
                       </span>
                     </div>
 
-                    <div style={{ display: "flex", gap: 6 }}>
+                    <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
                       <button
+                        type="button"
+                        className="ios-tap"
                         onClick={() => { setEditingMember(m); setMemberModalOpen(true); }}
-                        style={{ padding: "4px 8px", borderRadius: 6, background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.1)", color: "#a1a1aa", cursor: "pointer" }}
+                        aria-label={`Editar ${m.name}`}
+                        style={{ width: isMobile ? 40 : 32, height: isMobile ? 40 : 32, borderRadius: 8, background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.1)", color: "#ccc", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" }}
                         title="Editar regras do colaborador"
                       >
-                        <Edit2 size={13} />
+                        <Edit2 size={14} />
                       </button>
                     </div>
                   </div>
 
-                  <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 6, fontSize: 12, color: "#a1a1aa" }}>
+                  <div className="tabular-nums" style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 6, fontSize: 12, color: "#a1a1aa" }}>
                     <div>Salário Fixo: <strong style={{ color: "#fff" }}>{brl(m.baseSalary)}</strong></div>
                     <div>Modelo Comissão: <strong style={{ color: "#fff" }}>{m.commissionType === "first_installment" ? "1ª Parcela do Contrato" : m.commissionType === "project_percentage" ? "25% do Projeto" : m.commissionType === "none" ? "Sem comissão direta" : "Híbrido"}</strong></div>
                     {m.targetClients > 0 && (
                       <div>Meta Mensal: <strong style={{ color: "#fff" }}>{m.targetClients} clientes</strong> (Bônus: {brl(m.targetBonus)})</div>
                     )}
-                    {m.pixKey && <div>Chave Pix: <strong style={{ color: "#fff" }}>{m.pixKey}</strong></div>}
+                    {m.pixKey && <div style={{ wordBreak: "break-all" }}>Chave Pix: <strong style={{ color: "#fff" }}>{m.pixKey}</strong></div>}
                   </div>
                 </div>
 
-                <div style={{ borderTop: "1px solid rgba(255,255,255,0.06)", paddingTop: 10, display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, color: "#71717a" }}>
-                  <span>Nível Atual: {m.careerLevel}</span>
+                <div style={{ borderTop: "1px solid rgba(255,255,255,0.06)", paddingTop: 10, display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, color: "#71717a" }}>
+                  <span className="tabular-nums">Nível Atual: {m.careerLevel}</span>
                   <button
+                    type="button"
+                    className="ios-tap"
                     onClick={() => handlePromote(m)}
-                    style={{ background: "transparent", border: "none", color: "#8B5CF6", fontWeight: 700, cursor: "pointer" }}
+                    style={{ background: "rgba(139,92,246,0.12)", border: "1px solid rgba(139,92,246,0.28)", borderRadius: 7, minHeight: isMobile ? 38 : 28, padding: "4px 12px", color: "#c4b5fd", fontWeight: 700, cursor: "pointer" }}
                   >
                     Level Up +1
                   </button>
@@ -989,10 +1116,13 @@ export function TeamModule({
           })}
         </div>
       )}
+      </SkeletonCrossfade>
 
-      {/* ─── Modal: Cadastro / Edição de Colaborador ────────────────────────── */}
+      {/* ─── Modals / Drawers com AnimatePresence ──────────────────────────── */}
+      <AnimatePresence>
       {memberModalOpen && (
         <MemberFormDrawer
+          key="team-member-drawer"
           member={editingMember}
           onClose={() => { setMemberModalOpen(false); setEditingMember(null); }}
           onSaved={() => { setMemberModalOpen(false); setEditingMember(null); fetchPerformance(); }}
@@ -1002,6 +1132,7 @@ export function TeamModule({
       {/* ─── Modal: Fechamento de Folha ────────────────────────────────────── */}
       {payrollModalOpen && (
         <Drawer
+          key="team-payroll-drawer"
           title={`Fechar Folha de Pagamento — ${MONTH_NAMES[selectedMonth - 1]} ${selectedYear}`}
           icon={<CreditCard size={18} />}
           onClose={() => setPayrollModalOpen(false)}
@@ -1035,8 +1166,7 @@ export function TeamModule({
               <label style={{ fontSize: 12, color: "#888", fontWeight: 600, display: "block", marginBottom: 6 }}>
                 Data de Vencimento do Pagamento
               </label>
-              <input
-                type="date"
+              <DateInput
                 value={payrollDueDate}
                 onChange={(e) => setPayrollDueDate(e.target.value)}
                 style={{ width: "100%", background: "#111113", border: "1px solid rgba(255,255,255,0.12)", borderRadius: 8, padding: "10px", color: "#fff", fontSize: 13, outline: "none", boxSizing: "border-box" }}
@@ -1046,18 +1176,18 @@ export function TeamModule({
               </span>
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "10px 0" }}>
+            <label htmlFor="auto-approve-cb" style={{ display: "flex", alignItems: "center", gap: 10, minHeight: 44, padding: "6px 0", cursor: "pointer" }}>
               <input
                 type="checkbox"
                 id="auto-approve-cb"
                 checked={autoApprovePayroll}
                 onChange={(e) => setAutoApprovePayroll(e.target.checked)}
-                style={{ width: 16, height: 16, accentColor: "#8B5CF6", cursor: "pointer" }}
+                style={{ width: 18, height: 18, accentColor: "#8B5CF6", cursor: "pointer", flexShrink: 0 }}
               />
-              <label htmlFor="auto-approve-cb" style={{ fontSize: 12, color: "#fafafa", cursor: "pointer" }}>
+              <span style={{ fontSize: 12.5, color: "#fafafa" }}>
                 Aprovar automaticamente os lançamentos na alçada de governança
-              </label>
-            </div>
+              </span>
+            </label>
 
             <div style={{ background: "rgba(0,0,0,0.25)", borderRadius: 8, padding: 12, fontSize: 12, color: "#a1a1aa", display: "flex", flexDirection: "column", gap: 6 }}>
               <div style={{ display: "flex", justifyContent: "space-between" }}>
@@ -1086,6 +1216,7 @@ export function TeamModule({
       {/* ─── Modal: Detalhamento de Contas Bancárias & Liquidez ────────────── */}
       {showCashBreakdown && (
         <Drawer
+          key="team-cash-drawer"
           title="Detalhamento de Caixa vs. Provisão Máxima"
           icon={<Wallet size={18} />}
           onClose={() => setShowCashBreakdown(false)}
@@ -1177,6 +1308,7 @@ export function TeamModule({
           </div>
         </Drawer>
       )}
+      </AnimatePresence>
     </div>
   );
 }
@@ -1192,6 +1324,7 @@ function MemberFormDrawer({
   onClose: () => void;
   onSaved: () => void;
 }) {
+  const { isMobile } = useViewport();
   const [name, setName] = useState(member?.name ?? "");
   const [email, setEmail] = useState(member?.email ?? "");
   const [phone, setPhone] = useState(member?.phone ?? "");
@@ -1319,7 +1452,7 @@ function MemberFormDrawer({
           <label style={{ fontSize: 12, color: "#888", fontWeight: 600, display: "block", marginBottom: 6 }}>
             Perfil / Cargo Teltech
           </label>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 6 }}>
+          <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "repeat(2, 1fr)", gap: 8 }}>
             {[
               { role: "pos_venda" as TeamRole, label: "Pós-Venda (1 Salário Mínimo)" },
               { role: "vendedor" as TeamRole, label: "Closer / Vendedor (1ª Parcela + Bônus)" },
@@ -1331,14 +1464,16 @@ function MemberFormDrawer({
                 <button
                   key={p.role}
                   type="button"
+                  className="ios-tap"
                   onClick={() => handleRoleChange(p.role)}
                   style={{
-                    padding: "8px 10px",
+                    minHeight: 42,
+                    padding: "8px 12px",
                     borderRadius: 8,
                     background: active ? "rgba(139,92,246,0.2)" : "rgba(255,255,255,0.03)",
                     border: active ? "1px solid #8B5CF6" : "1px solid rgba(255,255,255,0.08)",
                     color: active ? "#fff" : "#a1a1aa",
-                    fontSize: 11,
+                    fontSize: 12,
                     fontWeight: active ? 700 : 500,
                     cursor: "pointer",
                     textAlign: "left",
@@ -1352,7 +1487,7 @@ function MemberFormDrawer({
         </div>
 
         {/* Nome & Título */}
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+        <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 10 }}>
           <div>
             <label style={{ fontSize: 12, color: "#888", fontWeight: 600, display: "block", marginBottom: 6 }}>
               Nome Completo *
@@ -1381,7 +1516,7 @@ function MemberFormDrawer({
         </div>
 
         {/* E-mail, Telefone & Chave Pix */}
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+        <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 10 }}>
           <div>
             <label style={{ fontSize: 12, color: "#888", fontWeight: 600, display: "block", marginBottom: 6 }}>
               E-mail
@@ -1415,13 +1550,14 @@ function MemberFormDrawer({
             Regras de Remuneração & Metas
           </span>
 
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+          <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 10 }}>
             <div>
               <label style={{ fontSize: 12, color: "#888", fontWeight: 600, display: "block", marginBottom: 4 }}>
                 Salário Fixo / Base (R$)
               </label>
               <input
                 type="text"
+                inputMode="decimal"
                 value={baseSalaryInput}
                 onChange={(e) => setBaseSalaryInput(e.target.value)}
                 style={inputStyle}
@@ -1433,7 +1569,7 @@ function MemberFormDrawer({
               <label style={{ fontSize: 12, color: "#888", fontWeight: 600, display: "block", marginBottom: 4 }}>
                 Tipo de Comissão
               </label>
-              <select
+              <Select
                 value={commissionType}
                 onChange={(e) => setCommissionType(e.target.value as CommissionType)}
                 style={inputStyle}
@@ -1442,7 +1578,7 @@ function MemberFormDrawer({
                 <option value="project_percentage">% do Projeto (Personnalité)</option>
                 <option value="both">Ambos (1ª Parcela + % Projeto)</option>
                 <option value="none">Sem Comissão Direta (Apenas Fixo)</option>
-              </select>
+              </Select>
             </div>
           </div>
 
@@ -1453,6 +1589,7 @@ function MemberFormDrawer({
               </label>
               <input
                 type="number"
+                inputMode="decimal"
                 value={projectPercentageInput}
                 onChange={(e) => setProjectPercentageInput(e.target.value)}
                 style={inputStyle}
@@ -1461,13 +1598,14 @@ function MemberFormDrawer({
           )}
 
           {/* Meta Mensal de Clientes & Bônus */}
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
+          <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr 1fr", gap: 10 }}>
             <div>
               <label style={{ fontSize: 12, color: "#888", fontWeight: 600, display: "block", marginBottom: 4 }}>
                 Meta de Clientes / Mês
               </label>
               <input
                 type="number"
+                inputMode="numeric"
                 value={targetClients}
                 onChange={(e) => setTargetClients(e.target.value)}
                 style={inputStyle}
@@ -1480,6 +1618,7 @@ function MemberFormDrawer({
               </label>
               <input
                 type="text"
+                inputMode="decimal"
                 value={targetBonusInput}
                 onChange={(e) => setTargetBonusInput(e.target.value)}
                 style={inputStyle}
@@ -1493,6 +1632,7 @@ function MemberFormDrawer({
               </label>
               <input
                 type="number"
+                inputMode="numeric"
                 min="1"
                 max="10"
                 value={careerLevel}

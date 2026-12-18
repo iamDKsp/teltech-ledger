@@ -1,0 +1,181 @@
+/* ═══════════════════════════════════════════════════════════════════════════
+ * Teltech Ledger — iOS Native & Responsive Foundation Tokens (Apple HIG)
+ * Preserva 100% do layout Desktop (>= 1280px) enquanto padroniza iPhone
+ * (375 / 390 / 430px + paisagem) e Tablet (768–1024px).
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+:root {
+  /* Safe Areas normalizadas (Notch, Dynamic Island, Home Indicator, Landscape) */
+  --sat: env(safe-area-inset-top, 0px);
+  --sab: env(safe-area-inset-bottom, 0px);
+  --sal: env(safe-area-inset-left, 0px);
+  --sar: env(safe-area-inset-right, 0px);
+
+  /* Contrato único de navegação mobile e ergonomia Apple HIG */
+  --ios-header-h: 52px;
+  --ios-tabbar-h: 56px;
+  --ios-touch-min: 44px;
+
+  /* Escala Única de Z-Index (elimina deadlocks entre Modais, Drawers e Confirm) */
+  --z-base: 1;
+  --z-sticky: 20;
+  --z-bottom-nav: 40;
+  --z-sheet-backdrop: 1000;
+  --z-sheet: 1010;
+  --z-modal-backdrop: 1100;
+  --z-modal: 1110;
+  --z-nested-sheet: 10200;
+  --z-popover: 10300;
+  --z-confirm: 10400;
+  --z-toast: 10500;
+  --z-lock: 20000;
+}
+
+/* ── Prevenção REAL de auto-zoom no Safari iOS (retrato <=768px E paisagem touch) ── */
+@media (max-width: 768px), (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+}
+
+/* ── Ergonomia de Toque Apple HIG ─────────────────────────────────────────── */
+button,
+a,
+[role="button"],
+[role="tab"],
+[role="checkbox"],
+[role="switch"],
+input,
+select,
+textarea,
+label {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* ── Feedback tátil imediato no toque (sem depender de hover) ─────────────── */
+.ios-tap {
+  transition: transform 110ms cubic-bezier(0.16, 1, 0.3, 1), opacity 110ms ease;
+}
+.ios-tap:active:not(:disabled) {
+  transform: scale(0.97);
+  opacity: 0.88;
+}
+
+/* ── Área clicável mínima Apple HIG (44x44px) no mobile/touch ────────────── */
+@media (max-width: 768px), (pointer: coarse) {
+  .ios-touch-target {
+    min-width: var(--ios-touch-min);
+    min-height: var(--ios-touch-min);
+  }
+  .ios-touch-h {
+    min-height: var(--ios-touch-min);
+  }
+}
+
+/* ── Números, moedas e datas alinhados sem jitter ─────────────────────────── */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Container padrão de rolagem vertical (corrige scroll travado no iOS) ─── */
+.ios-scroll-y {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: clip;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+
+/* Filhos diretos de coluna rolável não encolhem via Flexbox §4.5 */
+.ios-scroll-y > * {
+  flex-shrink: 0;
+}
+
+/* ── Trilha horizontal fluida com snap e sem scrollbar visível ────────────── */
+.ios-scroll-x {
+  display: flex;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  scroll-snap-type: x proximity;
+}
+.ios-scroll-x::-webkit-scrollbar {
+  display: none;
+}
+.ios-scroll-x > * {
+  flex-shrink: 0;
+  scroll-snap-align: start;
+}
+
+/* ── Wrapper para <select> nativo (restaura chevron após appearance: none) ── */
+.ios-select-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+.ios-select-wrap > select {
+  width: 100%;
+  padding-right: 32px !important;
+}
+.ios-select-wrap::after {
+  content: "";
+  position: absolute;
+  right: 11px;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  border-right: 1.8px solid rgba(255, 255, 255, 0.55);
+  border-bottom: 1.8px solid rgba(255, 255, 255, 0.55);
+  transform: translateY(-65%) rotate(45deg);
+  pointer-events: none;
+}
+
+/* ── Evitar efeito hover grudado em telas touch ───────────────────────────── */
+@media (hover: none) {
+  .hover-elevate:hover:not(.no-default-hover-elevate)::after,
+  .hover-elevate-2:hover:not(.no-default-hover-elevate)::after {
+    background-color: transparent !important;
+  }
+}
+
+/* ── Respiro consistente para páginas com padding responsivo ──────────────── */
+.ios-page-pad {
+  padding: 24px 28px;
+}
+@media (max-width: 768px) {
+  .ios-page-pad {
+    padding: 14px calc(14px + var(--sar)) 24px calc(14px + var(--sal));
+  }
+}
+
+/* ── Suporte a Bottom Sheet (vaul) com estética Teltech Dark ──────────────── */
+[vaul-drawer] {
+  touch-action: none;
+  will-change: transform;
+}
+[vaul-drawer-overlay] {
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+/* ── Sonner Toast posicionado com segurança longe da Dynamic Island / Tab Bar */
+[data-sonner-toaster] {
+  z-index: var(--z-toast) !important;
+}
+@media (max-width: 768px), (pointer: coarse) {
+  [data-sonner-toaster][data-y-position="top"] {
+    top: calc(var(--sat) + 12px) !important;
+  }
+  [data-sonner-toaster][data-y-position="bottom"] {
+    bottom: calc(var(--ios-tabbar-h) + var(--sab) + 12px) !important;
+  }
+}

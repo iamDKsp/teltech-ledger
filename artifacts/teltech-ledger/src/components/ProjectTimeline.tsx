@@ -2,7 +2,11 @@ import React, { useState, useEffect, useContext, useRef, useMemo, useCallback } 
 import { AppContext, Task, AvatarCluster, API } from "../TeltechLedger";
 import { useAuth } from "../lib/auth-context";
 import { TaskModal } from "./TaskModal";
-import { useIsMobile } from "../hooks/use-mobile";
+import { AnimatePresence } from "framer-motion";
+import { SlidingTabs, ConditionalAction } from "./motion";
+import { TimelineGanttSkeleton } from "./skeletons";
+import { useViewport } from "../hooks/use-mobile";
+import { ResponsiveSheet } from "./mobile/ResponsiveSheet";
 import { toast } from "sonner";
 import {
   Calendar,
@@ -22,6 +26,7 @@ import {
   FolderKanban,
   CheckCircle,
   TrendingUp,
+  SlidersHorizontal,
 } from "lucide-react";
 
 // ─── Interfaces ────────────────────────────────────────────────────────────────
@@ -110,13 +115,14 @@ export function ProjectTimeline() {
   const { token } = useAuth();
 
   // Estados principais
-  const isMobile = useIsMobile();
+  const { isMobile, isTablet, isTouch } = useViewport();
   const [mobileTimelineTab, setMobileTimelineTab] = useState<"tasks" | "gantt">("tasks");
   const [viewMode, setViewMode] = useState<ViewMode>("timeline");
   const [zoom, setZoom] = useState<ZoomLevel>("dias");
   const [groupBy, setGroupBy] = useState<GroupBy>("column");
   const [search, setSearch] = useState("");
   const [priorityFilter, setPriorityFilter] = useState<string>("all");
+  const [showFiltersSheet, setShowFiltersSheet] = useState(false);
   const [selectedTask, setSelectedTask] = useState<{ task: Task; colId: string } | null>(null);
 
   // Estados de dados
@@ -129,6 +135,9 @@ export function ProjectTimeline() {
 
   // Timeline Scroll & Date Range
   const timelineScrollRef = useRef<HTMLDivElement>(null);
+  const leftScrollRef = useRef<HTMLDivElement>(null);
+  const syncingScrollRef = useRef<"left" | "right" | null>(null);
+  const didDragRef = useRef(false);
   const [referenceDate] = useState<Date>(new Date());
 
   // ─── Carregar Dados do Projeto ───────────────────────────────────────────────
@@ -292,19 +301,22 @@ export function ProjectTimeline() {
 
   // Centralizar na data de "Hoje"
   const scrollToToday = useCallback(() => {
-    if (!timelineScrollRef.current) return;
+    const el = timelineScrollRef.current;
+    if (!el) return;
     const today = new Date();
     const diffTime = today.getTime() - timelineStartDate.getTime();
     const diffDays = diffTime / (1000 * 3600 * 24);
-    const scrollPos = diffDays * columnWidth - 250;
-    timelineScrollRef.current.scrollTo({ left: Math.max(0, scrollPos), behavior: "smooth" });
+    const centerOffset = Math.round((el.clientWidth || 320) * 0.35);
+    const scrollPos = diffDays * columnWidth - centerOffset;
+    el.scrollTo({ left: Math.max(0, scrollPos), behavior: "smooth" });
   }, [timelineStartDate, columnWidth]);
 
   useEffect(() => {
-    if (loading) return;
-    const timeout = setTimeout(scrollToToday, 250);
+    if (loading || viewMode !== "timeline") return;
+    if (isMobile && mobileTimelineTab !== "gantt") return;
+    const timeout = setTimeout(scrollToToday, 220);
     return () => clearTimeout(timeout);
-  }, [loading, zoom, scrollToToday]);
+  }, [loading, zoom, viewMode, isMobile, mobileTimelineTab, scrollToToday]);
 
   // Filtragem de Tarefas
   const filteredTasks = useMemo(() => {
@@ -413,7 +425,9 @@ export function ProjectTimeline() {
   const dragStartRef = useRef<{ startX: number; originalStartMs: number; originalDueMs: number } | null>(null);
 
   const handleMouseDownBar = (e: React.MouseEvent, task: TimelineTask) => {
+    if (isMobile || isTouch) return;
     e.stopPropagation();
+    didDragRef.current = false;
     setDraggingTaskId(task.id);
     dragStartRef.current = {
       startX: e.clientX,
@@ -424,6 +438,7 @@ export function ProjectTimeline() {
     const handleMouseMove = (moveEvent: MouseEvent) => {
       if (!dragStartRef.current) return;
       const dx = moveEvent.clientX - dragStartRef.current.startX;
+      if (Math.abs(dx) > 4) didDragRef.current = true;
       const dayDelta = Math.round(dx / columnWidth);
       if (dayDelta === 0) return;
 
@@ -449,6 +464,7 @@ export function ProjectTimeline() {
       const dx = upEvent.clientX - dragStartRef.current.startX;
       const dayDelta = Math.round(dx / columnWidth);
       if (dayDelta === 0) return;
+      didDragRef.current = true;
 
       const newDue = new Date(dragStartRef.current.originalDueMs + dayDelta * 86400000);
       try {
@@ -512,30 +528,18 @@ export function ProjectTimeline() {
   }, [daysArray]);
 
   if (loading && tasks.length === 0) {
-    return (
-      <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", minHeight: 400, gap: 14 }}>
-        <div
-          style={{
-            width: 36,
-            height: 36,
-            borderRadius: "50%",
-            border: "3px solid rgba(124,90,194,0.18)",
-            borderTopColor: "#9B6DE3",
-            animation: "spin 0.8s linear infinite",
-          }}
-        />
-        <span style={{ fontSize: 13, color: "#8E8E9A" }}>Carregando cronograma do projeto...</span>
-      </div>
-    );
+    return <TimelineGanttSkeleton isMobile={isMobile} />;
   }
 
+  const activeFiltersCount = (priorityFilter !== "all" ? 1 : 0) + (groupBy !== "column" ? 1 : 0);
+
   return (
-    <div style={{ flex: 1, display: "flex", flexDirection: "column", height: "100%", background: "#111113", overflow: "hidden" }}>
-      
+    <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", height: "100%", background: "#111113", overflow: "hidden" }}>
+
       {/* ─── Top Control Header ─────────────────────────────────────────────── */}
       <div
         style={{
-          padding: isMobile ? "10px 12px" : "14px 20px",
+          padding: isMobile ? "10px calc(12px + var(--sar)) 10px calc(12px + var(--sal))" : "14px 20px",
           background: "#161618",
           borderBottom: "1px solid rgba(255,255,255,0.06)",
           display: "flex",
@@ -548,165 +552,77 @@ export function ProjectTimeline() {
       >
         {/* Esquerda / Linha 1 no Mobile: Modos e Segmented Control */}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-          {/* View Mode Toggle Pill */}
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              background: "#202024",
-              border: "1px solid rgba(255,255,255,0.08)",
-              borderRadius: 8,
-              padding: 2,
-            }}
-          >
-            <button
-              onClick={() => setViewMode("timeline")}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: isMobile ? 4 : 7,
-                padding: isMobile ? "5px 10px" : "6px 14px",
-                borderRadius: 6,
-                background: viewMode === "timeline" ? "linear-gradient(135deg, #7C5AC2, #6044A8)" : "transparent",
-                color: viewMode === "timeline" ? "#FFFFFF" : "#888892",
-                fontWeight: viewMode === "timeline" ? 600 : 400,
-                fontSize: isMobile ? 11.5 : 12.5,
-                border: "none",
-                cursor: "pointer",
-                transition: "all 0.15s ease",
-                boxShadow: viewMode === "timeline" ? "0 2px 8px rgba(124,90,194,0.4)" : "none",
-              }}
-            >
-              <CalendarDays size={13} />
-              {isMobile ? "Cronograma" : "Linha do Tempo (Gantt)"}
-            </button>
-
-            <button
-              onClick={() => setViewMode("roadmap")}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: isMobile ? 4 : 7,
-                padding: isMobile ? "5px 10px" : "6px 14px",
-                borderRadius: 6,
-                background: viewMode === "roadmap" ? "linear-gradient(135deg, #7C5AC2, #6044A8)" : "transparent",
-                color: viewMode === "roadmap" ? "#FFFFFF" : "#888892",
-                fontWeight: viewMode === "roadmap" ? 600 : 400,
-                fontSize: isMobile ? 11.5 : 12.5,
-                border: "none",
-                cursor: "pointer",
-                transition: "all 0.15s ease",
-                boxShadow: viewMode === "roadmap" ? "0 2px 8px rgba(124,90,194,0.4)" : "none",
-              }}
-            >
-              <Milestone size={13} />
-              {isMobile ? "Marcos" : "Roadmap de Marcos"}
-            </button>
-          </div>
+          {/* View Mode Toggle Pill — SlidingTabs */}
+          <SlidingTabs
+            layoutId="timeline-view-mode-pill"
+            variant="pill"
+            size="sm"
+            value={viewMode}
+            onChange={(m) => setViewMode(m)}
+            items={[
+              {
+                id: "timeline",
+                label: isMobile ? "Cronograma" : "Linha do Tempo (Gantt)",
+                icon: <CalendarDays size={13} />,
+                activeBg: "linear-gradient(135deg, #7C5AC2, #6044A8)",
+                activeBorder: "rgba(155,109,227,0.5)",
+              },
+              {
+                id: "roadmap",
+                label: isMobile ? "Marcos" : "Roadmap de Marcos",
+                icon: <Milestone size={13} />,
+                activeBg: "linear-gradient(135deg, #7C5AC2, #6044A8)",
+                activeBorder: "rgba(155,109,227,0.5)",
+              },
+            ]}
+          />
 
           {/* Segmented Control no Mobile (Tarefas vs Gantt) */}
           {isMobile && viewMode === "timeline" && (
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                background: "#202024",
-                border: "1px solid rgba(255,255,255,0.08)",
-                borderRadius: 8,
-                padding: 2,
-              }}
-            >
-              <button
-                onClick={() => setMobileTimelineTab("tasks")}
-                style={{
-                  padding: "5px 10px",
-                  borderRadius: 6,
-                  border: "none",
-                  cursor: "pointer",
-                  fontSize: 11.5,
-                  fontWeight: mobileTimelineTab === "tasks" ? 600 : 400,
-                  background: mobileTimelineTab === "tasks" ? "rgba(124,90,194,0.3)" : "transparent",
-                  color: mobileTimelineTab === "tasks" ? "#fff" : "#888",
-                }}
-              >
-                Tarefas ({filteredTasks.length})
-              </button>
-              <button
-                onClick={() => setMobileTimelineTab("gantt")}
-                style={{
-                  padding: "5px 10px",
-                  borderRadius: 6,
-                  border: "none",
-                  cursor: "pointer",
-                  fontSize: 11.5,
-                  fontWeight: mobileTimelineTab === "gantt" ? 600 : 400,
-                  background: mobileTimelineTab === "gantt" ? "rgba(124,90,194,0.3)" : "transparent",
-                  color: mobileTimelineTab === "gantt" ? "#fff" : "#888",
-                }}
-              >
-                Gráfico Gantt
-              </button>
-            </div>
+            <SlidingTabs
+              layoutId="timeline-mobile-tab-pill"
+              variant="pill"
+              size="sm"
+              value={mobileTimelineTab}
+              onChange={(m) => setMobileTimelineTab(m)}
+              items={[
+                { id: "tasks", label: `Tarefas (${filteredTasks.length})` },
+                { id: "gantt", label: "Gráfico Gantt" },
+              ]}
+            />
           )}
 
-          {/* Seletor de Agrupamento (Apenas no Desktop) */}
+          {/* Seletor de Agrupamento (Desktop/Tablet) */}
           {!isMobile && viewMode === "timeline" && (
             <div style={{ display: "flex", alignItems: "center", gap: 6, marginLeft: 8 }}>
               <span style={{ fontSize: 12, color: "#666672" }}>Agrupar:</span>
-              <div
-                style={{
-                  display: "inline-flex",
-                  background: "#1c1c20",
-                  borderRadius: 6,
-                  border: "1px solid rgba(255,255,255,0.06)",
-                  padding: 2,
-                }}
-              >
-                <button
-                  onClick={() => setGroupBy("column")}
-                  style={{
-                    padding: "4px 10px",
-                    borderRadius: 4,
-                    fontSize: 11.5,
-                    border: "none",
-                    cursor: "pointer",
-                    background: groupBy === "column" ? "#2B2B32" : "transparent",
-                    color: groupBy === "column" ? "#E5E5EB" : "#777782",
-                    fontWeight: groupBy === "column" ? 600 : 400,
-                  }}
-                >
-                  Por Etapa
-                </button>
-                <button
-                  onClick={() => setGroupBy("assignee")}
-                  style={{
-                    padding: "4px 10px",
-                    borderRadius: 4,
-                    fontSize: 11.5,
-                    border: "none",
-                    cursor: "pointer",
-                    background: groupBy === "assignee" ? "#2B2B32" : "transparent",
-                    color: groupBy === "assignee" ? "#E5E5EB" : "#777782",
-                    fontWeight: groupBy === "assignee" ? 600 : 400,
-                  }}
-                >
-                  Por Membro
-                </button>
-              </div>
+              <SlidingTabs
+                layoutId="timeline-groupby-pill"
+                variant="pill"
+                size="sm"
+                value={groupBy}
+                onChange={(g) => setGroupBy(g)}
+                items={[
+                  { id: "column", label: "Por Etapa", activeBg: "#2B2B32", activeBorder: "rgba(255,255,255,0.12)" },
+                  { id: "assignee", label: "Por Membro", activeBg: "#2B2B32", activeBorder: "rgba(255,255,255,0.12)" },
+                ]}
+              />
             </div>
           )}
         </div>
 
         {/* Direita / Linha 2 no Mobile: Controles de Busca, Filtros, Zoom e Botão de Ação */}
-        <div style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 8,
-          overflowX: isMobile ? "auto" : "visible",
-          WebkitOverflowScrolling: "touch",
-          paddingBottom: isMobile ? 2 : 0,
-          scrollbarWidth: "none"
-        }}>
+        <div
+          className="no-scrollbar"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            overflowX: isMobile ? "auto" : "visible",
+            WebkitOverflowScrolling: "touch",
+            paddingBottom: isMobile ? 2 : 0,
+          }}
+        >
           {/* Campo de Busca Rápida */}
           <div
             style={{
@@ -716,12 +632,15 @@ export function ProjectTimeline() {
               background: "#1C1C20",
               border: "1px solid rgba(255,255,255,0.07)",
               borderRadius: 8,
-              padding: "5px 8px",
-              minWidth: isMobile ? 120 : 160,
-              flexShrink: 0
+              padding: isMobile ? "6px 10px" : "5px 8px",
+              minHeight: isMobile ? 38 : undefined,
+              flex: isMobile && viewMode === "timeline" && mobileTimelineTab === "tasks" ? 1 : undefined,
+              minWidth: isMobile ? 130 : 160,
+              flexShrink: 0,
+              boxSizing: "border-box",
             }}
           >
-            <Search size={12} color="#777" />
+            <Search size={13} color="#777" style={{ flexShrink: 0 }} />
             <input
               type="text"
               value={search}
@@ -732,89 +651,113 @@ export function ProjectTimeline() {
                 border: "none",
                 outline: "none",
                 color: "#E0E0E6",
-                fontSize: 12,
-                width: isMobile ? 80 : 110,
+                fontSize: isMobile ? 16 : 12,
+                flex: 1,
+                minWidth: 0,
+                width: isMobile ? "100%" : 110,
               }}
             />
-            {search && (
-              <X size={12} color="#777" style={{ cursor: "pointer" }} onClick={() => setSearch("")} />
-            )}
+            <div style={{ width: 18, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+              <ConditionalAction show={Boolean(search)} actionKey="timeline-clear-search">
+                <button
+                  type="button"
+                  className="btn-tactile"
+                  onClick={() => setSearch("")}
+                  aria-label="Limpar busca"
+                  style={{ background: "transparent", border: "none", padding: 0, display: "flex", color: "#888", cursor: "pointer" }}
+                >
+                  <X size={13} />
+                </button>
+              </ConditionalAction>
+            </div>
           </div>
 
-          {/* Filtro por Prioridade */}
-          <select
-            value={priorityFilter}
-            onChange={(e) => setPriorityFilter(e.target.value)}
-            style={{
-              background: "#1C1C20",
-              border: "1px solid rgba(255,255,255,0.07)",
-              borderRadius: 8,
-              padding: "5px 8px",
-              color: "#A1A1AA",
-              fontSize: 12,
-              outline: "none",
-              cursor: "pointer",
-              flexShrink: 0
-            }}
-          >
-            <option value="all">Prioridades</option>
-            <option value="urgent">Urgente</option>
-            <option value="high">Alta</option>
-            <option value="normal">Normal</option>
-            <option value="low">Baixa</option>
-          </select>
+          {/* Mobile: Botão Filtros (Prioridade + Agrupamento em Bottom Sheet) */}
+          {isMobile && viewMode === "timeline" ? (
+            <button
+              type="button"
+              className="ios-tap"
+              onClick={() => setShowFiltersSheet(true)}
+              style={{
+                minHeight: 38,
+                padding: "6px 12px",
+                borderRadius: 8,
+                background: activeFiltersCount > 0 ? "rgba(124,90,194,0.16)" : "#1C1C20",
+                border: `1px solid ${activeFiltersCount > 0 ? "rgba(124,90,194,0.4)" : "rgba(255,255,255,0.08)"}`,
+                color: activeFiltersCount > 0 ? "#c4b5fd" : "#d4d4d8",
+                fontSize: 12,
+                fontWeight: 600,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                cursor: "pointer",
+                flexShrink: 0,
+              }}
+            >
+              <SlidersHorizontal size={13} />
+              Filtros{activeFiltersCount > 0 ? ` (${activeFiltersCount})` : ""}
+            </button>
+          ) : (
+            /* Filtro por Prioridade (Desktop) */
+            <div className="ios-select-wrap" style={{ flexShrink: 0 }}>
+              <select
+                value={priorityFilter}
+                onChange={(e) => setPriorityFilter(e.target.value)}
+                style={{
+                  background: "#1C1C20",
+                  border: "1px solid rgba(255,255,255,0.07)",
+                  borderRadius: 8,
+                  padding: "5px 28px 5px 8px",
+                  color: "#A1A1AA",
+                  fontSize: 12,
+                  outline: "none",
+                  cursor: "pointer",
+                }}
+              >
+                <option value="all">Prioridades</option>
+                <option value="urgent">Urgente</option>
+                <option value="high">Alta</option>
+                <option value="normal">Normal</option>
+                <option value="low">Baixa</option>
+              </select>
+            </div>
+          )}
 
           {/* Controles de Zoom (Apenas na Linha do Tempo e quando Gantt está ativo) */}
           {viewMode === "timeline" && (!isMobile || mobileTimelineTab === "gantt") && (
             <>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  background: "#1C1C20",
-                  borderRadius: 8,
-                  border: "1px solid rgba(255,255,255,0.07)",
-                  padding: 2,
-                  flexShrink: 0
-                }}
-              >
-                {(["dias", "semanas", "meses"] as ZoomLevel[]).map((z) => (
-                  <button
-                    key={z}
-                    onClick={() => setZoom(z)}
-                    style={{
-                      padding: "4px 8px",
-                      borderRadius: 6,
-                      fontSize: 11,
-                      border: "none",
-                      cursor: "pointer",
-                      background: zoom === z ? "#2B2B32" : "transparent",
-                      color: zoom === z ? "#FFFFFF" : "#777782",
-                      fontWeight: zoom === z ? 600 : 400,
-                      textTransform: "capitalize",
-                    }}
-                  >
-                    {z}
-                  </button>
-                ))}
-              </div>
+              <SlidingTabs
+                layoutId="timeline-zoom-pill"
+                variant="pill"
+                size="sm"
+                value={zoom}
+                onChange={(z) => setZoom(z)}
+                items={(["dias", "semanas", "meses"] as ZoomLevel[]).map((z) => ({
+                  id: z,
+                  label: z.charAt(0).toUpperCase() + z.slice(1),
+                  activeBg: "#2B2B32",
+                  activeBorder: "rgba(255,255,255,0.12)",
+                }))}
+              />
 
               {/* Botão Hoje */}
               <button
+                type="button"
+                className="btn-tactile"
                 onClick={scrollToToday}
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
                   gap: 4,
-                  padding: "5px 9px",
+                  minHeight: isMobile ? 38 : 30,
+                  padding: isMobile ? "6px 12px" : "5px 9px",
                   borderRadius: 8,
                   background: "rgba(124,90,194,0.12)",
                   border: "1px solid rgba(124,90,194,0.3)",
-                  color: "#9B6DE3",
-                  fontSize: 11.5,
+                  color: "#a78bfa",
+                  fontSize: 12,
                   fontWeight: 600,
                   cursor: "pointer",
-                  transition: "all 0.15s ease",
                   flexShrink: 0
                 }}
                 title="Rolar para o dia de hoje"
@@ -828,24 +771,27 @@ export function ProjectTimeline() {
           {/* Botão de Criação */}
           {viewMode === "roadmap" && (
             <button
+              type="button"
+              className="ios-tap"
               onClick={() => setShowNewMilestoneModal(true)}
               style={{
                 display: "inline-flex",
                 alignItems: "center",
                 gap: 5,
-                padding: "6px 12px",
+                minHeight: isMobile ? 40 : 32,
+                padding: isMobile ? "8px 14px" : "6px 12px",
                 borderRadius: 8,
                 background: "linear-gradient(135deg, #7C5AC2, #6044A8)",
                 border: "none",
                 color: "#FFFFFF",
-                fontSize: 12,
+                fontSize: 12.5,
                 fontWeight: 600,
                 cursor: "pointer",
                 boxShadow: "0 2px 10px rgba(124,90,194,0.4)",
                 flexShrink: 0
               }}
             >
-              <Plus size={13} />
+              <Plus size={14} />
               Novo Marco
             </button>
           )}
@@ -855,7 +801,7 @@ export function ProjectTimeline() {
       {/* ─── Conteúdo Principal: Alternância entre Modos ───────────────────── */}
       {viewMode === "timeline" ? (
         filteredTasks.length === 0 ? (
-          <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: "40px 20px", textAlign: "center", color: "#8E8E9A" }}>
+          <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: "40px 20px", textAlign: "center", color: "#8E8E9A" }}>
             <CalendarDays size={48} color="#7C5AC2" style={{ marginBottom: 16, opacity: 0.8 }} />
             <h3 style={{ margin: "0 0 8px 0", fontSize: 16, fontWeight: 700, color: "#EDEDF0" }}>Nenhuma tarefa com prazo no projeto</h3>
             <p style={{ margin: 0, fontSize: 13, maxWidth: 360, lineHeight: 1.5, color: "#777782" }}>
@@ -866,14 +812,15 @@ export function ProjectTimeline() {
         /* ══════════════════════════════════════════════════════════════════════
            MODO 1: LINHA DO TEMPO / GANTT INTERATIVO
         ══════════════════════════════════════════════════════════════════════ */
-        <div style={{ flex: 1, display: "flex", overflow: "hidden", position: "relative" }}>
-          
+        <div style={{ flex: 1, minHeight: 0, display: "flex", overflow: "hidden", position: "relative" }}>
+
           {/* Painel Esquerdo: Lista de Tarefas / Grupos */}
           {(!isMobile || mobileTimelineTab === "tasks") && (
             <div
               style={{
-                width: isMobile ? "100%" : 320,
-                minWidth: isMobile ? "100%" : 320,
+                width: isMobile ? "100%" : isTablet ? 230 : 320,
+                minWidth: isMobile ? "100%" : isTablet ? 230 : 320,
+                minHeight: 0,
                 background: "#161618",
                 borderRight: isMobile ? "none" : "1px solid rgba(255,255,255,0.06)",
                 display: "flex",
@@ -886,36 +833,50 @@ export function ProjectTimeline() {
             <div
               style={{
                 height: 64,
+                flexShrink: 0,
                 padding: "0 16px",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
                 borderBottom: "1px solid rgba(255,255,255,0.06)",
                 background: "#18181C",
+                boxSizing: "border-box",
               }}
             >
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <Layers size={15} color="#A78BFA" />
-                <span style={{ fontSize: 13, fontWeight: 700, color: "#EDEDF0" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <Layers size={15} color="#A78BFA" style={{ flexShrink: 0 }} />
+                <span style={{ fontSize: 13, fontWeight: 700, color: "#EDEDF0", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   {groupBy === "column" ? "Etapas & Tarefas" : "Responsáveis"}
                 </span>
               </div>
-              <span style={{ fontSize: 11, color: "#666", background: "#222226", padding: "2px 7px", borderRadius: 10 }}>
+              <span className="tabular-nums" style={{ fontSize: 11, color: "#888", background: "#222226", padding: "2px 7px", borderRadius: 10, flexShrink: 0 }}>
                 {filteredTasks.length} {filteredTasks.length === 1 ? "tarefa" : "tarefas"}
               </span>
             </div>
 
             {/* Lista dos Grupos & Tarefas */}
-            <div style={{ flex: 1, overflowY: "auto", overflowX: "hidden" }}>
+            <div
+              ref={leftScrollRef}
+              onScroll={(e) => {
+                if (isMobile || !timelineScrollRef.current) return;
+                if (syncingScrollRef.current === "right") return;
+                syncingScrollRef.current = "left";
+                timelineScrollRef.current.scrollTop = e.currentTarget.scrollTop;
+                requestAnimationFrame(() => { syncingScrollRef.current = null; });
+              }}
+              style={{ flex: 1, minHeight: 0, overflowY: "auto", overflowX: "hidden", WebkitOverflowScrolling: "touch" }}
+            >
               {groupedTasks.map((group) => {
                 const isCollapsed = !!collapsedGroups[group.id];
                 return (
                   <div key={group.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.04)" }}>
-                    {/* Header do Grupo */}
+                    {/* Header do Grupo (altura fixa 38px para alinhamento exato com o Gantt) */}
                     <div
                       onClick={() => toggleGroupCollapse(group.id)}
                       style={{
-                        padding: "10px 14px",
+                        height: 38,
+                        boxSizing: "border-box",
+                        padding: "0 14px",
                         background: "rgba(255,255,255,0.02)",
                         display: "flex",
                         alignItems: "center",
@@ -925,13 +886,14 @@ export function ProjectTimeline() {
                         userSelect: "none",
                       }}
                     >
-                      <span style={{ color: "#777", display: "flex" }}>
+                      <span style={{ color: "#777", display: "flex", flexShrink: 0 }}>
                         {isCollapsed ? <ChevronRight size={14} /> : <ChevronLeft size={14} style={{ transform: "rotate(-90deg)" }} />}
                       </span>
-                      <span style={{ fontSize: 12.5, fontWeight: 600, color: "#E0E0E6", flex: 1 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 600, color: "#E0E0E6", flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                         {group.title}
                       </span>
                       <span
+                        className="tabular-nums"
                         style={{
                           fontSize: 10.5,
                           padding: "1px 6px",
@@ -939,6 +901,7 @@ export function ProjectTimeline() {
                           background: group.theme.badgeBg || "rgba(255,255,255,0.06)",
                           color: group.theme.text,
                           fontWeight: 600,
+                          flexShrink: 0,
                         }}
                       >
                         {group.tasks.length}
@@ -951,8 +914,10 @@ export function ProjectTimeline() {
                         <div
                           key={task.id}
                           onClick={() => handleOpenTask(task)}
+                          className="ios-tap"
                           style={{
                             height: 48,
+                            boxSizing: "border-box",
                             padding: "0 14px 0 26px",
                             display: "flex",
                             alignItems: "center",
@@ -961,10 +926,10 @@ export function ProjectTimeline() {
                             cursor: "pointer",
                             transition: "background 0.12s",
                           }}
-                          onMouseEnter={(e) => (e.currentTarget.style.background = "rgba(255,255,255,0.03)")}
-                          onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+                          onMouseEnter={(e) => { if (!isMobile) e.currentTarget.style.background = "rgba(255,255,255,0.03)"; }}
+                          onMouseLeave={(e) => { if (!isMobile) e.currentTarget.style.background = "transparent"; }}
                         >
-                          <div style={{ display: "flex", alignItems: "center", gap: 8, overflow: "hidden", flex: 1, paddingRight: 8 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, overflow: "hidden", flex: 1, minWidth: 0, paddingRight: 8 }}>
                             <span
                               style={{
                                 width: 7,
@@ -976,7 +941,7 @@ export function ProjectTimeline() {
                             />
                             <span
                               style={{
-                                fontSize: 12,
+                                fontSize: isMobile ? 13 : 12,
                                 color: "#D4D4D8",
                                 whiteSpace: "nowrap",
                                 overflow: "hidden",
@@ -990,7 +955,7 @@ export function ProjectTimeline() {
 
                           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                             {task.subtaskCount > 0 && (
-                              <span style={{ fontSize: 10.5, color: "#777", display: "inline-flex", alignItems: "center", gap: 3 }}>
+                              <span className="tabular-nums" style={{ fontSize: 10.5, color: "#888", display: "inline-flex", alignItems: "center", gap: 3 }}>
                                 <CheckCircle2 size={11} color={task.subtaskCompletedCount === task.subtaskCount ? "#10B981" : "#888"} />
                                 {task.subtaskCompletedCount}/{task.subtaskCount}
                               </span>
@@ -1012,8 +977,17 @@ export function ProjectTimeline() {
           {(!isMobile || mobileTimelineTab === "gantt") && (
             <div
               ref={timelineScrollRef}
+              onScroll={(e) => {
+                if (isMobile || !leftScrollRef.current) return;
+                if (syncingScrollRef.current === "left") return;
+                syncingScrollRef.current = "right";
+                leftScrollRef.current.scrollTop = e.currentTarget.scrollTop;
+                requestAnimationFrame(() => { syncingScrollRef.current = null; });
+              }}
               style={{
                 flex: 1,
+                minHeight: 0,
+                minWidth: 0,
                 width: isMobile ? "100%" : undefined,
                 overflowX: "auto",
                 overflowY: "auto",
@@ -1023,7 +997,7 @@ export function ProjectTimeline() {
               }}
             >
             <div style={{ minWidth: daysArray.length * columnWidth, position: "relative" }}>
-              
+
               {/* ─── Header da Régua Temporal ─────────────────────────────── */}
               <div
                 style={{
@@ -1035,13 +1009,13 @@ export function ProjectTimeline() {
                 }}
               >
                 {/* Linha dos Meses */}
-                <div style={{ display: "flex", borderBottom: "1px solid rgba(255,255,255,0.04)" }}>
+                <div style={{ display: "flex", borderBottom: "1px solid rgba(255,255,255,0.04)", height: 26, boxSizing: "border-box" }}>
                   {monthHeaders.map((m, idx) => (
                     <div
                       key={idx}
                       style={{
                         width: m.count * columnWidth,
-                        padding: "6px 12px",
+                        padding: "5px 12px",
                         fontSize: 11,
                         fontWeight: 700,
                         color: "#9B6DE3",
@@ -1051,6 +1025,7 @@ export function ProjectTimeline() {
                         whiteSpace: "nowrap",
                         overflow: "hidden",
                         textOverflow: "ellipsis",
+                        boxSizing: "border-box",
                       }}
                     >
                       {m.monthName}
@@ -1066,6 +1041,7 @@ export function ProjectTimeline() {
                     return (
                       <div
                         key={i}
+                        className="tabular-nums"
                         style={{
                           width: columnWidth,
                           height: 38,
@@ -1136,7 +1112,7 @@ export function ProjectTimeline() {
 
               {/* ─── Grid de Fundo e Linhas de Tarefas ───────────────────────── */}
               <div style={{ position: "relative" }}>
-                
+
                 {/* Linhas verticais do grid */}
                 <div
                   style={{
@@ -1167,14 +1143,42 @@ export function ProjectTimeline() {
                   const isCollapsed = !!collapsedGroups[group.id];
                   return (
                     <div key={group.id} style={{ position: "relative" }}>
-                      {/* Espaçador de Cabeçalho do Grupo */}
+                      {/* Espaçador de Cabeçalho do Grupo (sticky label no mobile) */}
                       <div
                         style={{
                           height: 38,
-                          background: "rgba(255,255,255,0.015)",
-                          borderBottom: "1px solid rgba(255,255,255,0.03)",
+                          boxSizing: "border-box",
+                          background: "rgba(255,255,255,0.02)",
+                          borderBottom: "1px solid rgba(255,255,255,0.04)",
+                          display: "flex",
+                          alignItems: "center",
                         }}
-                      />
+                      >
+                        {isMobile && (
+                          <div
+                            onClick={() => toggleGroupCollapse(group.id)}
+                            style={{
+                              position: "sticky",
+                              left: 10,
+                              zIndex: 12,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                              padding: "4px 10px",
+                              borderRadius: 8,
+                              background: "rgba(22,22,26,0.92)",
+                              border: `1px solid ${group.theme.border || "rgba(255,255,255,0.1)"}`,
+                              color: group.theme.text || "#E0E0E6",
+                              fontSize: 11.5,
+                              fontWeight: 700,
+                              cursor: "pointer",
+                            }}
+                          >
+                            <span>{group.title}</span>
+                            <span className="tabular-nums" style={{ opacity: 0.75 }}>({group.tasks.length})</span>
+                          </div>
+                        )}
+                      </div>
 
                       {/* Tarefas dentro do grupo */}
                       {!isCollapsed &&
@@ -1188,40 +1192,74 @@ export function ProjectTimeline() {
                               key={task.id}
                               style={{
                                 height: 48,
+                                boxSizing: "border-box",
                                 position: "relative",
                                 borderBottom: "1px solid rgba(255,255,255,0.02)",
                                 display: "flex",
                                 alignItems: "center",
                               }}
                             >
+                              {/* Sticky label de contexto no mobile (fica atrás da barra quando ela passa por cima) */}
+                              {isMobile && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenTask(task)}
+                                  style={{
+                                    position: "sticky",
+                                    left: 10,
+                                    zIndex: 3,
+                                    maxWidth: 136,
+                                    padding: "3px 8px",
+                                    borderRadius: 6,
+                                    background: "rgba(17,17,19,0.82)",
+                                    border: "1px solid rgba(255,255,255,0.07)",
+                                    color: "#a1a1aa",
+                                    fontSize: 11,
+                                    whiteSpace: "nowrap",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    cursor: "pointer",
+                                    fontFamily: "inherit",
+                                  }}
+                                >
+                                  {task.title}
+                                </button>
+                              )}
+
                               {/* Barra da Tarefa (Gantt Bar) */}
                               <div
                                 onMouseDown={(e) => handleMouseDownBar(e, task)}
-                                onDoubleClick={() => handleOpenTask(task)}
+                                onClick={() => {
+                                  if (didDragRef.current) {
+                                    didDragRef.current = false;
+                                    return;
+                                  }
+                                  handleOpenTask(task);
+                                }}
                                 style={{
                                   position: "absolute",
                                   left,
-                                  width,
-                                  height: 32,
+                                  width: isMobile ? Math.max(width, 96) : width,
+                                  height: isMobile ? 36 : 32,
                                   borderRadius: 8,
                                   background: theme.bg,
                                   border: `1px solid ${theme.border}`,
                                   boxShadow: isBeingDragged ? "0 8px 24px rgba(0,0,0,0.7)" : theme.glow,
-                                  cursor: isBeingDragged ? "grabbing" : "grab",
+                                  cursor: isMobile ? "pointer" : isBeingDragged ? "grabbing" : "grab",
                                   display: "flex",
                                   alignItems: "center",
                                   padding: "0 10px",
                                   gap: 8,
-                                  zIndex: isBeingDragged ? 30 : 5,
+                                  zIndex: isBeingDragged ? 30 : 6,
                                   overflow: "hidden",
                                   userSelect: "none",
                                   transition: isBeingDragged ? "none" : "box-shadow 0.15s, transform 0.12s",
                                 }}
                                 onMouseEnter={(e) => {
-                                  if (!isBeingDragged) e.currentTarget.style.transform = "translateY(-1px)";
+                                  if (!isBeingDragged && !isMobile) e.currentTarget.style.transform = "translateY(-1px)";
                                 }}
                                 onMouseLeave={(e) => {
-                                  if (!isBeingDragged) e.currentTarget.style.transform = "none";
+                                  if (!isBeingDragged && !isMobile) e.currentTarget.style.transform = "none";
                                 }}
                               >
                                 {/* Progresso de Subtarefas (Preenchimento Interno) */}
@@ -1276,7 +1314,7 @@ export function ProjectTimeline() {
                                   {/* Badges de Data e Progresso */}
                                   <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                                     {task.progress > 0 && (
-                                      <span style={{ fontSize: 10, fontWeight: 700, color: theme.text }}>
+                                      <span className="tabular-nums" style={{ fontSize: 10, fontWeight: 700, color: theme.text }}>
                                         {task.progress}%
                                       </span>
                                     )}
@@ -1302,15 +1340,15 @@ export function ProjectTimeline() {
         /* ══════════════════════════════════════════════════════════════════════
            MODO 2: ROADMAP ESTRATÉGICO DE MARCOS (MILESTONES & SPRINTS)
         ══════════════════════════════════════════════════════════════════════ */
-        <div style={{ flex: 1, overflowY: "auto", padding: isMobile ? "16px" : "24px 32px" }}>
-          
+        <div className="ios-scroll-y" style={{ padding: isMobile ? "14px calc(14px + var(--sar)) 28px calc(14px + var(--sal))" : "24px 32px", boxSizing: "border-box" }}>
+
           {/* Top Metric Cards */}
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: isMobile ? "1fr" : "repeat(auto-fit, minmax(210px, 1fr))",
-              gap: 16,
-              marginBottom: 32,
+              gridTemplateColumns: isMobile ? "repeat(2, minmax(0, 1fr))" : "repeat(auto-fit, minmax(210px, 1fr))",
+              gap: isMobile ? 10 : 16,
+              marginBottom: isMobile ? 22 : 32,
             }}
           >
             {/* Card 1: Total de Marcos */}
@@ -1319,16 +1357,17 @@ export function ProjectTimeline() {
                 background: "#161618",
                 border: "1px solid rgba(255,255,255,0.06)",
                 borderRadius: 12,
-                padding: "16px 20px",
+                padding: isMobile ? "12px 14px" : "16px 20px",
                 display: "flex",
                 alignItems: "center",
-                gap: 14,
+                gap: isMobile ? 10 : 14,
+                minWidth: 0,
               }}
             >
               <div
                 style={{
-                  width: 44,
-                  height: 44,
+                  width: isMobile ? 36 : 44,
+                  height: isMobile ? 36 : 44,
                   borderRadius: 10,
                   background: "rgba(124,90,194,0.12)",
                   border: "1px solid rgba(124,90,194,0.25)",
@@ -1336,13 +1375,14 @@ export function ProjectTimeline() {
                   alignItems: "center",
                   justifyContent: "center",
                   color: "#9B6DE3",
+                  flexShrink: 0,
                 }}
               >
-                <Target size={22} />
+                <Target size={isMobile ? 18 : 22} />
               </div>
-              <div>
-                <div style={{ fontSize: 12, color: "#888894" }}>Total de Marcos</div>
-                <div style={{ fontSize: 22, fontWeight: 700, color: "#EDEDF0" }}>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: isMobile ? 11 : 12, color: "#888894", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Total de Marcos</div>
+                <div className="tabular-nums" style={{ fontSize: isMobile ? 20 : 22, fontWeight: 700, color: "#EDEDF0" }}>
                   {milestones.length}
                 </div>
               </div>
@@ -1354,16 +1394,17 @@ export function ProjectTimeline() {
                 background: "#161618",
                 border: "1px solid rgba(255,255,255,0.06)",
                 borderRadius: 12,
-                padding: "16px 20px",
+                padding: isMobile ? "12px 14px" : "16px 20px",
                 display: "flex",
                 alignItems: "center",
-                gap: 14,
+                gap: isMobile ? 10 : 14,
+                minWidth: 0,
               }}
             >
               <div
                 style={{
-                  width: 44,
-                  height: 44,
+                  width: isMobile ? 36 : 44,
+                  height: isMobile ? 36 : 44,
                   borderRadius: 10,
                   background: "rgba(16,185,129,0.12)",
                   border: "1px solid rgba(16,185,129,0.25)",
@@ -1371,13 +1412,14 @@ export function ProjectTimeline() {
                   alignItems: "center",
                   justifyContent: "center",
                   color: "#10B981",
+                  flexShrink: 0,
                 }}
               >
-                <CheckCircle size={22} />
+                <CheckCircle size={isMobile ? 18 : 22} />
               </div>
-              <div>
-                <div style={{ fontSize: 12, color: "#888894" }}>Marcos Concluídos</div>
-                <div style={{ fontSize: 22, fontWeight: 700, color: "#10B981" }}>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: isMobile ? 11 : 12, color: "#888894", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Concluídos</div>
+                <div className="tabular-nums" style={{ fontSize: isMobile ? 20 : 22, fontWeight: 700, color: "#10B981" }}>
                   {milestones.filter((m) => m.status === "concluido").length}
                 </div>
               </div>
@@ -1389,16 +1431,17 @@ export function ProjectTimeline() {
                 background: "#161618",
                 border: "1px solid rgba(255,255,255,0.06)",
                 borderRadius: 12,
-                padding: "16px 20px",
+                padding: isMobile ? "12px 14px" : "16px 20px",
                 display: "flex",
                 alignItems: "center",
-                gap: 14,
+                gap: isMobile ? 10 : 14,
+                minWidth: 0,
               }}
             >
               <div
                 style={{
-                  width: 44,
-                  height: 44,
+                  width: isMobile ? 36 : 44,
+                  height: isMobile ? 36 : 44,
                   borderRadius: 10,
                   background: "rgba(59,130,246,0.12)",
                   border: "1px solid rgba(59,130,246,0.25)",
@@ -1406,13 +1449,14 @@ export function ProjectTimeline() {
                   alignItems: "center",
                   justifyContent: "center",
                   color: "#3B82F6",
+                  flexShrink: 0,
                 }}
               >
-                <TrendingUp size={22} />
+                <TrendingUp size={isMobile ? 18 : 22} />
               </div>
-              <div>
-                <div style={{ fontSize: 12, color: "#888894" }}>No Prazo</div>
-                <div style={{ fontSize: 22, fontWeight: 700, color: "#60A5FA" }}>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: isMobile ? 11 : 12, color: "#888894", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>No Prazo</div>
+                <div className="tabular-nums" style={{ fontSize: isMobile ? 20 : 22, fontWeight: 700, color: "#60A5FA" }}>
                   {milestones.filter((m) => m.status === "no_prazo").length}
                 </div>
               </div>
@@ -1424,16 +1468,17 @@ export function ProjectTimeline() {
                 background: "#161618",
                 border: "1px solid rgba(255,255,255,0.06)",
                 borderRadius: 12,
-                padding: "16px 20px",
+                padding: isMobile ? "12px 14px" : "16px 20px",
                 display: "flex",
                 alignItems: "center",
-                gap: 14,
+                gap: isMobile ? 10 : 14,
+                minWidth: 0,
               }}
             >
               <div
                 style={{
-                  width: 44,
-                  height: 44,
+                  width: isMobile ? 36 : 44,
+                  height: isMobile ? 36 : 44,
                   borderRadius: 10,
                   background: "rgba(245,158,11,0.12)",
                   border: "1px solid rgba(245,158,11,0.25)",
@@ -1441,13 +1486,14 @@ export function ProjectTimeline() {
                   alignItems: "center",
                   justifyContent: "center",
                   color: "#F59E0B",
+                  flexShrink: 0,
                 }}
               >
-                <FolderKanban size={22} />
+                <FolderKanban size={isMobile ? 18 : 22} />
               </div>
-              <div>
-                <div style={{ fontSize: 12, color: "#888894" }}>Tarefas no Projeto</div>
-                <div style={{ fontSize: 22, fontWeight: 700, color: "#EDEDF0" }}>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: isMobile ? 11 : 12, color: "#888894", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Tarefas</div>
+                <div className="tabular-nums" style={{ fontSize: isMobile ? 20 : 22, fontWeight: 700, color: "#EDEDF0" }}>
                   {tasks.length}
                 </div>
               </div>
@@ -1456,12 +1502,12 @@ export function ProjectTimeline() {
 
           {/* ─── Trilha do Roadmap (Spine Timeline) ────────────────────────────── */}
           <div style={{ maxWidth: 860, margin: "0 auto", position: "relative" }}>
-            
+
             {/* Linha vertical conectora de progresso */}
             <div
               style={{
                 position: "absolute",
-                left: 27,
+                left: isMobile ? 19 : 27,
                 top: 24,
                 bottom: 24,
                 width: 2,
@@ -1471,7 +1517,7 @@ export function ProjectTimeline() {
             />
 
             {/* Lista dos Cards de Marcos */}
-            <div style={{ display: "flex", flexDirection: "column", gap: 24, position: "relative", zIndex: 2 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: isMobile ? 16 : 24, position: "relative", zIndex: 2 }}>
               {milestones.map((m, index) => {
                 const isConcluido = m.status === "concluido";
                 const isEmRisco = m.status === "em_risco";
@@ -1482,7 +1528,6 @@ export function ProjectTimeline() {
                 else if (isEmRisco) statusBadge = { label: "Atenção", bg: "rgba(245,158,11,0.12)", border: "rgba(245,158,11,0.3)", color: "#F59E0B" };
                 else if (isAtrasado) statusBadge = { label: "Atrasado", bg: "rgba(239,68,68,0.12)", border: "rgba(239,68,68,0.3)", color: "#EF4444" };
 
-                // Progresso simulado ou baseado nas tarefas
                 const progressPct = isConcluido ? 100 : Math.min(85, Math.round(((index + 1) / (milestones.length + 1)) * 100));
 
                 return (
@@ -1491,14 +1536,14 @@ export function ProjectTimeline() {
                     style={{
                       display: "flex",
                       alignItems: "flex-start",
-                      gap: 20,
+                      gap: isMobile ? 12 : 20,
                     }}
                   >
                     {/* Nó Losango / Check Icon */}
                     <div
                       style={{
-                        width: 56,
-                        height: 56,
+                        width: isMobile ? 40 : 56,
+                        height: isMobile ? 40 : 56,
                         borderRadius: "50%",
                         background: "#161618",
                         border: `2px solid ${isConcluido ? "#10B981" : "#7C5AC2"}`,
@@ -1511,12 +1556,12 @@ export function ProjectTimeline() {
                       }}
                     >
                       {isConcluido ? (
-                        <Check size={24} color="#10B981" strokeWidth={3} />
+                        <Check size={isMobile ? 18 : 24} color="#10B981" strokeWidth={3} />
                       ) : (
                         <div
                           style={{
-                            width: 14,
-                            height: 14,
+                            width: isMobile ? 11 : 14,
+                            height: isMobile ? 11 : 14,
                             background: "#9B6DE3",
                             transform: "rotate(45deg)",
                             borderRadius: 2,
@@ -1529,30 +1574,35 @@ export function ProjectTimeline() {
                     <div
                       style={{
                         flex: 1,
+                        minWidth: 0,
                         background: "rgba(24,24,28,0.95)",
                         backdropFilter: "blur(16px)",
                         border: "1px solid rgba(255,255,255,0.08)",
                         borderRadius: 14,
-                        padding: "20px 24px",
+                        padding: isMobile ? "14px 16px" : "20px 24px",
                         boxShadow: "0 10px 30px rgba(0,0,0,0.4)",
                         transition: "border-color 0.2s, transform 0.2s",
                       }}
                       onMouseEnter={(e) => {
-                        e.currentTarget.style.borderColor = "rgba(124,90,194,0.4)";
-                        e.currentTarget.style.transform = "translateY(-2px)";
+                        if (!isMobile) {
+                          e.currentTarget.style.borderColor = "rgba(124,90,194,0.4)";
+                          e.currentTarget.style.transform = "translateY(-2px)";
+                        }
                       }}
                       onMouseLeave={(e) => {
-                        e.currentTarget.style.borderColor = "rgba(255,255,255,0.08)";
-                        e.currentTarget.style.transform = "none";
+                        if (!isMobile) {
+                          e.currentTarget.style.borderColor = "rgba(255,255,255,0.08)";
+                          e.currentTarget.style.transform = "none";
+                        }
                       }}
                     >
                       {/* Topo do Card: Título, Data e Badge de Status */}
-                      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
-                        <div>
-                          <h3 style={{ margin: "0 0 6px 0", fontSize: 16, fontWeight: 700, color: "#EDEDF0" }}>
+                      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <h3 style={{ margin: "0 0 6px 0", fontSize: isMobile ? 15 : 16, fontWeight: 700, color: "#EDEDF0", overflowWrap: "anywhere" }}>
                             {m.title}
                           </h3>
-                          <p style={{ margin: 0, fontSize: 13, color: "#8E8E9A", lineHeight: 1.5 }}>
+                          <p style={{ margin: 0, fontSize: 13, color: "#8E8E9A", lineHeight: 1.5, overflowWrap: "anywhere" }}>
                             {m.description}
                           </p>
                         </div>
@@ -1568,6 +1618,7 @@ export function ProjectTimeline() {
                             fontSize: 11.5,
                             fontWeight: 600,
                             whiteSpace: "nowrap",
+                            flexShrink: 0,
                           }}
                         >
                           {statusBadge.label}
@@ -1575,10 +1626,10 @@ export function ProjectTimeline() {
                       </div>
 
                       {/* Barra de Progresso */}
-                      <div style={{ marginTop: 20 }}>
+                      <div style={{ marginTop: 16 }}>
                         <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 6 }}>
                           <span style={{ color: "#777" }}>Progresso de Conclusão</span>
-                          <span style={{ fontWeight: 600, color: isConcluido ? "#10B981" : "#9B6DE3" }}>
+                          <span className="tabular-nums" style={{ fontWeight: 600, color: isConcluido ? "#10B981" : "#9B6DE3" }}>
                             {progressPct}%
                           </span>
                         </div>
@@ -1591,9 +1642,11 @@ export function ProjectTimeline() {
                           }}
                         >
                           <div
+                            className="progress-bar-gpu"
                             style={{
                               height: "100%",
-                              width: `${progressPct}%`,
+                              width: "100%",
+                              transform: `scaleX(${Math.max(0, Math.min(1, progressPct / 100))})`,
                               borderRadius: 10,
                               background: isConcluido
                                 ? "linear-gradient(90deg, #10B981, #34D399)"
@@ -1601,7 +1654,6 @@ export function ProjectTimeline() {
                               boxShadow: isConcluido
                                 ? "0 0 10px rgba(16,185,129,0.5)"
                                 : "0 0 10px rgba(124,90,194,0.5)",
-                              transition: "width 0.4s ease",
                             }}
                           />
                         </div>
@@ -1610,22 +1662,24 @@ export function ProjectTimeline() {
                       {/* Rodapé do Card: Data Alvo e Ações Rápidas */}
                       <div
                         style={{
-                          marginTop: 18,
-                          paddingTop: 14,
+                          marginTop: 16,
+                          paddingTop: 12,
                           borderTop: "1px solid rgba(255,255,255,0.05)",
                           display: "flex",
                           alignItems: "center",
                           justifyContent: "space-between",
+                          flexWrap: "wrap",
+                          gap: 10,
                           fontSize: 12,
                         }}
                       >
-                        <div style={{ display: "flex", alignItems: "center", gap: 7, color: "#888894" }}>
+                        <div className="tabular-nums" style={{ display: "flex", alignItems: "center", gap: 7, color: "#888894" }}>
                           <Calendar size={14} color="#7C5AC2" />
                           <span>Data Alvo:</span>
                           <span style={{ color: "#CCC", fontWeight: 500 }}>
                             {new Date(m.targetDate + "T12:00:00").toLocaleDateString("pt-BR", {
                               day: "2-digit",
-                              month: "long",
+                              month: "short",
                               year: "numeric",
                             })}
                           </span>
@@ -1633,6 +1687,8 @@ export function ProjectTimeline() {
 
                         {/* Botão de Alternar Status */}
                         <button
+                          type="button"
+                          className="ios-tap"
                           onClick={() => {
                             const newStatus = isConcluido ? "no_prazo" : "concluido";
                             const updated = milestones.map((item) =>
@@ -1641,15 +1697,19 @@ export function ProjectTimeline() {
                             saveMilestones(updated);
                           }}
                           style={{
-                            background: "transparent",
-                            border: "none",
-                            color: isConcluido ? "#888" : "#9B6DE3",
+                            background: isConcluido ? "rgba(255,255,255,0.04)" : "rgba(124,90,194,0.14)",
+                            border: `1px solid ${isConcluido ? "rgba(255,255,255,0.08)" : "rgba(124,90,194,0.3)"}`,
+                            borderRadius: 8,
+                            minHeight: isMobile ? 40 : 32,
+                            padding: "6px 12px",
+                            color: isConcluido ? "#aaa" : "#c4b5fd",
                             fontSize: 12,
                             fontWeight: 600,
                             cursor: "pointer",
                             display: "inline-flex",
                             alignItems: "center",
                             gap: 5,
+                            fontFamily: "inherit",
                           }}
                         >
                           {isConcluido ? "Reabrir Marco" : "Marcar como Concluído"}
@@ -1665,7 +1725,91 @@ export function ProjectTimeline() {
         </div>
       )}
 
-      {/* ─── Modal para Criar Novo Marco ────────────────────────────────────── */}
+      {/* ─── Sheet de Filtros & Agrupamento (Mobile) ───────────────────────── */}
+      <ResponsiveSheet
+        open={showFiltersSheet}
+        onClose={() => setShowFiltersSheet(false)}
+        title="Filtros do Cronograma"
+        layer="sheet"
+        footer={
+          <button
+            type="button"
+            className="ios-tap"
+            onClick={() => setShowFiltersSheet(false)}
+            style={{ width: "100%", minHeight: 44, borderRadius: 10, background: "linear-gradient(135deg,#7C5AC2,#6044A8)", border: "none", color: "#fff", fontSize: 14, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}
+          >
+            Aplicar
+          </button>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+          <div>
+            <div style={{ fontSize: 11, fontWeight: 700, color: "#888", letterSpacing: "0.06em", textTransform: "uppercase", marginBottom: 8 }}>Agrupar por</div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+              {([
+                { id: "column", label: "Por Etapa" },
+                { id: "assignee", label: "Por Membro" },
+              ] as const).map(opt => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className="ios-tap"
+                  onClick={() => setGroupBy(opt.id)}
+                  style={{
+                    minHeight: 44,
+                    borderRadius: 10,
+                    background: groupBy === opt.id ? "rgba(124,90,194,0.16)" : "rgba(255,255,255,0.03)",
+                    border: `1px solid ${groupBy === opt.id ? "rgba(124,90,194,0.45)" : "rgba(255,255,255,0.08)"}`,
+                    color: groupBy === opt.id ? "#c4b5fd" : "#ccc",
+                    fontSize: 13,
+                    fontWeight: 600,
+                    cursor: "pointer",
+                    fontFamily: "inherit",
+                  }}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <div style={{ fontSize: 11, fontWeight: 700, color: "#888", letterSpacing: "0.06em", textTransform: "uppercase", marginBottom: 8 }}>Prioridade</div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              {[
+                { id: "all", label: "Todas" },
+                { id: "urgent", label: "Urgente" },
+                { id: "high", label: "Alta" },
+                { id: "normal", label: "Normal" },
+                { id: "low", label: "Baixa" },
+              ].map(opt => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className="ios-tap"
+                  onClick={() => setPriorityFilter(opt.id)}
+                  style={{
+                    minHeight: 40,
+                    padding: "6px 14px",
+                    borderRadius: 20,
+                    background: priorityFilter === opt.id ? "rgba(124,90,194,0.18)" : "rgba(255,255,255,0.03)",
+                    border: `1px solid ${priorityFilter === opt.id ? "rgba(124,90,194,0.45)" : "rgba(255,255,255,0.08)"}`,
+                    color: priorityFilter === opt.id ? "#c4b5fd" : "#ccc",
+                    fontSize: 13,
+                    fontWeight: 600,
+                    cursor: "pointer",
+                    fontFamily: "inherit",
+                  }}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </ResponsiveSheet>
+
+      {/* ─── Modal para Criar Novo Marco ───────────────────────────────────── */}
       {showNewMilestoneModal && (
         <CreateMilestoneModal
           onClose={() => setShowNewMilestoneModal(false)}
@@ -1676,15 +1820,18 @@ export function ProjectTimeline() {
         />
       )}
 
-      {/* ─── Modal de Edição de Tarefas (TaskModal) ─────────────────────────── */}
+      {/* ─── Modal de Edição de Tarefas (TaskModal) — AnimatePresence ───────── */}
+      <AnimatePresence>
       {selectedTask && (
         <TaskModal
+          key="timeline-task-modal"
           task={selectedTask.task}
           colId={selectedTask.colId}
           onClose={() => setSelectedTask(null)}
           onSave={loadProjectBoard}
         />
       )}
+      </AnimatePresence>
     </div>
   );
 }
@@ -1698,6 +1845,7 @@ function CreateMilestoneModal({
   onClose: () => void;
   onSave: (m: MilestoneItem) => void;
 }) {
+  const { isMobile } = useViewport();
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [targetDate, setTargetDate] = useState(
@@ -1720,69 +1868,128 @@ function CreateMilestoneModal({
   };
 
   return (
-    <div
-      style={{
-        position: "fixed",
-        inset: 0,
-        background: "rgba(0,0,0,0.75)",
-        backdropFilter: "blur(8px)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        zIndex: 9999,
-        padding: 20,
-      }}
-      onClick={onClose}
+    <ResponsiveSheet
+      open
+      onClose={onClose}
+      title="Novo Marco do Projeto"
+      icon={<Milestone size={18} color="#9B6DE3" />}
+      desktopWidth={480}
+      layer="modal"
+      onSubmit={handleSubmit}
+      footer={
+        <>
+          <button
+            type="button"
+            className="btn-tactile"
+            onClick={onClose}
+            style={{
+              flex: isMobile ? 1 : undefined,
+              minHeight: 44,
+              padding: "10px 16px",
+              borderRadius: 9,
+              background: "rgba(255,255,255,0.06)",
+              border: "1px solid rgba(255,255,255,0.1)",
+              color: "#ccc",
+              fontSize: 13,
+              cursor: "pointer",
+              fontFamily: "inherit",
+            }}
+          >
+            Cancelar
+          </button>
+          <button
+            type="submit"
+            className="btn-tactile"
+            style={{
+              flex: isMobile ? 1.4 : undefined,
+              minHeight: 44,
+              padding: "10px 18px",
+              borderRadius: 9,
+              background: "linear-gradient(135deg, #7C5AC2, #6044A8)",
+              border: "none",
+              color: "#FFFFFF",
+              fontSize: 13,
+              fontWeight: 600,
+              cursor: "pointer",
+              boxShadow: "0 2px 10px rgba(124,90,194,0.4)",
+              fontFamily: "inherit",
+            }}
+          >
+            Salvar Marco
+          </button>
+        </>
+      }
     >
-      <div
-        style={{
-          width: "100%",
-          maxWidth: 480,
-          background: "#18181C",
-          border: "1px solid rgba(255,255,255,0.1)",
-          borderRadius: 16,
-          boxShadow: "0 24px 60px rgba(0,0,0,0.8)",
-          overflow: "hidden",
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div
-          style={{
-            padding: "18px 24px",
-            borderBottom: "1px solid rgba(255,255,255,0.06)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
-            <Milestone size={18} color="#9B6DE3" />
-            <span style={{ fontSize: 16, fontWeight: 700, color: "#EDEDF0" }}>
-              Novo Marco do Projeto
-            </span>
-          </div>
-          <X size={18} color="#777" style={{ cursor: "pointer" }} onClick={onClose} />
+      <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+        <div>
+          <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#8E8E9A", marginBottom: 6 }}>
+            Título do Marco
+          </label>
+          <input
+            type="text"
+            required
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Ex: Release Beta v1.0 ou Lançamento de Marketing"
+            style={{
+              width: "100%",
+              padding: "10px 12px",
+              minHeight: 44,
+              background: "#222228",
+              border: "1px solid rgba(255,255,255,0.08)",
+              borderRadius: 8,
+              color: "#EDEDF0",
+              fontSize: isMobile ? 16 : 13,
+              outline: "none",
+              boxSizing: "border-box",
+            }}
+          />
         </div>
 
-        <form onSubmit={handleSubmit} style={{ padding: 24, display: "flex", flexDirection: "column", gap: 16 }}>
+        <div>
+          <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#8E8E9A", marginBottom: 6 }}>
+            Descrição / Entregáveis
+          </label>
+          <textarea
+            rows={3}
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="Descreva as principais entregas que compõem este marco..."
+            style={{
+              width: "100%",
+              padding: "10px 12px",
+              background: "#222228",
+              border: "1px solid rgba(255,255,255,0.08)",
+              borderRadius: 8,
+              color: "#EDEDF0",
+              fontSize: isMobile ? 16 : 13,
+              outline: "none",
+              boxSizing: "border-box",
+              resize: "vertical",
+              fontFamily: "inherit",
+            }}
+          />
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 12 }}>
           <div>
             <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#8E8E9A", marginBottom: 6 }}>
-              Título do Marco
+              Data Alvo
             </label>
             <input
-              type="text"
+              type="date"
               required
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="Ex: Release Beta v1.0 ou Lançamento de Marketing"
+              value={targetDate}
+              onChange={(e) => setTargetDate(e.target.value)}
               style={{
                 width: "100%",
-                padding: "10px 12px",
+                padding: "9px 12px",
+                minHeight: 44,
                 background: "#222228",
                 border: "1px solid rgba(255,255,255,0.08)",
                 borderRadius: 8,
                 color: "#EDEDF0",
-                fontSize: 13,
+                fontSize: 16,
                 outline: "none",
                 boxSizing: "border-box",
               }}
@@ -1791,62 +1998,16 @@ function CreateMilestoneModal({
 
           <div>
             <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#8E8E9A", marginBottom: 6 }}>
-              Descrição / Entregáveis
+              Status Inicial
             </label>
-            <textarea
-              rows={3}
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              placeholder="Descreva as principais entregas que compõem este marco..."
-              style={{
-                width: "100%",
-                padding: "10px 12px",
-                background: "#222228",
-                border: "1px solid rgba(255,255,255,0.08)",
-                borderRadius: 8,
-                color: "#EDEDF0",
-                fontSize: 13,
-                outline: "none",
-                boxSizing: "border-box",
-                resize: "vertical",
-              }}
-            />
-          </div>
-
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: 12 }}>
-            <div>
-              <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#8E8E9A", marginBottom: 6 }}>
-                Data Alvo
-              </label>
-              <input
-                type="date"
-                required
-                value={targetDate}
-                onChange={(e) => setTargetDate(e.target.value)}
-                style={{
-                  width: "100%",
-                  padding: "9px 12px",
-                  background: "#222228",
-                  border: "1px solid rgba(255,255,255,0.08)",
-                  borderRadius: 8,
-                  color: "#EDEDF0",
-                  fontSize: 16,
-                  outline: "none",
-                  boxSizing: "border-box",
-                }}
-              />
-            </div>
-
-            <div>
-              <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#8E8E9A", marginBottom: 6 }}>
-                Status Inicial
-              </label>
+            <div className="ios-select-wrap">
               <select
                 value={status}
                 onChange={(e) => setStatus(e.target.value as any)}
                 style={{
                   width: "100%",
                   padding: "9px 12px",
+                  minHeight: 44,
                   background: "#222228",
                   border: "1px solid rgba(255,255,255,0.08)",
                   borderRadius: 8,
@@ -1863,42 +2024,8 @@ function CreateMilestoneModal({
               </select>
             </div>
           </div>
-
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 12 }}>
-            <button
-              type="button"
-              onClick={onClose}
-              style={{
-                padding: "8px 16px",
-                borderRadius: 8,
-                background: "transparent",
-                border: "1px solid rgba(255,255,255,0.1)",
-                color: "#999",
-                fontSize: 13,
-                cursor: "pointer",
-              }}
-            >
-              Cancelar
-            </button>
-            <button
-              type="submit"
-              style={{
-                padding: "8px 18px",
-                borderRadius: 8,
-                background: "linear-gradient(135deg, #7C5AC2, #6044A8)",
-                border: "none",
-                color: "#FFFFFF",
-                fontSize: 13,
-                fontWeight: 600,
-                cursor: "pointer",
-                boxShadow: "0 2px 10px rgba(124,90,194,0.4)",
-              }}
-            >
-              Salvar Marco
-            </button>
-          </div>
-        </form>
+        </div>
       </div>
-    </div>
+    </ResponsiveSheet>
   );
 }

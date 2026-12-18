@@ -149,7 +149,7 @@ export function TestSender({
                 setExists(null);
               }}
               className={cn(
-                "mt-2 w-full rounded-xl border p-3 text-left text-xs transition",
+                "mt-2 min-h-[44px] w-full rounded-xl border p-3 text-left text-xs transition",
                 target === "custom" ? "border-primary/60 bg-primary/10 text-foreground" : "border-dashed border-border text-muted-foreground hover:border-primary/40 hover:text-foreground",
               )}
             >
@@ -177,8 +177,9 @@ export function TestSender({
                 error={exists === false ? "Este número não possui WhatsApp." : undefined}
                 hint={exists === true ? undefined : "Ex: 14 99836-4338"}
               >
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2 sm:flex-nowrap">
                   <TextInput
+                    className="min-w-0 flex-1"
                     value={phone}
                     onChange={(event) => {
                       setPhone(event.target.value);
@@ -218,7 +219,7 @@ export function TestSender({
                       onClick={() => setKind(option.kind)}
                       aria-pressed={active}
                       className={cn(
-                        "flex items-center gap-2 rounded-lg border px-3 py-2.5 text-left text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
+                        "flex min-h-[44px] items-center gap-2 rounded-lg border px-3 py-2.5 text-left text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
                         active ? "border-primary/60 bg-primary/10 text-foreground" : "border-border bg-background/40 text-muted-foreground hover:border-primary/30 hover:text-foreground",
                       )}
                     >
@@ -244,7 +245,10 @@ export function TestSender({
             </p>
           )}
 
-          <div className="flex justify-end">
+          <div className="flex flex-col items-stretch justify-end gap-2 sm:flex-row sm:items-center">
+            {disabledReason && (
+              <span className="text-xs text-muted-foreground sm:mr-auto">{disabledReason}</span>
+            )}
             <Btn variant="primary" icon={<Send size={15} />} loading={sending} disabled={Boolean(disabledReason)} tip={disabledReason ?? "Envia agora, sem fila. O resultado aparece ao lado."} onClick={() => void send()}>
               {sending ? "Enviando…" : "Enviar teste"}
             </Btn>

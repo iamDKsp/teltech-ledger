@@ -19,6 +19,11 @@ import {
   type WorkspaceMemberOption,
 } from "./whatsapp/types";
 import { Btn, Tip, WhatsAppTooltipProvider } from "./whatsapp/ui";
+import { FloatingActionBar, TabTransition } from "./motion";
+import { motion } from "framer-motion";
+import { MOTION_SPRING } from "../lib/motion";
+import { confirmDialog } from "./finance-ui";
+import { ScrollableTabs } from "./mobile/ScrollableTabs";
 
 type TabKey = "test" | "billing" | "messages" | "partners" | "history";
 
@@ -165,7 +170,14 @@ export function WhatsAppSettingsPanel() {
   };
 
   const disconnect = async () => {
-    if (!window.confirm("Desconectar o WhatsApp da empresa? Os envios serão interrompidos.")) return;
+    const ok = await confirmDialog({
+      title: "Desconectar WhatsApp da empresa?",
+      message: "Os envios automáticos e manuais serão interrompidos até que o aparelho seja reconectado.",
+      confirmLabel: "Desconectar",
+      cancelLabel: "Cancelar",
+      danger: true,
+    });
+    if (!ok) return;
     setBusy("disconnect");
     setError(null);
     try {
@@ -261,7 +273,7 @@ export function WhatsAppSettingsPanel() {
           onDisconnect={() => void disconnect()}
         />
 
-        <nav aria-label="Seções do WhatsApp" className="-mx-1 flex gap-1.5 overflow-x-auto px-1 pb-1">
+        <ScrollableTabs activeKey={tab} fadeColor="#111113" gap={6} padding="0 4px" ariaLabel="Seções do WhatsApp">
           {tabs.map((item) => {
             const Icon = item.icon;
             const active = tab === item.key;
@@ -271,25 +283,33 @@ export function WhatsAppSettingsPanel() {
                 <button
                   type="button"
                   role="tab"
+                  data-active={active ? "true" : "false"}
                   aria-selected={active}
                   onClick={() => setTab(item.key)}
                   className={cn(
-                    "relative inline-flex shrink-0 items-center gap-2 rounded-lg border px-3.5 py-2.5 text-sm font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
-                    active ? "border-primary/50 bg-primary/12 text-foreground shadow-glow" : "border-transparent text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+                    "btn-tactile relative inline-flex min-h-[44px] shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-transparent px-3.5 py-2.5 text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
+                    active ? "text-foreground" : "text-muted-foreground hover:bg-muted/40 hover:text-foreground",
                   )}
                 >
-                  <Icon size={16} className={cn(active && "text-primary")} />
-                  {item.label}
+                  {active && (
+                    <motion.span
+                      layoutId="whatsapp-settings-tab-pill"
+                      transition={MOTION_SPRING.tab}
+                      className="pointer-events-none absolute inset-0 rounded-lg border border-primary/50 bg-primary/12 shadow-glow"
+                    />
+                  )}
+                  <Icon size={16} className={cn("relative z-10", active && "text-primary")} />
+                  <span className="relative z-10">{item.label}</span>
                   {count > 0 && (
-                    <span className={cn("rounded-full px-1.5 text-[10px] font-bold", item.key === "history" && problems > 0 ? "bg-destructive/20 text-destructive" : "bg-primary/20 text-primary")}>{count}</span>
+                    <span className={cn("relative z-10 rounded-full px-1.5 text-[10px] font-bold", item.key === "history" && problems > 0 ? "bg-destructive/20 text-destructive" : "bg-primary/20 text-primary")}>{count}</span>
                   )}
                 </button>
               </Tip>
             );
           })}
-        </nav>
+        </ScrollableTabs>
 
-        <div key={tab} className="animate-fade-up">
+        <TabTransition activeKey={tab}>
           {tab === "test" && <TestSender connection={connection} settings={saved} contacts={contacts} templates={templates} onSent={() => void loadMessages().catch(() => undefined)} />}
           {tab === "billing" && <BillingRules settings={draft} onChange={patchDraft} />}
           {tab === "messages" && <MessageTemplates templates={templates} settings={draft} onChange={patchDraft} />}
@@ -297,23 +317,25 @@ export function WhatsAppSettingsPanel() {
             <PartnerContacts contacts={contacts} members={members} settings={draft} onSettings={patchDraft} onContactsChange={setContacts} />
           )}
           {tab === "history" && <MessageHistory messages={messages} refreshing={refreshingHistory} onRefresh={refreshHistory} />}
-        </div>
+        </TabTransition>
 
-        {dirty && (
-          <div className="glass shadow-elegant animate-fade-up sticky bottom-4 z-20 flex flex-wrap items-center justify-between gap-3 rounded-xl border-primary/40 px-4 py-3">
-            <p className="flex items-center gap-2 text-sm font-medium text-foreground">
-              <span className="h-2 w-2 animate-pulse rounded-full bg-primary" /> Você tem alterações não salvas
-            </p>
-            <div className="flex gap-2">
-              <Btn size="sm" icon={<RotateCcw size={14} />} onClick={() => setDraft(saved)} disabled={busy !== null} tip="Descarta tudo o que foi alterado desde o último salvamento.">
-                Descartar
-              </Btn>
-              <Btn variant="primary" size="sm" icon={<Save size={14} />} loading={busy === "save"} disabled={loading || busy !== null} onClick={() => void save()} tip="Salva cobrança, Pix, mensagens e avisos de uma vez.">
-                {busy === "save" ? "Salvando…" : "Salvar alterações"}
-              </Btn>
-            </div>
+        <FloatingActionBar
+          show={dirty}
+          actionKey="whatsapp-dirty-bar"
+          className="glass shadow-elegant sticky bottom-4 z-20 flex flex-wrap items-center justify-between gap-3 rounded-xl border-primary/40 px-4 py-3"
+        >
+          <p className="flex items-center gap-2 text-sm font-medium text-foreground">
+            <span className="h-2 w-2 animate-pulse rounded-full bg-primary" /> Você tem alterações não salvas
+          </p>
+          <div className="flex gap-2">
+            <Btn size="sm" icon={<RotateCcw size={14} />} onClick={() => setDraft(saved)} disabled={busy !== null} tip="Descarta tudo o que foi alterado desde o último salvamento.">
+              Descartar
+            </Btn>
+            <Btn variant="primary" size="sm" icon={<Save size={14} />} loading={busy === "save"} disabled={loading || busy !== null} onClick={() => void save()} tip="Salva cobrança, Pix, mensagens e avisos de uma vez.">
+              Salvar alterações
+            </Btn>
           </div>
-        )}
+        </FloatingActionBar>
       </div>
     </WhatsAppTooltipProvider>
   );

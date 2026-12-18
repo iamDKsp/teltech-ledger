@@ -1,7 +1,11 @@
 import * as React from "react";
 import { createPortal } from "react-dom";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
+import { AnimatePresence, motion } from "framer-motion";
 import { X, ChevronDown, Check, ChevronLeft, ChevronRight, CalendarDays, Search, Lock } from "lucide-react";
+import { backdropFade, modalPop, sheetSlideLeft } from "../../lib/motion";
+import { useIsMobile } from "../../hooks/use-mobile";
+import { ResponsiveSheet } from "../mobile/ResponsiveSheet";
 import "./finance-ui.css";
 
 /**
@@ -47,19 +51,25 @@ export function Drawer({
   closeOnOverlay = true,
   zIndex = 120,
 }: DrawerProps) {
+  const isMobile = useIsMobile();
   const [closing, setClosing] = React.useState(false);
   const closeRef = React.useRef(onClose);
   closeRef.current = onClose;
   const closingRef = React.useRef(false);
 
   const requestClose = React.useCallback(() => {
+    if (isMobile) {
+      closeRef.current();
+      return;
+    }
     if (closingRef.current) return;
     closingRef.current = true;
     setClosing(true);
-    window.setTimeout(() => closeRef.current(), 170);
-  }, []);
+    window.setTimeout(() => closeRef.current(), 210);
+  }, [isMobile]);
 
   React.useEffect(() => {
+    if (isMobile) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       // Se houver select/calendário aberto, o ESC fecha só ele.
@@ -68,9 +78,10 @@ export function Drawer({
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [requestClose]);
+  }, [requestClose, isMobile]);
 
   React.useEffect(() => {
+    if (isMobile) return;
     scrollLocks += 1;
     document.body.style.overflow = "hidden";
     return () => {
@@ -80,16 +91,42 @@ export function Drawer({
         document.body.style.overflow = "";
       }
     };
-  }, []);
+  }, [isMobile]);
 
-  const Panel: any = onSubmit ? "form" : "div";
+  // Mobile: Bottom Sheet nativo iOS com safe-area, drag handle e z-index anti-deadlock
+  if (isMobile) {
+    return (
+      <ResponsiveSheet
+        open={true}
+        onClose={onClose}
+        title={title}
+        subtitle={subtitle}
+        icon={icon}
+        footer={footer}
+        onSubmit={onSubmit}
+        closeOnOverlay={closeOnOverlay}
+        mobileVariant="sheet"
+        layer={zIndex >= 500 ? "nested" : "sheet"}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          {children}
+        </div>
+      </ResponsiveSheet>
+    );
+  }
+
+  const Panel: any = onSubmit ? motion.form : motion.div;
 
   return createPortal(
     <>
-      <div
+      <motion.div
         className="fui-overlay"
         data-closing={closing}
-        style={{ zIndex }}
+        variants={backdropFade}
+        initial="hidden"
+        animate={closing ? "exit" : "visible"}
+        exit="exit"
+        style={{ zIndex, animation: "none" }}
         onMouseDown={(e) => {
           if (closeOnOverlay && e.target === e.currentTarget) requestClose();
         }}
@@ -97,9 +134,13 @@ export function Drawer({
       <Panel
         className="fui-drawer"
         data-closing={closing}
+        variants={sheetSlideLeft}
+        initial="hidden"
+        animate={closing ? "exit" : "visible"}
+        exit="exit"
         role="dialog"
         aria-modal="true"
-        style={{ zIndex: zIndex + 1, width: `min(${width}px, 100vw)` }}
+        style={{ zIndex: zIndex + 1, width: `min(${width}px, 100vw)`, animation: "none" }}
         onSubmit={onSubmit}
       >
         <div className="fui-drawer-header">
@@ -170,6 +211,7 @@ export interface SelectProps {
 }
 
 export function Select({ value, onChange, children, options, placeholder, disabled, style, title, searchAfter = 9 }: SelectProps) {
+  const isMobile = useIsMobile();
   const opts = React.useMemo(() => options ?? parseOptions(children), [options, children]);
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
@@ -192,9 +234,9 @@ export function Select({ value, onChange, children, options, placeholder, disabl
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
   React.useEffect(() => {
-    if (!open) return;
+    if (!open || isMobile) return;
     listRef.current?.querySelector<HTMLElement>('[data-active="true"]')?.scrollIntoView({ block: "nearest" });
-  }, [active, open]);
+  }, [active, open, isMobile]);
 
   const pick = (o: Opt) => {
     if (o.disabled) return;
@@ -220,6 +262,78 @@ export function Select({ value, onChange, children, options, placeholder, disabl
 
   const isPlaceholder = !selected || (selected.value === "" && /^[—–-]/.test(selected.label));
   let lastGroup: string | undefined;
+
+  if (isMobile) {
+    return (
+      <>
+        <button
+          type="button"
+          disabled={disabled}
+          title={title}
+          className="fui-trigger ios-tap"
+          style={{ width: "100%", ...style }}
+          onClick={() => setOpen(true)}
+        >
+          <span className="fui-trigger-label" data-placeholder={isPlaceholder}>
+            {selected ? selected.label : placeholder ?? "Selecione"}
+          </span>
+          <ChevronDown size={15} className="fui-trigger-icon" />
+        </button>
+
+        <ResponsiveSheet
+          open={open}
+          onClose={() => setOpen(false)}
+          title={title || placeholder || "Selecionar opção"}
+          mobileVariant="sheet"
+          layer="nested"
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {showSearch && (
+              <div style={{ position: "relative", marginBottom: 6 }}>
+                <Search size={15} style={{ position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)", color: "#71717a" }} />
+                <input
+                  className="fui-search"
+                  style={{ padding: "11px 12px 11px 36px", fontSize: 16, borderRadius: 10, marginBottom: 0 }}
+                  placeholder="Buscar opção..."
+                  value={query}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    setActive(0);
+                  }}
+                />
+              </div>
+            )}
+            {filtered.length === 0 && <div className="fui-empty">Nada encontrado</div>}
+            {filtered.map((o, i) => {
+              const header = o.group && o.group !== lastGroup ? <div key={`mg-${o.group}`} className="fui-group">{o.group}</div> : null;
+              lastGroup = o.group;
+              return (
+                <React.Fragment key={`${o.value}-${i}`}>
+                  {header}
+                  <button
+                    type="button"
+                    className="fui-item ios-tap"
+                    disabled={o.disabled}
+                    data-selected={o.value === value}
+                    onClick={() => pick(o)}
+                    style={{
+                      minHeight: 46,
+                      padding: "10px 14px",
+                      borderRadius: 10,
+                      fontSize: 14,
+                    }}
+                  >
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{o.label}</span>
+                    {o.value === value && <Check size={16} style={{ flexShrink: 0, color: "#c4b5fd" }} />}
+                  </button>
+                </React.Fragment>
+              );
+            })}
+          </div>
+        </ResponsiveSheet>
+      </>
+    );
+  }
 
   return (
     <PopoverPrimitive.Root open={open} onOpenChange={setOpen}>
@@ -355,6 +469,7 @@ export interface DateInputProps {
 }
 
 export function DateInput({ value, onChange, withTime = false, min, max, disabled, placeholder, clearable = true, style, title }: DateInputProps) {
+  const isMobile = useIsMobile();
   const [open, setOpen] = React.useState(false);
   const [view, setView] = React.useState<"days" | "months">("days");
   const { date, hh, mm } = splitValue(value || "");
@@ -390,11 +505,149 @@ export function DateInput({ value, onChange, withTime = false, min, max, disable
   const today = todayISO();
   const display = fmtDisplay(value || "", withTime);
 
+  const calendarBody = (
+    <div className="fui-cal" style={isMobile ? { width: "100%", padding: 0 } : undefined}>
+      <div className="fui-cal-head">
+        <button type="button" className="fui-cal-nav ios-tap" onClick={() => (view === "days" ? shiftMonth(-1) : setCursor({ ...cursor, y: cursor.y - 1 }))} aria-label="Anterior">
+          <ChevronLeft size={isMobile ? 18 : 15} />
+        </button>
+        <button type="button" className="fui-cal-title ios-tap" onClick={() => setView(view === "days" ? "months" : "days")}>
+          {view === "days" ? `${MONTHS[cursor.m]} de ${cursor.y}` : cursor.y}
+        </button>
+        <button type="button" className="fui-cal-nav ios-tap" onClick={() => (view === "days" ? shiftMonth(1) : setCursor({ ...cursor, y: cursor.y + 1 }))} aria-label="Próximo">
+          <ChevronRight size={isMobile ? 18 : 15} />
+        </button>
+      </div>
+
+      {view === "months" ? (
+        <div className="fui-month-grid">
+          {MONTHS.map((name, i) => (
+            <button
+              key={name}
+              type="button"
+              className="fui-month ios-tap"
+              data-selected={parsed?.y === cursor.y && parsed?.m === i}
+              onClick={() => {
+                setCursor({ ...cursor, m: i });
+                setView("days");
+              }}
+            >
+              {name.slice(0, 3)}
+            </button>
+          ))}
+        </div>
+      ) : (
+        <div className="fui-cal-grid">
+          {DOW.map((d, i) => (
+            <div key={i} className="fui-cal-dow">{d}</div>
+          ))}
+          {cells.map((c) => (
+            <button
+              key={c.iso}
+              type="button"
+              className="fui-day tabular-nums ios-tap"
+              data-outside={c.outside}
+              data-today={c.iso === today}
+              data-selected={c.iso === date}
+              disabled={(!!min && c.iso < min) || (!!max && c.iso > max)}
+              onClick={() => {
+                emit(c.iso);
+                if (!withTime) setOpen(false);
+              }}
+            >
+              {c.day}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {withTime && view === "days" && (
+        <div className="fui-time">
+          <div style={{ flex: 1 }}>
+            <div className="fui-time-label">Hora</div>
+            <div className="fui-time-col fui-scroll">
+              {Array.from({ length: 24 }, (_, h) => pad(h)).map((h) => (
+                <button key={h} type="button" className="fui-time-item tabular-nums" data-selected={h === hh} onClick={() => emit(date || today, h, mm)}>
+                  {h}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div style={{ flex: 1 }}>
+            <div className="fui-time-label">Minuto</div>
+            <div className="fui-time-col fui-scroll">
+              {Array.from({ length: 60 }, (_, m) => pad(m)).map((m) => (
+                <button key={m} type="button" className="fui-time-item tabular-nums" data-selected={m === mm} onClick={() => emit(date || today, hh, m)}>
+                  {m}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="fui-cal-foot">
+        <button
+          type="button"
+          className="fui-link-btn ios-tap"
+          onClick={() => {
+            emit(today);
+            if (!withTime) setOpen(false);
+          }}
+        >
+          Hoje
+        </button>
+        {withTime ? (
+          <button type="button" className="fui-link-btn ios-tap" onClick={() => setOpen(false)}>
+            Pronto
+          </button>
+        ) : (
+          clearable &&
+          !!value && (
+            <button
+              type="button"
+              className="fui-link-btn ios-tap"
+              style={{ color: "#999" }}
+              onClick={() => {
+                onChange({ target: { value: "" } });
+                setOpen(false);
+              }}
+            >
+              Limpar
+            </button>
+          )
+        )}
+      </div>
+    </div>
+  );
+
+  if (isMobile) {
+    return (
+      <>
+        <button type="button" disabled={disabled} title={title} className="fui-trigger ios-tap" style={{ width: "100%", ...style }} onClick={() => setOpen(true)}>
+          <span className="fui-trigger-label tabular-nums" data-placeholder={!display}>
+            {display || placeholder || (withTime ? "dd/mm/aaaa hh:mm" : "dd/mm/aaaa")}
+          </span>
+          <CalendarDays size={15} style={{ flexShrink: 0, color: "#888" }} />
+        </button>
+        <ResponsiveSheet
+          open={open}
+          onClose={() => setOpen(false)}
+          title={title || "Selecionar data"}
+          mobileVariant="sheet"
+          layer="nested"
+        >
+          {calendarBody}
+        </ResponsiveSheet>
+      </>
+    );
+  }
+
   return (
     <PopoverPrimitive.Root open={open} onOpenChange={setOpen}>
       <PopoverPrimitive.Trigger asChild>
         <button type="button" disabled={disabled} title={title} className="fui-trigger" style={{ width: "100%", ...style }}>
-          <span className="fui-trigger-label" data-placeholder={!display}>
+          <span className="fui-trigger-label tabular-nums" data-placeholder={!display}>
             {display || placeholder || (withTime ? "dd/mm/aaaa hh:mm" : "dd/mm/aaaa")}
           </span>
           <CalendarDays size={14} style={{ flexShrink: 0, color: "#888" }} />
@@ -402,119 +655,7 @@ export function DateInput({ value, onChange, withTime = false, min, max, disable
       </PopoverPrimitive.Trigger>
       <PopoverPrimitive.Portal>
         <PopoverPrimitive.Content className="fui-popover" align="start" sideOffset={6} collisionPadding={12}>
-          <div className="fui-cal">
-            <div className="fui-cal-head">
-              <button type="button" className="fui-cal-nav" onClick={() => (view === "days" ? shiftMonth(-1) : setCursor({ ...cursor, y: cursor.y - 1 }))} aria-label="Anterior">
-                <ChevronLeft size={15} />
-              </button>
-              <button type="button" className="fui-cal-title" onClick={() => setView(view === "days" ? "months" : "days")}>
-                {view === "days" ? `${MONTHS[cursor.m]} de ${cursor.y}` : cursor.y}
-              </button>
-              <button type="button" className="fui-cal-nav" onClick={() => (view === "days" ? shiftMonth(1) : setCursor({ ...cursor, y: cursor.y + 1 }))} aria-label="Próximo">
-                <ChevronRight size={15} />
-              </button>
-            </div>
-
-            {view === "months" ? (
-              <div className="fui-month-grid">
-                {MONTHS.map((name, i) => (
-                  <button
-                    key={name}
-                    type="button"
-                    className="fui-month"
-                    data-selected={parsed?.y === cursor.y && parsed?.m === i}
-                    onClick={() => {
-                      setCursor({ ...cursor, m: i });
-                      setView("days");
-                    }}
-                  >
-                    {name.slice(0, 3)}
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <div className="fui-cal-grid">
-                {DOW.map((d, i) => (
-                  <div key={i} className="fui-cal-dow">{d}</div>
-                ))}
-                {cells.map((c) => (
-                  <button
-                    key={c.iso}
-                    type="button"
-                    className="fui-day"
-                    data-outside={c.outside}
-                    data-today={c.iso === today}
-                    data-selected={c.iso === date}
-                    disabled={(!!min && c.iso < min) || (!!max && c.iso > max)}
-                    onClick={() => {
-                      emit(c.iso);
-                      if (!withTime) setOpen(false);
-                    }}
-                  >
-                    {c.day}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {withTime && view === "days" && (
-              <div className="fui-time">
-                <div style={{ flex: 1 }}>
-                  <div className="fui-time-label">Hora</div>
-                  <div className="fui-time-col fui-scroll">
-                    {Array.from({ length: 24 }, (_, h) => pad(h)).map((h) => (
-                      <button key={h} type="button" className="fui-time-item" data-selected={h === hh} onClick={() => emit(date || today, h, mm)}>
-                        {h}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div style={{ flex: 1 }}>
-                  <div className="fui-time-label">Minuto</div>
-                  <div className="fui-time-col fui-scroll">
-                    {Array.from({ length: 60 }, (_, m) => pad(m)).map((m) => (
-                      <button key={m} type="button" className="fui-time-item" data-selected={m === mm} onClick={() => emit(date || today, hh, m)}>
-                        {m}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            <div className="fui-cal-foot">
-              <button
-                type="button"
-                className="fui-link-btn"
-                onClick={() => {
-                  emit(today);
-                  if (!withTime) setOpen(false);
-                }}
-              >
-                Hoje
-              </button>
-              {withTime ? (
-                <button type="button" className="fui-link-btn" onClick={() => setOpen(false)}>
-                  Pronto
-                </button>
-              ) : (
-                clearable &&
-                !!value && (
-                  <button
-                    type="button"
-                    className="fui-link-btn"
-                    style={{ color: "#999" }}
-                    onClick={() => {
-                      onChange({ target: { value: "" } });
-                      setOpen(false);
-                    }}
-                  >
-                    Limpar
-                  </button>
-                )
-              )}
-            </div>
-          </div>
+          {calendarBody}
         </PopoverPrimitive.Content>
       </PopoverPrimitive.Portal>
     </PopoverPrimitive.Root>
@@ -546,6 +687,10 @@ function TooltipLayer() {
   const ref = React.useRef<HTMLDivElement>(null);
 
   React.useEffect(() => {
+    // Em dispositivos touch/iOS, desabilita tooltips mouseover para evitar hover grudado
+    if (typeof window !== "undefined" && (window.matchMedia("(hover: none)").matches || window.matchMedia("(pointer: coarse)").matches)) {
+      return;
+    }
     let current: Element | null = null;
     let timer: number | undefined;
     let visible = false;
@@ -654,6 +799,7 @@ export function confirmDialog(options: ConfirmOptions): Promise<boolean> {
 }
 
 function ConfirmHost() {
+  const isMobile = useIsMobile();
   const [req, setReq] = React.useState<ConfirmRequest | null>(null);
   const [password, setPassword] = React.useState("");
   const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
@@ -672,30 +818,33 @@ function ConfirmHost() {
     setPassword("");
     setErrorMsg(null);
     setShake(false);
-    const timer = window.setTimeout(() => {
-      inputRef.current?.focus();
-    }, 60);
+    let timer: number | undefined;
+    if (!isMobile) {
+      timer = window.setTimeout(() => {
+        inputRef.current?.focus();
+      }, 60);
+    }
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") answer(false);
     };
     document.addEventListener("keydown", onKey);
     return () => {
-      window.clearTimeout(timer);
+      if (timer) window.clearTimeout(timer);
       document.removeEventListener("keydown", onKey);
     };
-  }, [req]);
+  }, [req, isMobile]);
 
   const answer = (ok: boolean) => {
     req?.resolve(ok);
     setReq(null);
   };
 
-  if (!req) return null;
-  const isPasswordProtected = Boolean(req.danger || req.requirePassword);
-  const color = req.danger ? "#EF4444" : "#8B5CF6";
+  const isPasswordProtected = Boolean(req?.danger || req?.requirePassword);
+  const color = req?.danger ? "#EF4444" : "#8B5CF6";
 
   const handleConfirm = () => {
+    if (!req) return;
     if (isPasswordProtected) {
       if (password.trim() !== "1234") {
         setErrorMsg("Senha incorreta! Digite 1234 para autorizar.");
@@ -707,118 +856,255 @@ function ConfirmHost() {
     answer(true);
   };
 
-  return createPortal(
-    <div className="fui-confirm-wrap" onMouseDown={(e) => e.target === e.currentTarget && answer(false)}>
-      <div className={`fui-confirm ${shake ? "fui-shake" : ""}`} role="alertdialog" aria-modal="true">
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          {isPasswordProtected && (
-            <div
+  if (typeof document === "undefined") return null;
+
+  if (isMobile) {
+    return (
+      <ResponsiveSheet
+        open={Boolean(req)}
+        onClose={() => answer(false)}
+        title={req?.title ?? (isPasswordProtected ? "Confirmar Exclusão com Senha" : "Confirmar")}
+        icon={isPasswordProtected ? <Lock size={16} color="#EF4444" /> : undefined}
+        mobileVariant="sheet"
+        layer="confirm"
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn-tactile ios-tap"
+              onClick={() => answer(false)}
               style={{
-                width: 32,
-                height: 32,
-                borderRadius: 8,
-                background: "rgba(239,68,68,0.15)",
-                border: "1px solid rgba(239,68,68,0.3)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                color: "#EF4444",
-                flexShrink: 0,
+                flex: 1,
+                minHeight: 44,
+                padding: "10px 14px",
+                borderRadius: 10,
+                background: "transparent",
+                border: "1px solid rgba(255,255,255,0.15)",
+                color: "#d4d4d8",
+                fontSize: 13,
+                fontWeight: 500,
+                cursor: "pointer",
               }}
             >
-              <Lock size={16} />
-            </div>
-          )}
-          <h4 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: "#fafafa" }}>
-            {req.title ?? (isPasswordProtected ? "Confirmar Exclusão com Senha" : "Confirmar")}
-          </h4>
-        </div>
-
-        <p style={{ margin: 0, fontSize: 13, color: "#aaa", lineHeight: 1.5, whiteSpace: "pre-line" }}>
-          {req.message}
-        </p>
-
-        {isPasswordProtected && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
-            <label style={{ fontSize: 11.5, fontWeight: 600, color: "#d4d4d8", display: "flex", justifyContent: "space-between" }}>
-              <span>Senha de confirmação:</span>
-              <span style={{ color: "#71717a", fontWeight: 400 }}>(Senha: 1234)</span>
-            </label>
-            <input
-              ref={inputRef}
-              type="password"
-              placeholder="Digite a senha (1234)"
-              value={password}
-              onChange={(e) => {
-                setPassword(e.target.value);
-                if (errorMsg) setErrorMsg(null);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  handleConfirm();
-                }
-              }}
+              {req?.cancelLabel ?? "Cancelar"}
+            </button>
+            <button
+              type="button"
+              className="btn-tactile ios-tap"
+              onClick={handleConfirm}
               style={{
-                width: "100%",
-                boxSizing: "border-box",
-                padding: "9px 12px",
-                borderRadius: 8,
-                background: "#18181b",
-                border: `1px solid ${errorMsg ? "#EF4444" : "rgba(255,255,255,0.16)"}`,
-                color: "#fafafa",
+                flex: 1,
+                minHeight: 44,
+                padding: "10px 16px",
+                borderRadius: 10,
+                background: color,
+                border: "none",
+                color: "#fff",
                 fontSize: 13,
-                outline: "none",
-                transition: "border-color 0.2s ease",
+                fontWeight: 700,
+                cursor: "pointer",
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 6,
               }}
-            />
-            {errorMsg && (
-              <span style={{ fontSize: 11, color: "#EF4444", fontWeight: 600 }}>
-                {errorMsg}
-              </span>
+            >
+              {isPasswordProtected && <Lock size={14} />}
+              {req?.confirmLabel ?? req?.confirmText ?? "Confirmar"}
+            </button>
+          </>
+        }
+      >
+        {req && (
+          <div className={shake ? "fui-shake" : undefined} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <p style={{ margin: 0, fontSize: 13.5, color: "#a1a1aa", lineHeight: 1.5, whiteSpace: "pre-line" }}>
+              {req.message}
+            </p>
+            {isPasswordProtected && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "#d4d4d8", display: "flex", justifyContent: "space-between" }}>
+                  <span>Senha de confirmação:</span>
+                  <span style={{ color: "#71717a", fontWeight: 400 }}>(Senha: 1234)</span>
+                </label>
+                <input
+                  ref={inputRef}
+                  type="password"
+                  inputMode="numeric"
+                  placeholder="Digite a senha (1234)"
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (errorMsg) setErrorMsg(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleConfirm();
+                    }
+                  }}
+                  style={{
+                    width: "100%",
+                    boxSizing: "border-box",
+                    padding: "11px 12px",
+                    borderRadius: 10,
+                    background: "#18181b",
+                    border: `1px solid ${errorMsg ? "#EF4444" : "rgba(255,255,255,0.16)"}`,
+                    color: "#fafafa",
+                    fontSize: 16,
+                    outline: "none",
+                  }}
+                />
+                {errorMsg && (
+                  <span style={{ fontSize: 12, color: "#EF4444", fontWeight: 600 }}>
+                    {errorMsg}
+                  </span>
+                )}
+              </div>
             )}
           </div>
         )}
+      </ResponsiveSheet>
+    );
+  }
 
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 6 }}>
-          <button
-            type="button"
-            onClick={() => answer(false)}
-            style={{
-              padding: "8px 14px",
-              borderRadius: 8,
-              background: "transparent",
-              border: "1px solid rgba(255,255,255,0.15)",
-              color: "#ccc",
-              fontSize: 12,
-              cursor: "pointer",
-            }}
+  return createPortal(
+    <AnimatePresence>
+      {req && (
+        <motion.div
+          key="fui-confirm-backdrop"
+          variants={backdropFade}
+          initial="hidden"
+          animate="visible"
+          exit="exit"
+          className="fui-confirm-wrap"
+          style={{ animation: "none" }}
+          onMouseDown={(e) => e.target === e.currentTarget && answer(false)}
+        >
+          <motion.div
+            key="fui-confirm-dialog"
+            variants={modalPop}
+            initial="hidden"
+            animate="visible"
+            exit="exit"
+            className={`fui-confirm ${shake ? "fui-shake" : ""}`}
+            style={{ animation: shake ? undefined : "none" }}
+            role="alertdialog"
+            aria-modal="true"
           >
-            {req.cancelLabel ?? "Cancelar"}
-          </button>
-          <button
-            type="button"
-            onClick={handleConfirm}
-            style={{
-              padding: "8px 16px",
-              borderRadius: 8,
-              background: color,
-              border: "none",
-              color: "#fff",
-              fontSize: 12,
-              fontWeight: 700,
-              cursor: "pointer",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-            }}
-          >
-            {isPasswordProtected && <Lock size={13} />}
-            {req.confirmLabel ?? req.confirmText ?? "Confirmar"}
-          </button>
-        </div>
-      </div>
-    </div>,
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              {isPasswordProtected && (
+                <div
+                  style={{
+                    width: 32,
+                    height: 32,
+                    borderRadius: 8,
+                    background: "rgba(239,68,68,0.15)",
+                    border: "1px solid rgba(239,68,68,0.3)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    color: "#EF4444",
+                    flexShrink: 0,
+                  }}
+                >
+                  <Lock size={16} />
+                </div>
+              )}
+              <h4 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: "#fafafa" }}>
+                {req.title ?? (isPasswordProtected ? "Confirmar Exclusão com Senha" : "Confirmar")}
+              </h4>
+            </div>
+
+            <p style={{ margin: 0, fontSize: 13, color: "#aaa", lineHeight: 1.5, whiteSpace: "pre-line" }}>
+              {req.message}
+            </p>
+
+            {isPasswordProtected && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+                <label style={{ fontSize: 11.5, fontWeight: 600, color: "#d4d4d8", display: "flex", justifyContent: "space-between" }}>
+                  <span>Senha de confirmação:</span>
+                  <span style={{ color: "#71717a", fontWeight: 400 }}>(Senha: 1234)</span>
+                </label>
+                <input
+                  ref={inputRef}
+                  type="password"
+                  inputMode="numeric"
+                  placeholder="Digite a senha (1234)"
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (errorMsg) setErrorMsg(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleConfirm();
+                    }
+                  }}
+                  style={{
+                    width: "100%",
+                    boxSizing: "border-box",
+                    padding: "9px 12px",
+                    borderRadius: 8,
+                    background: "#18181b",
+                    border: `1px solid ${errorMsg ? "#EF4444" : "rgba(255,255,255,0.16)"}`,
+                    color: "#fafafa",
+                    fontSize: 13,
+                    outline: "none",
+                    transition: "border-color 0.2s ease",
+                  }}
+                />
+                {errorMsg && (
+                  <span style={{ fontSize: 11, color: "#EF4444", fontWeight: 600 }}>
+                    {errorMsg}
+                  </span>
+                )}
+              </div>
+            )}
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 6 }}>
+              <button
+                type="button"
+                className="btn-tactile"
+                onClick={() => answer(false)}
+                style={{
+                  padding: "8px 14px",
+                  borderRadius: 8,
+                  background: "transparent",
+                  border: "1px solid rgba(255,255,255,0.15)",
+                  color: "#ccc",
+                  fontSize: 12,
+                  cursor: "pointer",
+                }}
+              >
+                {req.cancelLabel ?? "Cancelar"}
+              </button>
+              <button
+                type="button"
+                className="btn-tactile"
+                onClick={handleConfirm}
+                style={{
+                  padding: "8px 16px",
+                  borderRadius: 8,
+                  background: color,
+                  border: "none",
+                  color: "#fff",
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                }}
+              >
+                {isPasswordProtected && <Lock size={13} />}
+                {req.confirmLabel ?? req.confirmText ?? "Confirmar"}
+              </button>
+            </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>,
     document.body,
   );
 }

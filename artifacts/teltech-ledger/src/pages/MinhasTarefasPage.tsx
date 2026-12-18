@@ -4,6 +4,11 @@ import { CheckCircle2, Clock, Calendar, AlertCircle } from "lucide-react";
 import { format, isToday, isThisWeek, isBefore, startOfDay, parseISO } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import { TaskModal } from "../components/TaskModal";
+import { AnimatePresence, motion } from "framer-motion";
+import { SlidingTabs, TabTransition } from "../components/motion";
+import { SkeletonCrossfade, ListItemSkeleton } from "../components/skeletons";
+import { getStaggerDelay, MOTION_EASE } from "../lib/motion";
+import { useIsMobile } from "../hooks/use-mobile";
 
 interface Task {
   id: string;
@@ -21,11 +26,12 @@ interface Task {
 type FilterType = "todas" | "hoje" | "semana" | "atrasadas" | "concluidas";
 
 export default function MinhasTarefasPage() {
+  const isMobile = useIsMobile();
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<FilterType>("todas");
   const [hoveredTaskId, setHoveredTaskId] = useState<string | null>(null);
-  const [selectedTask, setSelectedTask] = useState<{ task: any; colId: string } | null>(null);
+  const [selectedTask, setSelectedTask] = useState<{ task: any; colId: string; projectId?: string } | null>(null);
 
   useEffect(() => {
     fetchTasks();
@@ -95,46 +101,42 @@ export default function MinhasTarefasPage() {
   };
 
   return (
-    <div className="responsive-page-pad" style={{ padding: "clamp(1rem, 3vw, 2rem)", height: "100%", display: "flex", flexDirection: "column", boxSizing: "border-box", overflowY: "auto", fontFamily: "'Inter', 'SF Pro Display', -apple-system, sans-serif", WebkitOverflowScrolling: "touch" }}>
-      <div style={{ marginBottom: "1.5rem" }}>
-        <h1 style={{ fontSize: "clamp(1.4rem, 4vw, 2rem)", fontWeight: 600, color: "#fafafa", margin: "0 0 1rem 0" }}>
+    <div
+      className="ios-scroll-y responsive-page-pad"
+      style={{
+        padding: isMobile ? "14px calc(14px + var(--sar)) 24px calc(14px + var(--sal))" : "clamp(1rem, 3vw, 2rem)",
+        display: "flex",
+        flexDirection: "column",
+        boxSizing: "border-box",
+        fontFamily: "'Inter', 'SF Pro Display', -apple-system, sans-serif",
+      }}
+    >
+      <div style={{ marginBottom: "1.25rem", flexShrink: 0 }}>
+        <h1 style={{ fontSize: "clamp(1.35rem, 4vw, 2rem)", fontWeight: 600, color: "#fafafa", margin: "0 0 0.85rem 0" }}>
           Minhas Tarefas
         </h1>
         
-        <div style={{ display: "flex", gap: "0.5rem", overflowX: "auto", paddingBottom: "0.5rem", scrollbarWidth: "none", WebkitOverflowScrolling: "touch" }}>
-          {[
-            { id: "todas", label: "Todas" },
-            { id: "hoje", label: "Para Hoje" },
-            { id: "semana", label: "Esta Semana" },
-            { id: "atrasadas", label: "Atrasadas" },
-            { id: "concluidas", label: "Concluídas" }
-          ].map((tab) => (
-            <button
-              key={tab.id}
-              onClick={() => setFilter(tab.id as FilterType)}
-              style={{
-                background: filter === tab.id ? "#2b2b2e" : "transparent",
-                color: filter === tab.id ? "#fafafa" : "#a1a1aa",
-                border: `1px solid ${filter === tab.id ? "#313136" : "transparent"}`,
-                padding: "0.45rem 0.9rem",
-                borderRadius: "8px",
-                cursor: "pointer",
-                fontWeight: 500,
-                fontSize: "0.85rem",
-                whiteSpace: "nowrap",
-                flexShrink: 0,
-                transition: "all 0.15s ease"
-              }}
-            >
-              {tab.label}
-            </button>
-          ))}
+        <div className="no-scrollbar" style={{ overflowX: "auto", paddingBottom: "0.35rem", scrollbarWidth: "none", WebkitOverflowScrolling: "touch" }}>
+          <SlidingTabs
+            layoutId="minhas-tarefas-filter-tabs"
+            variant="pill"
+            value={filter}
+            onChange={(val) => setFilter(val)}
+            containerStyle={{ width: "fit-content" }}
+            items={[
+              { id: "todas", label: "Todas" },
+              { id: "hoje", label: "Para Hoje" },
+              { id: "semana", label: "Esta Semana" },
+              { id: "atrasadas", label: "Atrasadas" },
+              { id: "concluidas", label: "Concluídas" },
+            ]}
+          />
         </div>
       </div>
 
-      {loading ? (
-        <div style={{ color: "#a1a1aa", textAlign: "center", marginTop: "3rem" }}>Carregando tarefas...</div>
-      ) : filteredTasks.length === 0 ? (
+      <SkeletonCrossfade isLoading={loading} skeleton={<ListItemSkeleton rows={6} />}>
+      <TabTransition activeKey={filter}>
+      {filteredTasks.length === 0 ? (
         <div style={{ 
           display: "flex", 
           flexDirection: "column", 
@@ -152,13 +154,17 @@ export default function MinhasTarefasPage() {
           ) : (
             <Calendar size={48} style={{ marginBottom: "1rem", opacity: 0.5 }} />
           )}
-          <p style={{ fontSize: "1.1rem" }}>{getEmptyStateMessage()}</p>
+          <p style={{ fontSize: "1rem", textAlign: "center", padding: "0 16px" }}>{getEmptyStateMessage()}</p>
         </div>
       ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
-          {filteredTasks.map((task) => (
-            <div
+        <div style={{ display: "flex", flexDirection: "column", gap: isMobile ? "0.75rem" : "1rem" }}>
+          {filteredTasks.map((task, idx) => (
+            <motion.div
               key={task.id}
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.2, ease: MOTION_EASE.iosSheet, delay: getStaggerDelay(idx) }}
+              whileTap={{ scale: 0.985 }}
               onClick={() => setSelectedTask({
                 task: {
                   id: task.id,
@@ -170,39 +176,41 @@ export default function MinhasTarefasPage() {
                   progress: task.subtasksTotal > 0 ? Math.round((task.subtasksCompleted / task.subtasksTotal) * 100) : 0,
                   estTime: ""
                 },
-                colId: ""
+                colId: "",
+                projectId: task.projectId,
               })}
-              onMouseEnter={() => setHoveredTaskId(task.id)}
-              onMouseLeave={() => setHoveredTaskId(null)}
+              onMouseEnter={() => { if (!isMobile) setHoveredTaskId(task.id); }}
+              onMouseLeave={() => { if (!isMobile) setHoveredTaskId(null); }}
               style={{
                 background: "#1a1a1a",
-                border: `1px solid ${hoveredTaskId === task.id ? "#7C5AC2" : "#242424"}`,
-                borderRadius: "8px",
-                padding: "1.25rem",
-                transition: "border-color 0.3s ease",
+                border: `1px solid ${!isMobile && hoveredTaskId === task.id ? "#7C5AC2" : "#242424"}`,
+                borderRadius: "12px",
+                padding: isMobile ? "14px" : "1.25rem",
+                transition: "border-color 0.2s ease",
                 display: "flex",
                 flexDirection: "column",
-                gap: "0.75rem",
+                gap: "0.7rem",
                 cursor: "pointer",
                 WebkitTapHighlightColor: "transparent"
               }}
             >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
-                <div>
-                  <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.5rem" }}>
-                    <div style={{ width: 8, height: 8, borderRadius: "50%", background: task.projectColor || "#7C5AC2" }} />
-                    <span style={{ color: "#888", fontSize: "0.85rem", fontWeight: 500 }}>{task.projectName}</span>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.4rem" }}>
+                    <div style={{ width: 8, height: 8, borderRadius: "50%", background: task.projectColor || "#7C5AC2", flexShrink: 0 }} />
+                    <span style={{ color: "#888", fontSize: "0.82rem", fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{task.projectName}</span>
                   </div>
-                  <h3 style={{ color: "#e0e0e0", margin: 0, fontSize: "1.1rem", fontWeight: 500 }}>{task.title}</h3>
+                  <h3 style={{ color: "#e0e0e0", margin: 0, fontSize: isMobile ? "0.98rem" : "1.1rem", fontWeight: 600, lineHeight: 1.35, overflowWrap: "anywhere" }}>{task.title}</h3>
                 </div>
                 
-                <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+                <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexShrink: 0 }}>
                   <span style={{
                     background: "#2b2b2e",
                     color: "#e0e0e0",
-                    padding: "0.25rem 0.5rem",
-                    borderRadius: "4px",
-                    fontSize: "0.8rem",
+                    padding: "0.25rem 0.55rem",
+                    borderRadius: "6px",
+                    fontSize: "0.75rem",
+                    whiteSpace: "nowrap",
                     border: "1px solid #313136"
                   }}>
                     {task.columnTitle}
@@ -210,7 +218,7 @@ export default function MinhasTarefasPage() {
                 </div>
               </div>
 
-              <div style={{ display: "flex", alignItems: "center", gap: "1rem", marginTop: "0.5rem" }}>
+              <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "0.65rem 1rem", marginTop: "0.25rem" }}>
                 <span style={{
                   display: "flex",
                   alignItems: "center",
@@ -218,20 +226,20 @@ export default function MinhasTarefasPage() {
                   fontSize: "0.8rem",
                   color: getPriorityColor(task.priority),
                   background: `${getPriorityColor(task.priority)}15`,
-                  padding: "0.25rem 0.5rem",
-                  borderRadius: "4px",
+                  padding: "0.25rem 0.55rem",
+                  borderRadius: "6px",
                   fontWeight: 500
                 }}>
-                  <div style={{ width: 6, height: 6, borderRadius: "50%", background: getPriorityColor(task.priority) }} />
+                  <div style={{ width: 6, height: 6, borderRadius: "50%", background: getPriorityColor(task.priority), flexShrink: 0 }} />
                   {getPriorityLabel(task.priority)}
                 </span>
 
                 {task.dueDate && (
-                  <span style={{
+                  <span className="tabular-nums" style={{
                     display: "flex",
                     alignItems: "center",
                     gap: "0.35rem",
-                    fontSize: "0.85rem",
+                    fontSize: "0.82rem",
                     color: isBefore(parseISO(task.dueDate), startOfDay(new Date())) && task.columnTitle.toLowerCase() !== "concluído" ? "#ef4444" : "#888"
                   }}>
                     <Calendar size={14} />
@@ -241,28 +249,33 @@ export default function MinhasTarefasPage() {
 
                 {task.subtasksTotal > 0 && (
                   <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginLeft: "auto" }}>
-                    <span style={{ fontSize: "0.8rem", color: "#888" }}>
+                    <span className="tabular-nums" style={{ fontSize: "0.8rem", color: "#888" }}>
                       {task.subtasksCompleted}/{task.subtasksTotal}
                     </span>
                     <div style={{ width: "60px", height: "4px", background: "#242424", borderRadius: "2px", overflow: "hidden" }}>
-                      <div style={{
-                        width: `${(task.subtasksCompleted / task.subtasksTotal) * 100}%`,
+                      <div className="progress-bar-gpu" style={{
+                        width: "100%",
                         height: "100%",
                         background: task.subtasksCompleted === task.subtasksTotal ? "#10B981" : "#7C5AC2",
-                        transition: "width 0.3s ease"
+                        transform: `scaleX(${Math.max(0, Math.min(1, task.subtasksCompleted / task.subtasksTotal))})`,
                       }} />
                     </div>
                   </div>
                 )}
               </div>
-            </div>
+            </motion.div>
           ))}
         </div>
       )}
+      </TabTransition>
+      </SkeletonCrossfade>
+      <AnimatePresence>
       {selectedTask && (
         <TaskModal
+          key="my-tasks-task-modal"
           task={selectedTask.task}
           colId={selectedTask.colId}
+          projectId={selectedTask.projectId}
           onClose={() => setSelectedTask(null)}
           onSave={() => {
             fetchTasks();
@@ -270,6 +283,7 @@ export default function MinhasTarefasPage() {
           }}
         />
       )}
+      </AnimatePresence>
     </div>
   );
 }

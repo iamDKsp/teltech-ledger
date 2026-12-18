@@ -1,24 +1,30 @@
 import React, { useState, useContext, useEffect, useCallback } from "react";
 import { AppContext } from "../TeltechLedger";
 import { API } from "../lib/api";
-import { ChevronLeft, ChevronRight, Calendar as CalendarIcon, List, Clock } from "lucide-react";
-import { useIsMobile } from "../hooks/use-mobile";
+import { ChevronLeft, ChevronRight, Calendar as CalendarIcon, List, Clock, RefreshCw } from "lucide-react";
+import { useViewport } from "../hooks/use-mobile";
 import { TaskModal } from "./TaskModal";
+import { AnimatePresence } from "framer-motion";
+import { CalendarGridSkeleton } from "./skeletons";
+import { ResponsiveSheet } from "./mobile/ResponsiveSheet";
 
 export function ProjectCalendar() {
   const { activeProject } = useContext(AppContext);
-  const isMobile = useIsMobile();
+  const { isMobile, isLandscapePhone } = useViewport();
   const [currentDate, setCurrentDate] = useState(new Date());
   const [selectedDate, setSelectedDate] = useState<Date>(new Date());
   const [tasks, setTasks] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [selectedTask, setSelectedTask] = useState<any | null>(null);
   const [selectedColId, setSelectedColId] = useState<string>("todo");
   const [mobileMode, setMobileMode] = useState<"calendar" | "agenda">("calendar");
+  const [dayOverflowDate, setDayOverflowDate] = useState<Date | null>(null);
 
   const loadTasks = useCallback(() => {
     if (!activeProject?.id) return;
     setLoading(true);
+    setError(null);
     API.get(`/api/projects/${activeProject.id}/board`)
       .then((res: any) => {
         const allTasks: any[] = [];
@@ -31,7 +37,10 @@ export function ProjectCalendar() {
         });
         setTasks(allTasks);
       })
-      .catch((err) => console.error(err))
+      .catch((err) => {
+        console.error(err);
+        setError("Não foi possível carregar o calendário.");
+      })
       .finally(() => setLoading(false));
   }, [activeProject?.id]);
 
@@ -45,11 +54,21 @@ export function ProjectCalendar() {
   };
 
   const prevMonth = () => {
-    setCurrentDate(new Date(currentDate.getFullYear(), currentDate.getMonth() - 1, 1));
+    const next = new Date(currentDate.getFullYear(), currentDate.getMonth() - 1, 1);
+    setCurrentDate(next);
+    setSelectedDate(next);
   };
 
   const nextMonth = () => {
-    setCurrentDate(new Date(currentDate.getFullYear(), currentDate.getMonth() + 1, 1));
+    const next = new Date(currentDate.getFullYear(), currentDate.getMonth() + 1, 1);
+    setCurrentDate(next);
+    setSelectedDate(next);
+  };
+
+  const goToToday = () => {
+    const now = new Date();
+    setCurrentDate(now);
+    setSelectedDate(now);
   };
 
   const startOfMonth = new Date(currentDate.getFullYear(), currentDate.getMonth(), 1);
@@ -130,6 +149,7 @@ export function ProjectCalendar() {
         <div key={d} style={{
           padding: "8px",
           minHeight: "120px",
+          minWidth: 0,
           borderRight: "1px solid #242424",
           borderBottom: "1px solid #242424",
           backgroundColor: "#161618",
@@ -138,15 +158,15 @@ export function ProjectCalendar() {
           flexDirection: "column",
           gap: "4px"
         }}>
-          <div style={{
-            color: today ? "#7C5AC2" : "#fafafa",
+          <div className="tabular-nums" style={{
+            color: today ? "#A78BFA" : "#fafafa",
             fontWeight: today ? "bold" : "normal",
             marginBottom: "4px",
             fontSize: "14px"
           }}>
             {d}
           </div>
-          
+
           {dayTasks.slice(0, 3).map(task => (
             <div
               key={task.id}
@@ -154,7 +174,7 @@ export function ProjectCalendar() {
               style={{
                 backgroundColor: getPriorityColor(task.priority),
                 color: "#fff",
-                padding: "2px 6px",
+                padding: "3px 6px",
                 borderRadius: "4px",
                 fontSize: "12px",
                 whiteSpace: "nowrap",
@@ -169,9 +189,13 @@ export function ProjectCalendar() {
           ))}
 
           {dayTasks.length > 3 && (
-            <div style={{ fontSize: "11px", color: "#a1a1aa", marginTop: "2px" }}>
+            <button
+              type="button"
+              onClick={() => setDayOverflowDate(date)}
+              style={{ fontSize: "11px", color: "#a78bfa", marginTop: "2px", background: "transparent", border: "none", padding: "2px 0", textAlign: "left", cursor: "pointer", fontWeight: 600 }}
+            >
               +{dayTasks.length - 3} mais
-            </div>
+            </button>
           )}
         </div>
       );
@@ -192,7 +216,7 @@ export function ProjectCalendar() {
     
     // Empty cells before start of month
     for (let i = 0; i < startDayOfWeek; i++) {
-      cells.push(<div key={`m-empty-${i}`} style={{ aspectRatio: "1 / 1" }} />);
+      cells.push(<div key={`m-empty-${i}`} style={{ height: isLandscapePhone ? 42 : undefined, aspectRatio: isLandscapePhone ? undefined : "1 / 1", maxHeight: 54 }} />);
     }
 
     // Days of month
@@ -204,15 +228,20 @@ export function ProjectCalendar() {
 
       cells.push(
         <button
+          type="button"
+          className="ios-tap tabular-nums"
           key={`m-day-${d}`}
           onClick={() => setSelectedDate(date)}
           style={{
-            aspectRatio: "1 / 1",
+            minHeight: 42,
+            maxHeight: isLandscapePhone ? 44 : 54,
+            aspectRatio: isLandscapePhone ? undefined : "1 / 1",
+            width: "100%",
             display: "flex",
             flexDirection: "column",
             alignItems: "center",
             justifyContent: "center",
-            borderRadius: 8,
+            borderRadius: 10,
             border: isSelected
               ? "1.5px solid #7C5AC2"
               : today
@@ -258,21 +287,34 @@ export function ProjectCalendar() {
   };
 
   if (loading) {
-    return <div style={{ padding: "24px", color: "#fafafa" }}>Carregando calendário...</div>;
+    return <CalendarGridSkeleton isMobile={isMobile} />;
   }
 
+  const dayOverflowTasks = dayOverflowDate ? getTasksForDate(dayOverflowDate) : [];
+
   return (
-    <div style={{
-      display: "flex",
-      flexDirection: "column",
-      height: "100%",
-      padding: isMobile ? "12px 14px" : "24px",
-      color: "#fafafa",
-      overflowY: "auto",
-      boxSizing: "border-box",
-    }}>
+    <div
+      className="ios-scroll-y"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        padding: isMobile ? "14px calc(14px + var(--sar)) 28px calc(14px + var(--sal))" : "24px",
+        color: "#fafafa",
+        boxSizing: "border-box",
+      }}
+    >
+      {error && (
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, padding: "12px 14px", borderRadius: 10, marginBottom: 14, background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", color: "#fca5a5", fontSize: 13, flexShrink: 0 }}>
+          <span>{error}</span>
+          <button type="button" className="ios-tap" onClick={loadTasks} style={{ minHeight: 36, padding: "6px 12px", borderRadius: 8, background: "rgba(239,68,68,0.2)", border: "none", color: "#fff", fontSize: 12, fontWeight: 600, cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <RefreshCw size={13} /> Tentar novamente
+          </button>
+        </div>
+      )}
+
       {/* Header with Navigation and View Switcher */}
       <div style={{
+        flexShrink: 0,
         display: "flex",
         flexDirection: isMobile ? "column" : "row",
         justifyContent: "space-between",
@@ -280,22 +322,25 @@ export function ProjectCalendar() {
         gap: 12,
         marginBottom: isMobile ? 16 : 24,
       }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           <h2 style={{ margin: 0, fontSize: isMobile ? 20 : 24, fontWeight: 700 }}>Calendário</h2>
 
           {isMobile && (
             <div style={{
               display: "inline-flex",
               backgroundColor: "#161619",
-              padding: 2,
-              borderRadius: 8,
+              padding: 3,
+              borderRadius: 10,
               border: "1px solid rgba(255,255,255,0.08)",
             }}>
               <button
+                type="button"
+                className="ios-tap"
                 onClick={() => setMobileMode("calendar")}
                 style={{
-                  padding: "5px 10px",
-                  borderRadius: 6,
+                  minHeight: 38,
+                  padding: "6px 12px",
+                  borderRadius: 7,
                   border: "none",
                   backgroundColor: mobileMode === "calendar" ? "#7C5AC2" : "transparent",
                   color: mobileMode === "calendar" ? "#fff" : "#a1a1aa",
@@ -304,16 +349,19 @@ export function ProjectCalendar() {
                   cursor: "pointer",
                   display: "flex",
                   alignItems: "center",
-                  gap: 4,
+                  gap: 5,
                 }}
               >
                 <CalendarIcon size={14} /> Mês
               </button>
               <button
+                type="button"
+                className="ios-tap"
                 onClick={() => setMobileMode("agenda")}
                 style={{
-                  padding: "5px 10px",
-                  borderRadius: 6,
+                  minHeight: 38,
+                  padding: "6px 12px",
+                  borderRadius: 7,
                   border: "none",
                   backgroundColor: mobileMode === "agenda" ? "#7C5AC2" : "transparent",
                   color: mobileMode === "agenda" ? "#fff" : "#a1a1aa",
@@ -322,7 +370,7 @@ export function ProjectCalendar() {
                   cursor: "pointer",
                   display: "flex",
                   alignItems: "center",
-                  gap: 4,
+                  gap: 5,
                 }}
               >
                 <List size={14} /> Agenda
@@ -330,28 +378,50 @@ export function ProjectCalendar() {
             </div>
           )}
         </div>
-        
-        {/* Month Stepper */}
-        <div style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          backgroundColor: "#1a1a1a",
-          padding: isMobile ? "6px 12px" : "8px 16px",
-          borderRadius: 8,
-          border: "1px solid #242424",
-        }}>
-          <button onClick={prevMonth} style={{ background: "none", border: "none", color: "#a1a1aa", cursor: "pointer", display: "flex", alignItems: "center", padding: 4 }}>
-            <ChevronLeft size={20} />
+
+        {/* Month Stepper + Hoje */}
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <button
+            type="button"
+            className="ios-tap"
+            onClick={goToToday}
+            style={{
+              minHeight: isMobile ? 42 : 38,
+              padding: "6px 12px",
+              borderRadius: 8,
+              background: "rgba(124,90,194,0.12)",
+              border: "1px solid rgba(124,90,194,0.3)",
+              color: "#c4b5fd",
+              fontSize: 12.5,
+              fontWeight: 600,
+              cursor: "pointer",
+              flexShrink: 0,
+            }}
+          >
+            Hoje
           </button>
-          
-          <span style={{ fontSize: isMobile ? 14 : 16, fontWeight: 600, minWidth: isMobile ? 110 : 140, textAlign: "center" }}>
-            {monthNames[currentDate.getMonth()]} {currentDate.getFullYear()}
-          </span>
-          
-          <button onClick={nextMonth} style={{ background: "none", border: "none", color: "#a1a1aa", cursor: "pointer", display: "flex", alignItems: "center", padding: 4 }}>
-            <ChevronRight size={20} />
-          </button>
+          <div style={{
+            flex: isMobile ? 1 : undefined,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            backgroundColor: "#1a1a1a",
+            padding: isMobile ? "2px 6px" : "4px 10px",
+            borderRadius: 8,
+            border: "1px solid #242424",
+          }}>
+            <button type="button" className="ios-tap" onClick={prevMonth} aria-label="Mês anterior" style={{ background: "none", border: "none", color: "#ccc", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", width: isMobile ? 40 : 32, height: isMobile ? 40 : 32 }}>
+              <ChevronLeft size={20} />
+            </button>
+
+            <span className="tabular-nums" style={{ fontSize: isMobile ? 14 : 16, fontWeight: 600, minWidth: isMobile ? 110 : 140, textAlign: "center" }}>
+              {monthNames[currentDate.getMonth()]} {currentDate.getFullYear()}
+            </span>
+
+            <button type="button" className="ios-tap" onClick={nextMonth} aria-label="Próximo mês" style={{ background: "none", border: "none", color: "#ccc", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", width: isMobile ? 40 : 32, height: isMobile ? 40 : 32 }}>
+              <ChevronRight size={20} />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -415,18 +485,19 @@ export function ProjectCalendar() {
                         cursor: "pointer",
                       }}
                     >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                        <span style={{ fontSize: 14, fontWeight: 600, color: "#fafafa" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+                        <span style={{ fontSize: 14, fontWeight: 600, color: "#fafafa", minWidth: 0, flex: 1, overflowWrap: "anywhere" }}>
                           {task.title}
                         </span>
                         <span style={{
                           fontSize: 10,
                           fontWeight: 700,
-                          padding: "2px 6px",
+                          padding: "2px 7px",
                           borderRadius: 6,
                           backgroundColor: `${getPriorityColor(task.priority)}25`,
                           color: getPriorityColor(task.priority),
                           border: `1px solid ${getPriorityColor(task.priority)}40`,
+                          flexShrink: 0,
                         }}>
                           {getPriorityLabel(task.priority)}
                         </span>
@@ -473,28 +544,29 @@ export function ProjectCalendar() {
                       cursor: "pointer",
                     }}
                   >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                      <span style={{ fontSize: 14, fontWeight: 600, color: "#fafafa" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+                      <span style={{ fontSize: 14, fontWeight: 600, color: "#fafafa", minWidth: 0, flex: 1, overflowWrap: "anywhere" }}>
                         {task.title}
                       </span>
                       <span style={{
                         fontSize: 10,
                         fontWeight: 700,
-                        padding: "2px 6px",
+                        padding: "2px 7px",
                         borderRadius: 6,
                         backgroundColor: `${getPriorityColor(task.priority)}25`,
                         color: getPriorityColor(task.priority),
                         border: `1px solid ${getPriorityColor(task.priority)}40`,
+                        flexShrink: 0,
                       }}>
                         {getPriorityLabel(task.priority)}
                       </span>
                     </div>
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11, color: "#a1a1aa" }}>
+                    <div className="tabular-nums" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 11, color: "#a1a1aa" }}>
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                         <Clock size={12} />
                         {taskDate.toLocaleDateString("pt-BR", { day: "numeric", month: "short" })}
                       </span>
-                      <span>{task.columnName}</span>
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{task.columnName}</span>
                     </div>
                   </div>
                 );
@@ -515,15 +587,16 @@ export function ProjectCalendar() {
           </div>
         )
       ) : (
-        /* DESKTOP VIEW (100% Original High-Fidelity 7-Column Grid) */
-        <div style={{ 
-          backgroundColor: "#1a1a1a", 
-          border: "1px solid #242424", 
-          borderRadius: "8px", 
-          overflow: "hidden" 
+        /* DESKTOP & TABLET VIEW (7-Column Grid) */
+        <div style={{
+          flexShrink: 0,
+          backgroundColor: "#1a1a1a",
+          border: "1px solid #242424",
+          borderRadius: "10px",
+          overflow: "hidden"
         }}>
           {/* Days of week header */}
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", borderBottom: "1px solid #242424", backgroundColor: "#2b2b2e" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", borderBottom: "1px solid #242424", backgroundColor: "#2b2b2e" }}>
             {["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"].map(day => (
               <div key={day} style={{ padding: "12px 8px", textAlign: "center", fontWeight: "500", color: "#a1a1aa", fontSize: "14px", borderRight: "1px solid #242424" }}>
                 {day}
@@ -532,15 +605,59 @@ export function ProjectCalendar() {
           </div>
 
           {/* Calendar grid */}
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))" }}>
             {renderDesktopCells()}
           </div>
         </div>
       )}
 
-      {/* Task Modal on Click */}
+      {/* Overflow Day Tasks Sheet (for "+N mais") */}
+      <ResponsiveSheet
+        open={Boolean(dayOverflowDate)}
+        onClose={() => setDayOverflowDate(null)}
+        title={dayOverflowDate ? `Tarefas em ${dayOverflowDate.toLocaleDateString("pt-BR", { day: "numeric", month: "long" })}` : "Tarefas do dia"}
+        desktopWidth={440}
+        layer="modal"
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {dayOverflowTasks.map(task => (
+            <button
+              key={task.id}
+              type="button"
+              className="ios-tap"
+              onClick={() => { setDayOverflowDate(null); handleOpenTask(task); }}
+              style={{
+                width: "100%",
+                textAlign: "left",
+                backgroundColor: "#1d1d22",
+                border: "1px solid rgba(255,255,255,0.08)",
+                borderRadius: 10,
+                padding: "12px 14px",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                cursor: "pointer",
+                fontFamily: "inherit",
+              }}
+            >
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ fontSize: 14, fontWeight: 600, color: "#fafafa", overflowWrap: "anywhere" }}>{task.title}</div>
+                <div style={{ fontSize: 11, color: "#9ca3af", marginTop: 2 }}>{task.columnName}</div>
+              </div>
+              <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 6, backgroundColor: `${getPriorityColor(task.priority)}25`, color: getPriorityColor(task.priority), flexShrink: 0 }}>
+                {getPriorityLabel(task.priority)}
+              </span>
+            </button>
+          ))}
+        </div>
+      </ResponsiveSheet>
+
+      {/* Task Modal on Click — AnimatePresence */}
+      <AnimatePresence>
       {selectedTask && (
         <TaskModal
+          key="project-calendar-task-modal"
           task={selectedTask}
           colId={selectedColId}
           onClose={() => setSelectedTask(null)}
@@ -550,6 +667,7 @@ export function ProjectCalendar() {
           }}
         />
       )}
+      </AnimatePresence>
     </div>
   );
 }

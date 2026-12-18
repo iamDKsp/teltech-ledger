@@ -1,4 +1,8 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
+import { AnimatePresence, motion } from "framer-motion";
+import { backdropFade, modalPop, sheetSlide } from "../lib/motion";
+import { MotionButton, MotionCollapse, SlidingTabs, TabTransition } from "../components/motion";
+import { ListItemSkeleton, ChatThreadSkeleton } from "../components/skeletons";
 import { useLocation } from "wouter";
 import {
   Flame,
@@ -29,6 +33,11 @@ import {
 import { toast } from "sonner";
 import { API } from "../lib/api";
 import { useIsMobile } from "../hooks/use-mobile";
+import { confirmDialog } from "../components/finance-ui";
+import { ResponsiveSheet } from "../components/mobile/ResponsiveSheet";
+import { ScrollableTabs } from "../components/mobile/ScrollableTabs";
+import { KpiGrid } from "../components/mobile/KpiGrid";
+import { TouchTip } from "../components/mobile/TouchTip";
 
 interface SourceOption {
   source: string;
@@ -363,6 +372,13 @@ export function DemoLeadsPage() {
   };
 
   const handleSendNextNow = async (lead: DemoLeadItem) => {
+    const ok = await confirmDialog({
+      title: "Disparar mensagem agora?",
+      message: `Enviar imediatamente a próxima provocação no WhatsApp para ${lead.name} (${formatPhoneBr(lead.phone)})?`,
+      confirmLabel: "Enviar Agora",
+      cancelLabel: "Cancelar",
+    });
+    if (!ok) return;
     setBusyLeadId(lead.id);
     try {
       const res = await API.post<{ stepOrder: number; stepTitle: string }>(
@@ -486,7 +502,14 @@ export function DemoLeadsPage() {
   };
 
   const handleResetCadenceDefaults = async () => {
-    if (!window.confirm("Restaurar os textos provocantes originais de fábrica para este produto?")) return;
+    const ok = await confirmDialog({
+      title: "Restaurar padrão de fábrica?",
+      message: "Restaurar os textos provocantes originais de fábrica para este produto? As edições atuais serão substituídas.",
+      confirmLabel: "Restaurar Padrão",
+      cancelLabel: "Cancelar",
+      danger: true,
+    });
+    if (!ok) return;
     setSavingCadence(true);
     try {
       const res = await API.put<{ steps: CadenceStepItem[] }>(
@@ -513,10 +536,11 @@ export function DemoLeadsPage() {
 
   return (
     <div
+      className="ios-scroll-y"
       style={{
         flex: 1,
-        overflowY: "auto",
-        padding: isMobile ? "14px" : "22px 28px",
+        minHeight: 0,
+        padding: isMobile ? "14px 14px 28px" : "22px 28px",
         background: "#111114",
         color: "#e4e4e7",
       }}
@@ -560,14 +584,18 @@ export function DemoLeadsPage() {
           </div>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", width: isMobile ? "100%" : undefined }}>
           <button
+            type="button"
             onClick={() => setShowWebhookModal(true)}
             style={{
               display: "flex",
               alignItems: "center",
+              justifyContent: "center",
               gap: 6,
               padding: "8px 13px",
+              minHeight: isMobile ? 42 : undefined,
+              flex: isMobile ? "1 1 auto" : undefined,
               borderRadius: 9,
               border: "1px solid rgba(16,185,129,0.42)",
               background: "rgba(16,185,129,0.12)",
@@ -582,6 +610,7 @@ export function DemoLeadsPage() {
             Conectar Webhook
           </button>
           <button
+            type="button"
             onClick={() => {
               setSimSource(selectedSource !== "all" ? selectedSource : (sources[0]?.source ?? "pdv_lojista"));
               setShowSimulateModal(true);
@@ -589,8 +618,11 @@ export function DemoLeadsPage() {
             style={{
               display: "inline-flex",
               alignItems: "center",
+              justifyContent: "center",
               gap: 6,
               padding: "8px 13px",
+              minHeight: isMobile ? 42 : undefined,
+              flex: isMobile ? "1 1 auto" : undefined,
               borderRadius: 9,
               border: "1px solid rgba(124,90,194,0.45)",
               background: "rgba(124,90,194,0.16)",
@@ -605,12 +637,15 @@ export function DemoLeadsPage() {
           </button>
 
           <button
+            type="button"
             onClick={() => fetchFunnel(false)}
             style={{
               display: "inline-flex",
               alignItems: "center",
+              justifyContent: "center",
               gap: 6,
               padding: "8px 12px",
+              minHeight: isMobile ? 42 : undefined,
               borderRadius: 9,
               border: "1px solid rgba(255,255,255,0.1)",
               background: "#18181d",
@@ -627,20 +662,21 @@ export function DemoLeadsPage() {
       </div>
 
       {/* Product / Source Filter Pills */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 8,
-          overflowX: "auto",
-          paddingBottom: 6,
-          marginBottom: 16,
-        }}
+      <ScrollableTabs
+        activeKey={selectedSource}
+        fadeColor="#111114"
+        gap={8}
+        padding="0"
+        ariaLabel="Filtrar por produto"
+        style={{ marginBottom: 16 }}
       >
         <button
+          type="button"
+          data-active={selectedSource === "all" ? "true" : "false"}
           onClick={() => setSelectedSource("all")}
           style={{
-            padding: "6px 13px",
+            padding: isMobile ? "8px 14px" : "6px 13px",
+            minHeight: isMobile ? 38 : undefined,
             borderRadius: 999,
             border: selectedSource === "all" ? "1px solid #7C5AC2" : "1px solid rgba(255,255,255,0.09)",
             background: selectedSource === "all" ? "rgba(124,90,194,0.24)" : "#18181d",
@@ -649,6 +685,7 @@ export function DemoLeadsPage() {
             fontWeight: 600,
             cursor: "pointer",
             whiteSpace: "nowrap",
+            flexShrink: 0,
           }}
         >
           Todos os Produtos ({sources.reduce((acc, s) => acc + s.leadCount, 0)})
@@ -658,12 +695,15 @@ export function DemoLeadsPage() {
           return (
             <button
               key={src.source}
+              type="button"
+              data-active={active ? "true" : "false"}
               onClick={() => {
                 setSelectedSource(src.source);
                 setEditorSource(src.source);
               }}
               style={{
-                padding: "6px 13px",
+                padding: isMobile ? "8px 14px" : "6px 13px",
+                minHeight: isMobile ? 38 : undefined,
                 borderRadius: 999,
                 border: active ? "1px solid #7C5AC2" : "1px solid rgba(255,255,255,0.09)",
                 background: active ? "rgba(124,90,194,0.24)" : "#18181d",
@@ -672,22 +712,22 @@ export function DemoLeadsPage() {
                 fontWeight: 600,
                 cursor: "pointer",
                 whiteSpace: "nowrap",
+                flexShrink: 0,
               }}
             >
               {src.label} ({src.leadCount})
             </button>
           );
         })}
-      </div>
+      </ScrollableTabs>
 
       {/* KPI Strip */}
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: isMobile ? "repeat(2, 1fr)" : "repeat(5, 1fr)",
-          gap: 10,
-          marginBottom: 20,
-        }}
+      <KpiGrid
+        desktopColumns={5}
+        tabletColumns={3}
+        spanLastOdd
+        gap={10}
+        style={{ marginBottom: 20 }}
       >
         {[
           { label: "Leads na Demo", value: kpis.total, accent: "#a78bfa", sub: "capturados via webhook" },
@@ -703,66 +743,53 @@ export function DemoLeadsPage() {
               border: "1px solid rgba(255,255,255,0.07)",
               borderRadius: 12,
               padding: "13px 15px",
+              minWidth: 0,
             }}
           >
             <div style={{ fontSize: 11, color: "#8e8e98", fontWeight: 600 }}>{card.label}</div>
-            <div style={{ fontSize: 24, fontWeight: 800, color: card.accent, marginTop: 4 }}>{card.value}</div>
+            <div style={{ fontSize: 24, fontWeight: 800, color: card.accent, marginTop: 4, fontVariantNumeric: "tabular-nums" }}>{card.value}</div>
             <div style={{ fontSize: 10.5, color: "#666672", marginTop: 2 }}>{card.sub}</div>
           </div>
         ))}
-      </div>
+      </KpiGrid>
 
-      {/* Main Mode Switcher */}
+      {/* Main Mode Switcher — SlidingTabs */}
       <div
+        className="no-scrollbar"
         style={{
           display: "flex",
-          gap: 8,
+          overflowX: "auto",
+          WebkitOverflowScrolling: "touch",
           borderBottom: "1px solid rgba(255,255,255,0.08)",
           paddingBottom: 12,
           marginBottom: 18,
         }}
       >
-        <button
-          onClick={() => setActiveMainTab("funnel")}
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 7,
-            padding: "9px 16px",
-            borderRadius: 9,
-            border: activeMainTab === "funnel" ? "1px solid #7C5AC2" : "1px solid rgba(255,255,255,0.08)",
-            background: activeMainTab === "funnel" ? "linear-gradient(135deg,#7C5AC2,#5c3ea3)" : "#18181d",
-            color: activeMainTab === "funnel" ? "#fff" : "#a1a1aa",
-            fontSize: 12.5,
-            fontWeight: 600,
-            cursor: "pointer",
-          }}
-        >
-          <Zap size={14} />
-          Funil & Envios ({leads.length})
-        </button>
-
-        <button
-          onClick={() => setActiveMainTab("cadence")}
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 7,
-            padding: "9px 16px",
-            borderRadius: 9,
-            border: activeMainTab === "cadence" ? "1px solid #7C5AC2" : "1px solid rgba(255,255,255,0.08)",
-            background: activeMainTab === "cadence" ? "linear-gradient(135deg,#7C5AC2,#5c3ea3)" : "#18181d",
-            color: activeMainTab === "cadence" ? "#fff" : "#a1a1aa",
-            fontSize: 12.5,
-            fontWeight: 600,
-            cursor: "pointer",
-          }}
-        >
-          <SlidersHorizontal size={14} />
-          Régua Provocante (Mensagens)
-        </button>
+        <SlidingTabs
+          layoutId="demo-leads-main-tabs"
+          variant="pill"
+          value={activeMainTab}
+          onChange={(t) => setActiveMainTab(t)}
+          items={[
+            {
+              id: "funnel",
+              label: `Funil & Envios (${leads.length})`,
+              icon: <Zap size={14} />,
+              activeBg: "linear-gradient(135deg,#7C5AC2,#5c3ea3)",
+              activeBorder: "#7C5AC2",
+            },
+            {
+              id: "cadence",
+              label: "Régua Provocante (Mensagens)",
+              icon: <SlidersHorizontal size={14} />,
+              activeBg: "linear-gradient(135deg,#7C5AC2,#5c3ea3)",
+              activeBorder: "#7C5AC2",
+            },
+          ]}
+        />
       </div>
 
+      <TabTransition activeKey={activeMainTab}>
       {activeMainTab === "funnel" ? (
         <div>
           {/* Search + Status Filter */}
@@ -776,7 +803,7 @@ export function DemoLeadsPage() {
               marginBottom: 16,
             }}
           >
-            <div style={{ position: "relative", flex: "1 1 260px", maxWidth: 420 }}>
+            <div style={{ position: "relative", flex: isMobile ? "1 1 100%" : "1 1 260px", maxWidth: isMobile ? "100%" : 420, minWidth: 0 }}>
               <Search
                 size={14}
                 style={{ position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)", color: "#71717a" }}
@@ -792,13 +819,20 @@ export function DemoLeadsPage() {
                   background: "#18181d",
                   border: "1px solid rgba(255,255,255,0.09)",
                   color: "#f4f4f5",
-                  fontSize: 12.5,
+                  fontSize: isMobile ? 16 : 12.5,
                   outline: "none",
+                  boxSizing: "border-box",
                 }}
               />
             </div>
 
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <ScrollableTabs
+              activeKey={statusFilter}
+              fadeColor="#111114"
+              gap={6}
+              padding="0"
+              style={{ maxWidth: "100%" }}
+            >
               {[
                 { id: "all", label: "Todos" },
                 { id: "active_cadence", label: "Em Cadência" },
@@ -809,29 +843,32 @@ export function DemoLeadsPage() {
               ].map((st) => (
                 <button
                   key={st.id}
+                  type="button"
+                  data-active={statusFilter === st.id ? "true" : "false"}
                   onClick={() => setStatusFilter(st.id)}
                   style={{
-                    padding: "6px 11px",
+                    padding: isMobile ? "8px 12px" : "6px 11px",
+                    minHeight: isMobile ? 38 : undefined,
                     borderRadius: 8,
                     border: statusFilter === st.id ? "1px solid #7C5AC2" : "1px solid rgba(255,255,255,0.08)",
                     background: statusFilter === st.id ? "rgba(124,90,194,0.2)" : "#17171c",
                     color: statusFilter === st.id ? "#e9d5ff" : "#9ca3af",
-                    fontSize: 11.5,
+                    fontSize: isMobile ? 12 : 11.5,
                     fontWeight: 600,
                     cursor: "pointer",
+                    whiteSpace: "nowrap",
+                    flexShrink: 0,
                   }}
                 >
                   {st.label}
                 </button>
               ))}
-            </div>
+            </ScrollableTabs>
           </div>
 
           {/* Leads List */}
           {loading ? (
-            <div style={{ padding: 40, textAlign: "center", color: "#8e8e98" }}>
-              Carregando leads e agendamentos...
-            </div>
+            <ListItemSkeleton rows={5} />
           ) : leads.length === 0 ? (
             <div
               style={{
@@ -897,7 +934,7 @@ export function DemoLeadsPage() {
                       }}
                     >
                       {/* Lead Identity */}
-                      <div style={{ minWidth: 220, flex: "1 1 260px" }}>
+                      <div style={{ minWidth: isMobile ? 0 : 220, flex: isMobile ? "1 1 100%" : "1 1 260px" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                           <span style={{ fontSize: 15, fontWeight: 700, color: "#fafafa" }}>{lead.name}</span>
                           <span
@@ -961,7 +998,7 @@ export function DemoLeadsPage() {
                       </div>
 
                       {/* Cadence Progress */}
-                      <div style={{ minWidth: 210, flex: "1 1 220px" }}>
+                      <div style={{ minWidth: isMobile ? 0 : 210, flex: isMobile ? "1 1 100%" : "1 1 220px" }}>
                         <div
                           style={{
                             display: "flex",
@@ -1011,20 +1048,23 @@ export function DemoLeadsPage() {
                       </div>
 
                       {/* Quick Actions */}
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", width: isMobile ? "100%" : undefined }}>
                         <button
+                          type="button"
                           onClick={() => navigate(`/monitoramento?phone=${encodeURIComponent(lead.phone)}`)}
                           title="Abrir conversa ao vivo no Monitoramento"
                           style={{
                             display: "inline-flex",
                             alignItems: "center",
+                            justifyContent: "center",
                             gap: 5,
-                            padding: "7px 11px",
+                            padding: "8px 12px",
+                            minHeight: isMobile ? 40 : undefined,
                             borderRadius: 8,
                             border: "1px solid rgba(124,90,194,0.45)",
                             background: "rgba(124,90,194,0.18)",
                             color: "#e9d5ff",
-                            fontSize: 11.5,
+                            fontSize: 12,
                             fontWeight: 600,
                             cursor: "pointer",
                           }}
@@ -1035,19 +1075,22 @@ export function DemoLeadsPage() {
 
                         {lead.status !== "opted_out" && lead.status !== "converted" && (
                           <button
+                            type="button"
                             disabled={isBusy}
                             onClick={() => handleSendNextNow(lead)}
                             title="Disparar a próxima mensagem provocante imediatamente"
                             style={{
                               display: "inline-flex",
                               alignItems: "center",
+                              justifyContent: "center",
                               gap: 5,
-                              padding: "7px 11px",
+                              padding: "8px 12px",
+                              minHeight: isMobile ? 40 : undefined,
                               borderRadius: 8,
                               border: "1px solid rgba(255,255,255,0.12)",
                               background: "#22222a",
                               color: "#f4f4f5",
-                              fontSize: 11.5,
+                              fontSize: 12,
                               fontWeight: 600,
                               cursor: "pointer",
                               opacity: isBusy ? 0.6 : 1,
@@ -1060,19 +1103,22 @@ export function DemoLeadsPage() {
 
                         {lead.status === "active_cadence" ? (
                           <button
+                            type="button"
                             disabled={isBusy}
                             onClick={() => handleUpdateLeadStatus(lead, "paused", "Cadência pausada para este lead.")}
                             title="Pausar envios automáticos"
                             style={{
                               display: "inline-flex",
                               alignItems: "center",
+                              justifyContent: "center",
                               gap: 4,
-                              padding: "7px 10px",
+                              padding: "8px 11px",
+                              minHeight: isMobile ? 40 : undefined,
                               borderRadius: 8,
                               border: "1px solid rgba(245,158,11,0.3)",
                               background: "rgba(245,158,11,0.1)",
                               color: "#fcd34d",
-                              fontSize: 11.5,
+                              fontSize: 12,
                               fontWeight: 600,
                               cursor: "pointer",
                             }}
@@ -1082,6 +1128,7 @@ export function DemoLeadsPage() {
                           </button>
                         ) : lead.status !== "converted" && lead.status !== "opted_out" ? (
                           <button
+                            type="button"
                             disabled={isBusy}
                             onClick={() =>
                               handleUpdateLeadStatus(lead, "active_cadence", "Cadência retomada para este lead!")
@@ -1090,13 +1137,15 @@ export function DemoLeadsPage() {
                             style={{
                               display: "inline-flex",
                               alignItems: "center",
+                              justifyContent: "center",
                               gap: 4,
-                              padding: "7px 10px",
+                              padding: "8px 11px",
+                              minHeight: isMobile ? 40 : undefined,
                               borderRadius: 8,
                               border: "1px solid rgba(16,185,129,0.35)",
                               background: "rgba(16,185,129,0.12)",
                               color: "#6ee7b7",
-                              fontSize: 11.5,
+                              fontSize: 12,
                               fontWeight: 600,
                               cursor: "pointer",
                             }}
@@ -1108,6 +1157,7 @@ export function DemoLeadsPage() {
 
                         {lead.status !== "converted" && (
                           <button
+                            type="button"
                             disabled={isBusy}
                             onClick={() =>
                               handleUpdateLeadStatus(lead, "converted", "Parabéns! Lead marcado como convertido!")
@@ -1116,13 +1166,15 @@ export function DemoLeadsPage() {
                             style={{
                               display: "inline-flex",
                               alignItems: "center",
+                              justifyContent: "center",
                               gap: 4,
-                              padding: "7px 10px",
+                              padding: "8px 11px",
+                              minHeight: isMobile ? 40 : undefined,
                               borderRadius: 8,
                               border: "1px solid rgba(34,197,94,0.35)",
                               background: "rgba(34,197,94,0.1)",
                               color: "#86efac",
-                              fontSize: 11.5,
+                              fontSize: 12,
                               fontWeight: 600,
                               cursor: "pointer",
                             }}
@@ -1133,29 +1185,35 @@ export function DemoLeadsPage() {
                         )}
 
                         <button
+                          type="button"
+                          aria-label={isExpanded ? "Ocultar histórico" : "Ver histórico de mensagens"}
                           onClick={() => loadLeadTimeline(lead.id)}
                           title="Ver mensagens enviadas e respostas"
                           style={{
                             display: "inline-flex",
                             alignItems: "center",
+                            justifyContent: "center",
                             gap: 4,
-                            padding: "7px 9px",
+                            padding: "8px 10px",
+                            minHeight: isMobile ? 40 : undefined,
+                            minWidth: isMobile ? 44 : undefined,
                             borderRadius: 8,
                             border: "1px solid rgba(255,255,255,0.09)",
                             background: "transparent",
                             color: "#a1a1aa",
-                            fontSize: 11.5,
+                            fontSize: 12,
                             cursor: "pointer",
+                            marginLeft: isMobile ? "auto" : undefined,
                           }}
                         >
-                          <Eye size={13} />
-                          {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                          <Eye size={14} />
+                          {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                         </button>
                       </div>
                     </div>
 
-                    {/* Expandable Message History */}
-                    {isExpanded && (
+                    {/* Expandable Message History — GPU-friendly CSS Grid collapse */}
+                    <MotionCollapse open={isExpanded}>
                       <div
                         style={{
                           marginTop: 14,
@@ -1167,7 +1225,7 @@ export function DemoLeadsPage() {
                           Histórico de Disparos & Respostas no WhatsApp
                         </div>
                         {loadingTimelineId === lead.id ? (
-                          <div style={{ fontSize: 12, color: "#71717a" }}>Carregando mensagens...</div>
+                          <ChatThreadSkeleton rows={3} />
                         ) : timeline.length === 0 ? (
                           <div style={{ fontSize: 12, color: "#71717a" }}>
                             Nenhuma mensagem disparada ainda. A 1ª etapa será enviada no horário agendado.
@@ -1217,7 +1275,7 @@ export function DemoLeadsPage() {
                                       {m.status === "failed" && <AlertCircle size={12} color="#f87171" />}
                                     </span>
                                   </div>
-                                  <div style={{ fontSize: 12, color: "#f4f4f5", whiteSpace: "pre-wrap", lineHeight: 1.45 }}>
+                                  <div style={{ fontSize: 12, color: "#f4f4f5", whiteSpace: "pre-wrap", lineHeight: 1.45, overflowWrap: "anywhere", wordBreak: "break-word" }}>
                                     {m.body}
                                   </div>
                                   {m.lastError && m.status !== "sent" && (
@@ -1231,7 +1289,7 @@ export function DemoLeadsPage() {
                           </div>
                         )}
                       </div>
-                    )}
+                    </MotionCollapse>
                   </div>
                 );
               })}
@@ -1255,33 +1313,36 @@ export function DemoLeadsPage() {
               gap: 14,
             }}
           >
-            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
-              <div>
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12, width: isMobile ? "100%" : undefined }}>
+              <div style={{ width: isMobile ? "100%" : undefined }}>
                 <label style={{ display: "block", fontSize: 11, color: "#9ca3af", marginBottom: 4 }}>
                   Sistema / Origem da Régua
                 </label>
-                <select
-                  value={editorSource}
-                  onChange={(e) => setEditorSource(e.target.value)}
-                  style={{
-                    padding: "8px 12px",
-                    borderRadius: 8,
-                    background: "#111114",
-                    border: "1px solid rgba(255,255,255,0.14)",
-                    color: "#fafafa",
-                    fontSize: 13,
-                    fontWeight: 600,
-                  }}
-                >
-                  {sources.map((s) => (
-                    <option key={s.source} value={s.source}>
-                      {s.label} ({s.source})
-                    </option>
-                  ))}
-                </select>
+                <div className="ios-select-wrap">
+                  <select
+                    value={editorSource}
+                    onChange={(e) => setEditorSource(e.target.value)}
+                    style={{
+                      width: isMobile ? "100%" : undefined,
+                      padding: "9px 32px 9px 12px",
+                      borderRadius: 8,
+                      background: "#111114",
+                      border: "1px solid rgba(255,255,255,0.14)",
+                      color: "#fafafa",
+                      fontSize: isMobile ? 16 : 13,
+                      fontWeight: 600,
+                    }}
+                  >
+                    {sources.map((s) => (
+                      <option key={s.source} value={s.source}>
+                        {s.label} ({s.source})
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
-              <div>
+              <div style={{ width: isMobile ? "100%" : undefined }}>
                 <label style={{ display: "block", fontSize: 11, color: "#9ca3af", marginBottom: 4 }}>
                   Nome exibido em {"{produto}"}
                 </label>
@@ -1289,13 +1350,14 @@ export function DemoLeadsPage() {
                   value={editorProductLabel}
                   onChange={(e) => setEditorProductLabel(e.target.value)}
                   style={{
-                    padding: "8px 12px",
+                    padding: "9px 12px",
                     borderRadius: 8,
                     background: "#111114",
                     border: "1px solid rgba(255,255,255,0.14)",
                     color: "#fafafa",
-                    fontSize: 13,
-                    width: 200,
+                    fontSize: isMobile ? 16 : 13,
+                    width: isMobile ? "100%" : 200,
+                    boxSizing: "border-box",
                   }}
                 />
               </div>
@@ -1305,14 +1367,17 @@ export function DemoLeadsPage() {
               </div>
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", width: isMobile ? "100%" : undefined }}>
               <button
+                type="button"
                 onClick={handleAddSequenceStep}
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
+                  justifyContent: "center",
                   gap: 6,
                   padding: "8px 12px",
+                  minHeight: isMobile ? 42 : undefined,
                   borderRadius: 8,
                   border: "1px solid rgba(255,255,255,0.14)",
                   background: "#202028",
@@ -1327,13 +1392,16 @@ export function DemoLeadsPage() {
               </button>
 
               <button
+                type="button"
                 disabled={savingCadence}
                 onClick={handleResetCadenceDefaults}
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
+                  justifyContent: "center",
                   gap: 6,
                   padding: "8px 12px",
+                  minHeight: isMobile ? 42 : undefined,
                   borderRadius: 8,
                   border: "1px solid rgba(255,255,255,0.12)",
                   background: "transparent",
@@ -1348,13 +1416,17 @@ export function DemoLeadsPage() {
               </button>
 
               <button
+                type="button"
                 disabled={savingCadence}
                 onClick={handleSaveCadence}
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
+                  justifyContent: "center",
                   gap: 6,
                   padding: "8px 16px",
+                  minHeight: isMobile ? 42 : undefined,
+                  flex: isMobile ? "1 1 auto" : undefined,
                   borderRadius: 8,
                   border: "none",
                   background: "linear-gradient(135deg,#7C5AC2,#5c3ea3)",
@@ -1371,7 +1443,7 @@ export function DemoLeadsPage() {
             </div>
           </div>
 
-          {/* Variable Legend */}
+          {/* Variable Legend (tap-accessible via TouchTip on iOS) */}
           <div
             style={{
               display: "flex",
@@ -1383,28 +1455,31 @@ export function DemoLeadsPage() {
               color: "#9ca3af",
             }}
           >
-            <span>Variáveis disponíveis:</span>
+            <span>Variáveis (toque p/ ajuda):</span>
             {TEMPLATE_VARIABLES.map((v) => (
-              <span
-                key={v.token}
-                title={v.desc}
-                style={{
-                  padding: "3px 8px",
-                  borderRadius: 6,
-                  background: "rgba(124,90,194,0.15)",
-                  border: "1px solid rgba(124,90,194,0.3)",
-                  color: "#d8b4fe",
-                  fontFamily: "monospace",
-                  fontSize: 11,
-                }}
-              >
-                {v.token}
-              </span>
+              <TouchTip key={v.token} content={v.desc} interactiveOnTouch>
+                <button
+                  type="button"
+                  style={{
+                    padding: isMobile ? "5px 9px" : "3px 8px",
+                    minHeight: isMobile ? 34 : undefined,
+                    borderRadius: 6,
+                    background: "rgba(124,90,194,0.15)",
+                    border: "1px solid rgba(124,90,194,0.3)",
+                    color: "#d8b4fe",
+                    fontFamily: "monospace",
+                    fontSize: 11,
+                    cursor: "pointer",
+                  }}
+                >
+                  {v.token}
+                </button>
+              </TouchTip>
             ))}
           </div>
 
           {loadingCadence ? (
-            <div style={{ padding: 36, textAlign: "center", color: "#8e8e98" }}>Carregando régua...</div>
+            <ListItemSkeleton rows={4} />
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
               {cadenceSteps.map((step, idx) => {
@@ -1437,7 +1512,7 @@ export function DemoLeadsPage() {
                         marginBottom: 12,
                       }}
                     >
-                      <div style={{ display: "flex", alignItems: "center", gap: 10, flex: "1 1 280px" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 10, flex: isMobile ? "1 1 100%" : "1 1 280px", minWidth: 0 }}>
                         <span
                           style={{
                             padding: "4px 9px",
@@ -1447,6 +1522,7 @@ export function DemoLeadsPage() {
                             fontSize: 11,
                             fontWeight: 800,
                             whiteSpace: "nowrap",
+                            flexShrink: 0,
                           }}
                         >
                           {isReaccess ? "GATILHO REACESSO" : `ETAPA #${idx + 1}`}
@@ -1456,12 +1532,13 @@ export function DemoLeadsPage() {
                           onChange={(e) => handleStepChange(idx, { title: e.target.value })}
                           style={{
                             flex: 1,
+                            minWidth: 0,
                             padding: "7px 10px",
                             borderRadius: 8,
                             background: "#111114",
                             border: "1px solid rgba(255,255,255,0.1)",
                             color: "#fafafa",
-                            fontSize: 13,
+                            fontSize: isMobile ? 16 : 13,
                             fontWeight: 600,
                           }}
                         />
@@ -1469,12 +1546,13 @@ export function DemoLeadsPage() {
 
                       <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                         {/* Delay Editor */}
-                        <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                           <span style={{ fontSize: 11.5, color: "#9ca3af" }}>
                             {idx === 0 && !isReaccess ? "Após abrir demo:" : isReaccess ? "Após reentrar:" : "Espera após anterior:"}
                           </span>
                           <input
                             type="number"
+                            inputMode="numeric"
                             min={0}
                             value={delayVal}
                             onChange={(e) => {
@@ -1483,44 +1561,47 @@ export function DemoLeadsPage() {
                               handleStepChange(idx, { delayMinutes: raw * mult });
                             }}
                             style={{
-                              width: 60,
-                              padding: "6px 8px",
+                              width: isMobile ? 74 : 64,
+                              padding: "7px 8px",
                               borderRadius: 7,
                               background: "#111114",
                               border: "1px solid rgba(255,255,255,0.12)",
                               color: "#fff",
-                              fontSize: 12.5,
+                              fontSize: isMobile ? 16 : 12.5,
                               textAlign: "center",
                             }}
                           />
-                          <select
-                            value={delayUnit}
-                            onChange={(e) => {
-                              const u = e.target.value as "min" | "hours" | "days";
-                              const mult = u === "days" ? 1440 : u === "hours" ? 60 : 1;
-                              handleStepChange(idx, { delayMinutes: Math.max(1, delayVal) * mult });
-                            }}
-                            style={{
-                              padding: "6px 8px",
-                              borderRadius: 7,
-                              background: "#111114",
-                              border: "1px solid rgba(255,255,255,0.12)",
-                              color: "#d4d4d8",
-                              fontSize: 12,
-                            }}
-                          >
-                            <option value="min">min</option>
-                            <option value="hours">horas</option>
-                            <option value="days">dias</option>
-                          </select>
+                          <div className="ios-select-wrap">
+                            <select
+                              value={delayUnit}
+                              onChange={(e) => {
+                                const u = e.target.value as "min" | "hours" | "days";
+                                const mult = u === "days" ? 1440 : u === "hours" ? 60 : 1;
+                                handleStepChange(idx, { delayMinutes: Math.max(1, delayVal) * mult });
+                              }}
+                              style={{
+                                padding: "7px 28px 7px 10px",
+                                borderRadius: 7,
+                                background: "#111114",
+                                border: "1px solid rgba(255,255,255,0.12)",
+                                color: "#d4d4d8",
+                                fontSize: isMobile ? 16 : 12,
+                              }}
+                            >
+                              <option value="min">min</option>
+                              <option value="hours">horas</option>
+                              <option value="days">dias</option>
+                            </select>
+                          </div>
                         </div>
 
                         <label
                           style={{
                             display: "inline-flex",
                             alignItems: "center",
-                            gap: 5,
-                            fontSize: 11.5,
+                            gap: 6,
+                            minHeight: isMobile ? 38 : undefined,
+                            fontSize: 12,
                             color: "#cbd5e1",
                             cursor: "pointer",
                           }}
@@ -1529,24 +1610,31 @@ export function DemoLeadsPage() {
                             type="checkbox"
                             checked={step.enabled}
                             onChange={(e) => handleStepChange(idx, { enabled: e.target.checked })}
+                            style={{ width: 16, height: 16 }}
                           />
                           Ativa
                         </label>
 
                         {!isReaccess && (
                           <button
+                            type="button"
+                            aria-label="Remover etapa"
                             onClick={() => handleRemoveStep(idx)}
                             title="Remover etapa"
                             style={{
-                              padding: 6,
-                              borderRadius: 7,
+                              width: isMobile ? 40 : 32,
+                              height: isMobile ? 40 : 32,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              borderRadius: 8,
                               border: "1px solid rgba(239,68,68,0.25)",
                               background: "rgba(239,68,68,0.08)",
                               color: "#fca5a5",
                               cursor: "pointer",
                             }}
                           >
-                            <Trash2 size={13} />
+                            <Trash2 size={14} />
                           </button>
                         )}
                       </div>
@@ -1558,26 +1646,28 @@ export function DemoLeadsPage() {
                         display: "flex",
                         flexWrap: "wrap",
                         alignItems: "center",
-                        gap: 12,
+                        gap: 10,
                         marginBottom: 10,
                         fontSize: 11.5,
                         color: "#9ca3af",
                       }}
                     >
-                      <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 6, minHeight: isMobile ? 38 : undefined, cursor: "pointer" }}>
                         <input
                           type="checkbox"
                           checked={step.respectBusinessHours}
                           onChange={(e) => handleStepChange(idx, { respectBusinessHours: e.target.checked })}
+                          style={{ width: 16, height: 16 }}
                         />
                         Respeitar janela comercial (evita madrugada)
                       </label>
 
                       {step.respectBusinessHours && (
-                        <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                           <span>Enviar somente entre</span>
                           <input
                             type="number"
+                            inputMode="numeric"
                             min={6}
                             max={21}
                             value={step.businessStartHour}
@@ -1585,18 +1675,20 @@ export function DemoLeadsPage() {
                               handleStepChange(idx, { businessStartHour: Number(e.target.value) || 9 })
                             }
                             style={{
-                              width: 46,
-                              padding: "3px 6px",
+                              width: isMobile ? 64 : 52,
+                              padding: "5px 6px",
                               borderRadius: 6,
                               background: "#111114",
                               border: "1px solid rgba(255,255,255,0.12)",
                               color: "#fff",
+                              fontSize: isMobile ? 16 : 12.5,
                               textAlign: "center",
                             }}
                           />
                           <span>h e</span>
                           <input
                             type="number"
+                            inputMode="numeric"
                             min={8}
                             max={23}
                             value={step.businessEndHour}
@@ -1604,12 +1696,13 @@ export function DemoLeadsPage() {
                               handleStepChange(idx, { businessEndHour: Number(e.target.value) || 20 })
                             }
                             style={{
-                              width: 46,
-                              padding: "3px 6px",
+                              width: isMobile ? 64 : 52,
+                              padding: "5px 6px",
                               borderRadius: 6,
                               background: "#111114",
                               border: "1px solid rgba(255,255,255,0.12)",
                               color: "#fff",
+                              fontSize: isMobile ? 16 : 12.5,
                               textAlign: "center",
                             }}
                           />
@@ -1638,10 +1731,11 @@ export function DemoLeadsPage() {
                             background: "#111114",
                             border: "1px solid rgba(255,255,255,0.12)",
                             color: "#f4f4f5",
-                            fontSize: 12.5,
+                            fontSize: isMobile ? 16 : 12.5,
                             lineHeight: 1.5,
                             resize: "vertical",
                             fontFamily: "inherit",
+                            boxSizing: "border-box",
                           }}
                         />
                       </div>
@@ -1695,335 +1789,297 @@ export function DemoLeadsPage() {
           )}
         </div>
       )}
+      </TabTransition>
 
-      {/* Modal: Simulate / Manual Demo Lead */}
-      {showSimulateModal && (
-        <div
-          onClick={() => setShowSimulateModal(false)}
-          style={{
-            position: "fixed",
-            inset: 0,
-            background: "rgba(0,0,0,0.72)",
-            backdropFilter: "blur(6px)",
-            zIndex: 100000,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 16,
-          }}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              width: "min(430px, 100%)",
-              background: "#18181f",
-              border: "1px solid rgba(124,90,194,0.4)",
-              borderRadius: 14,
-              padding: "22px",
-              boxShadow: "0 24px 70px rgba(0,0,0,0.8)",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
-              <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#fafafa" }}>
-                Adicionar / Testar Lead na Régua
-              </h3>
-              <button
-                onClick={() => setShowSimulateModal(false)}
-                style={{ background: "transparent", border: "none", color: "#9ca3af", cursor: "pointer" }}
-              >
-                <X size={18} />
-              </button>
-            </div>
-
-            <form onSubmit={handleCreateSimulatedLead} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <div>
-                <label style={{ display: "block", fontSize: 11.5, color: "#a1a1aa", marginBottom: 4 }}>
-                  Produto / Sistema
-                </label>
-                <select
-                  value={simSource}
-                  onChange={(e) => setSimSource(e.target.value)}
-                  style={{
-                    width: "100%",
-                    padding: "9px 11px",
-                    borderRadius: 8,
-                    background: "#111114",
-                    border: "1px solid rgba(255,255,255,0.14)",
-                    color: "#fff",
-                    fontSize: 13,
-                  }}
-                >
-                  {sources.map((s) => (
-                    <option key={s.source} value={s.source}>
-                      {s.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label style={{ display: "block", fontSize: 11.5, color: "#a1a1aa", marginBottom: 4 }}>
-                  Nome do Cliente / Loja
-                </label>
-                <input
-                  required
-                  value={simName}
-                  onChange={(e) => setSimName(e.target.value)}
-                  placeholder="Ex: Loja Estilo Urbano"
-                  style={{
-                    width: "100%",
-                    padding: "9px 11px",
-                    borderRadius: 8,
-                    background: "#111114",
-                    border: "1px solid rgba(255,255,255,0.14)",
-                    color: "#fff",
-                    fontSize: 13,
-                  }}
-                />
-              </div>
-
-              <div>
-                <label style={{ display: "block", fontSize: 11.5, color: "#a1a1aa", marginBottom: 4 }}>
-                  WhatsApp (DDD + Número)
-                </label>
-                <input
-                  required
-                  value={simPhone}
-                  onChange={(e) => setSimPhone(e.target.value)}
-                  placeholder="Ex: (11) 99999-8888"
-                  style={{
-                    width: "100%",
-                    padding: "9px 11px",
-                    borderRadius: 8,
-                    background: "#111114",
-                    border: "1px solid rgba(255,255,255,0.14)",
-                    color: "#fff",
-                    fontSize: 13,
-                  }}
-                />
-              </div>
-
-              <div>
-                <label style={{ display: "block", fontSize: 11.5, color: "#a1a1aa", marginBottom: 4 }}>
-                  Observação (opcional)
-                </label>
-                <input
-                  value={simNotes}
-                  onChange={(e) => setSimNotes(e.target.value)}
-                  placeholder="Ex: Veio pelo Instagram / Teste interno"
-                  style={{
-                    width: "100%",
-                    padding: "9px 11px",
-                    borderRadius: 8,
-                    background: "#111114",
-                    border: "1px solid rgba(255,255,255,0.14)",
-                    color: "#fff",
-                    fontSize: 13,
-                  }}
-                />
-              </div>
-
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
-                <button
-                  type="button"
-                  onClick={() => setShowSimulateModal(false)}
-                  style={{
-                    padding: "8px 14px",
-                    borderRadius: 8,
-                    border: "1px solid rgba(255,255,255,0.12)",
-                    background: "transparent",
-                    color: "#a1a1aa",
-                    fontSize: 12.5,
-                    cursor: "pointer",
-                  }}
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={creatingSim}
-                  style={{
-                    padding: "8px 16px",
-                    borderRadius: 8,
-                    border: "none",
-                    background: "linear-gradient(135deg,#7C5AC2,#5c3ea3)",
-                    color: "#fff",
-                    fontSize: 12.5,
-                    fontWeight: 700,
-                    cursor: "pointer",
-                  }}
-                >
-                  {creatingSim ? "Iniciando..." : "Iniciar Régua"}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {showWebhookModal && (
-        <div
-          onClick={() => setShowWebhookModal(false)}
-          style={{
-            position: "fixed",
-            inset: 0,
-            zIndex: 9999,
-            background: "rgba(0,0,0,0.72)",
-            backdropFilter: "blur(6px)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 16,
-          }}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              width: "min(460px, 100%)",
-              background: "#18181f",
-              border: "1px solid rgba(16,185,129,0.4)",
-              borderRadius: 14,
-              padding: "22px",
-              boxShadow: "0 24px 70px rgba(0,0,0,0.8)",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
-              <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#fafafa" }}>
-                Conectar Produto / Segredo Webhook
-              </h3>
-              <button
-                onClick={() => setShowWebhookModal(false)}
-                style={{ background: "transparent", border: "none", color: "#9ca3af", cursor: "pointer" }}
-              >
-                <X size={18} />
-              </button>
-            </div>
-            <p style={{ margin: "0 0 14px", fontSize: 12, color: "#9ca3af", lineHeight: 1.45 }}>
-              Salva o segredo criptografado no PostgreSQL do Leadger e ativa imediatamente{" "}
-              <code style={{ color: "#6ee7b7" }}>/api/webhooks/inbound/{whSource || "pdv_lojista"}</code> sem precisar editar variáveis no Portainer.
-            </p>
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                setSavingWebhook(true);
-                try {
-                  await API.post("/integrations/webhooks", {
-                    source: whSource.trim(),
-                    name: whName.trim(),
-                    secret: whSecret.trim(),
-                  });
-                  toast.success(`Integração "${whName}" ativada com sucesso!`);
-                  setWhSecret("");
-                  setShowWebhookModal(false);
-                  void fetchFunnel(false);
-                } catch (err: any) {
-                  toast.error(err.message || "Falha ao salvar segredo do webhook");
-                } finally {
-                  setSavingWebhook(false);
-                }
+      {/* Modal: Simulate / Manual Demo Lead (ResponsiveSheet) */}
+      <ResponsiveSheet
+        open={showSimulateModal}
+        onClose={() => setShowSimulateModal(false)}
+        title="Adicionar / Testar Lead na Régua"
+        icon={<UserPlus size={18} />}
+        desktopWidth={440}
+        layer="modal"
+        mobileVariant="sheet"
+        onSubmit={handleCreateSimulatedLead}
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setShowSimulateModal(false)}
+              style={{
+                padding: "10px 16px",
+                minHeight: isMobile ? 44 : 38,
+                borderRadius: 8,
+                border: "1px solid rgba(255,255,255,0.12)",
+                background: "transparent",
+                color: "#a1a1aa",
+                fontSize: 13,
+                cursor: "pointer",
               }}
-              style={{ display: "flex", flexDirection: "column", gap: 12 }}
             >
-              <div>
-                <label style={{ display: "block", fontSize: 11.5, color: "#a1a1aa", marginBottom: 4 }}>
-                  Source (identificador único na URL)
-                </label>
-                <input
-                  required
-                  value={whSource}
-                  onChange={(e) => setWhSource(e.target.value)}
-                  placeholder="pdv_lojista"
-                  style={{
-                    width: "100%",
-                    padding: "9px 11px",
-                    borderRadius: 8,
-                    background: "#111114",
-                    border: "1px solid rgba(255,255,255,0.14)",
-                    color: "#fff",
-                    fontSize: 13,
-                    fontFamily: "monospace",
-                  }}
-                />
-              </div>
-              <div>
-                <label style={{ display: "block", fontSize: 11.5, color: "#a1a1aa", marginBottom: 4 }}>
-                  Nome do Produto
-                </label>
-                <input
-                  required
-                  value={whName}
-                  onChange={(e) => setWhName(e.target.value)}
-                  placeholder="PDV Lojista"
-                  style={{
-                    width: "100%",
-                    padding: "9px 11px",
-                    borderRadius: 8,
-                    background: "#111114",
-                    border: "1px solid rgba(255,255,255,0.14)",
-                    color: "#fff",
-                    fontSize: 13,
-                  }}
-                />
-              </div>
-              <div>
-                <label style={{ display: "block", fontSize: 11.5, color: "#a1a1aa", marginBottom: 4 }}>
-                  Segredo Compartilhado (LEADGER_WEBHOOK_SECRET — mín. 32 caracteres)
-                </label>
-                <input
-                  required
-                  minLength={32}
-                  value={whSecret}
-                  onChange={(e) => setWhSecret(e.target.value)}
-                  placeholder="Cole aqui o mesmo segredo configurado no sistema emissor"
-                  style={{
-                    width: "100%",
-                    padding: "9px 11px",
-                    borderRadius: 8,
-                    background: "#111114",
-                    border: "1px solid rgba(255,255,255,0.14)",
-                    color: "#fff",
-                    fontSize: 13,
-                    fontFamily: "monospace",
-                  }}
-                />
-              </div>
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
-                <button
-                  type="button"
-                  onClick={() => setShowWebhookModal(false)}
-                  style={{
-                    padding: "8px 14px",
-                    borderRadius: 8,
-                    border: "1px solid rgba(255,255,255,0.12)",
-                    background: "transparent",
-                    color: "#a1a1aa",
-                    fontSize: 12.5,
-                    cursor: "pointer",
-                  }}
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingWebhook}
-                  style={{
-                    padding: "8px 16px",
-                    borderRadius: 8,
-                    border: "none",
-                    background: "linear-gradient(135deg,#10b981,#059669)",
-                    color: "#fff",
-                    fontSize: 12.5,
-                    fontWeight: 700,
-                    cursor: "pointer",
-                  }}
-                >
-                  {savingWebhook ? "Salvando..." : "Salvar & Ativar"}
-                </button>
-              </div>
-            </form>
+              Cancelar
+            </button>
+            <MotionButton
+              type="submit"
+              status={creatingSim ? "loading" : "idle"}
+              loadingLabel="Iniciando..."
+              style={{
+                padding: "10px 18px",
+                minHeight: isMobile ? 44 : 38,
+                borderRadius: 8,
+                border: "none",
+                background: "linear-gradient(135deg,#7C5AC2,#5c3ea3)",
+                color: "#fff",
+                fontSize: 13,
+                fontWeight: 700,
+                cursor: "pointer",
+              }}
+            >
+              Iniciar Régua
+            </MotionButton>
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div>
+            <label style={{ display: "block", fontSize: 11.5, color: "#a1a1aa", marginBottom: 4 }}>
+              Produto / Sistema
+            </label>
+            <div className="ios-select-wrap">
+              <select
+                value={simSource}
+                onChange={(e) => setSimSource(e.target.value)}
+                style={{
+                  width: "100%",
+                  padding: "10px 32px 10px 11px",
+                  borderRadius: 8,
+                  background: "#111114",
+                  border: "1px solid rgba(255,255,255,0.14)",
+                  color: "#fff",
+                  fontSize: isMobile ? 16 : 13,
+                }}
+              >
+                {sources.map((s) => (
+                  <option key={s.source} value={s.source}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label style={{ display: "block", fontSize: 11.5, color: "#a1a1aa", marginBottom: 4 }}>
+              Nome do Cliente / Loja
+            </label>
+            <input
+              required
+              value={simName}
+              onChange={(e) => setSimName(e.target.value)}
+              placeholder="Ex: Loja Estilo Urbano"
+              style={{
+                width: "100%",
+                padding: "10px 11px",
+                borderRadius: 8,
+                background: "#111114",
+                border: "1px solid rgba(255,255,255,0.14)",
+                color: "#fff",
+                fontSize: isMobile ? 16 : 13,
+                boxSizing: "border-box",
+              }}
+            />
+          </div>
+
+          <div>
+            <label style={{ display: "block", fontSize: 11.5, color: "#a1a1aa", marginBottom: 4 }}>
+              WhatsApp (DDD + Número)
+            </label>
+            <input
+              type="tel"
+              inputMode="tel"
+              required
+              value={simPhone}
+              onChange={(e) => setSimPhone(e.target.value)}
+              placeholder="Ex: (11) 99999-8888"
+              style={{
+                width: "100%",
+                padding: "10px 11px",
+                borderRadius: 8,
+                background: "#111114",
+                border: "1px solid rgba(255,255,255,0.14)",
+                color: "#fff",
+                fontSize: isMobile ? 16 : 13,
+                boxSizing: "border-box",
+              }}
+            />
+          </div>
+
+          <div>
+            <label style={{ display: "block", fontSize: 11.5, color: "#a1a1aa", marginBottom: 4 }}>
+              Observação (opcional)
+            </label>
+            <input
+              value={simNotes}
+              onChange={(e) => setSimNotes(e.target.value)}
+              placeholder="Ex: Veio pelo Instagram / Teste interno"
+              style={{
+                width: "100%",
+                padding: "10px 11px",
+                borderRadius: 8,
+                background: "#111114",
+                border: "1px solid rgba(255,255,255,0.14)",
+                color: "#fff",
+                fontSize: isMobile ? 16 : 13,
+                boxSizing: "border-box",
+              }}
+            />
           </div>
         </div>
-      )}
+      </ResponsiveSheet>
+
+      {/* Modal: Webhook Connection (ResponsiveSheet) */}
+      <ResponsiveSheet
+        open={showWebhookModal}
+        onClose={() => setShowWebhookModal(false)}
+        title="Conectar Produto / Segredo Webhook"
+        icon={<Zap size={18} />}
+        desktopWidth={460}
+        layer="modal"
+        mobileVariant="sheet"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          setSavingWebhook(true);
+          try {
+            await API.post("/integrations/webhooks", {
+              source: whSource.trim(),
+              name: whName.trim(),
+              secret: whSecret.trim(),
+            });
+            toast.success(`Integração "${whName}" ativada com sucesso!`);
+            setWhSecret("");
+            setShowWebhookModal(false);
+            void fetchFunnel(false);
+          } catch (err: any) {
+            toast.error(err.message || "Falha ao salvar segredo do webhook");
+          } finally {
+            setSavingWebhook(false);
+          }
+        }}
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setShowWebhookModal(false)}
+              style={{
+                padding: "10px 16px",
+                minHeight: isMobile ? 44 : 38,
+                borderRadius: 8,
+                border: "1px solid rgba(255,255,255,0.12)",
+                background: "transparent",
+                color: "#a1a1aa",
+                fontSize: 13,
+                cursor: "pointer",
+              }}
+            >
+              Cancelar
+            </button>
+            <MotionButton
+              type="submit"
+              status={savingWebhook ? "loading" : "idle"}
+              loadingLabel="Salvando..."
+              style={{
+                padding: "10px 18px",
+                minHeight: isMobile ? 44 : 38,
+                borderRadius: 8,
+                border: "none",
+                background: "linear-gradient(135deg,#10b981,#059669)",
+                color: "#fff",
+                fontSize: 13,
+                fontWeight: 700,
+                cursor: "pointer",
+              }}
+            >
+              Salvar & Ativar
+            </MotionButton>
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <p style={{ margin: 0, fontSize: 12, color: "#9ca3af", lineHeight: 1.45 }}>
+            Salva o segredo criptografado no PostgreSQL do Leadger e ativa imediatamente{" "}
+            <code style={{ color: "#6ee7b7", wordBreak: "break-all" }}>/api/webhooks/inbound/{whSource || "pdv_lojista"}</code> sem precisar editar variáveis no Portainer.
+          </p>
+
+          <div>
+            <label style={{ display: "block", fontSize: 11.5, color: "#a1a1aa", marginBottom: 4 }}>
+              Source (identificador único na URL)
+            </label>
+            <input
+              required
+              value={whSource}
+              onChange={(e) => setWhSource(e.target.value)}
+              placeholder="pdv_lojista"
+              style={{
+                width: "100%",
+                padding: "10px 11px",
+                borderRadius: 8,
+                background: "#111114",
+                border: "1px solid rgba(255,255,255,0.14)",
+                color: "#fff",
+                fontSize: isMobile ? 16 : 13,
+                fontFamily: "monospace",
+                boxSizing: "border-box",
+              }}
+            />
+          </div>
+
+          <div>
+            <label style={{ display: "block", fontSize: 11.5, color: "#a1a1aa", marginBottom: 4 }}>
+              Nome do Produto
+            </label>
+            <input
+              required
+              value={whName}
+              onChange={(e) => setWhName(e.target.value)}
+              placeholder="PDV Lojista"
+              style={{
+                width: "100%",
+                padding: "10px 11px",
+                borderRadius: 8,
+                background: "#111114",
+                border: "1px solid rgba(255,255,255,0.14)",
+                color: "#fff",
+                fontSize: isMobile ? 16 : 13,
+                boxSizing: "border-box",
+              }}
+            />
+          </div>
+
+          <div>
+            <label style={{ display: "block", fontSize: 11.5, color: "#a1a1aa", marginBottom: 4 }}>
+              Segredo Compartilhado (LEADGER_WEBHOOK_SECRET — mín. 32 caracteres)
+            </label>
+            <input
+              required
+              minLength={32}
+              value={whSecret}
+              onChange={(e) => setWhSecret(e.target.value)}
+              placeholder="Cole aqui o mesmo segredo configurado no sistema emissor"
+              style={{
+                width: "100%",
+                padding: "10px 11px",
+                borderRadius: 8,
+                background: "#111114",
+                border: "1px solid rgba(255,255,255,0.14)",
+                color: "#fff",
+                fontSize: isMobile ? 16 : 13,
+                fontFamily: "monospace",
+                boxSizing: "border-box",
+              }}
+            />
+          </div>
+        </div>
+      </ResponsiveSheet>
     </div>
   );
 }

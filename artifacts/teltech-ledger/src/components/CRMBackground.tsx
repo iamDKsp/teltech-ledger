@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { prefersReducedMotion } from "../lib/motion";
 
 export function CRMBackground() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -35,10 +36,10 @@ export function CRMBackground() {
       if (!canvas || !ctx) return;
       width = window.innerWidth;
       height = window.innerHeight;
-      const dpr = window.devicePixelRatio || 1;
-      canvas.width = width * dpr;
-      canvas.height = height * dpr;
-      ctx.scale(dpr, dpr);
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       mouseX = width / 2;
     }
 
@@ -378,23 +379,26 @@ export function CRMBackground() {
 
     let lastTime = 0;
     let raf = 0;
+    const reduced = prefersReducedMotion();
 
     function animate(timestamp: number) {
       if (!lastTime) lastTime = timestamp;
-      const deltaTime = timestamp - lastTime;
+      const deltaTime = reduced ? 0 : (timestamp - lastTime);
       lastTime = timestamp;
       time = timestamp;
       if (!canvas || !ctx) return;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       drawBackgroundGlows();
-      app1.cursor.update(deltaTime, app1);
-      app2.cursor.update(deltaTime, app2);
-      if (app2.modal.isOpen) { app2.modal.progress += (1 - app2.modal.progress) * 0.1; }
-      else { app2.modal.progress += (0 - app2.modal.progress) * 0.1; }
-      const targetLeftBlur = Math.max(0, (mouseX - width / 2) / (width / 2));
-      const targetRightBlur = Math.max(0, (width / 2 - mouseX) / (width / 2));
-      currentLeftBlur += (targetLeftBlur - currentLeftBlur) * 0.05;
-      currentRightBlur += (targetRightBlur - currentRightBlur) * 0.05;
+      if (!reduced) {
+        app1.cursor.update(deltaTime, app1);
+        app2.cursor.update(deltaTime, app2);
+        if (app2.modal.isOpen) { app2.modal.progress += (1 - app2.modal.progress) * 0.1; }
+        else { app2.modal.progress += (0 - app2.modal.progress) * 0.1; }
+        const targetLeftBlur = Math.max(0, (mouseX - width / 2) / (width / 2));
+        const targetRightBlur = Math.max(0, (width / 2 - mouseX) / (width / 2));
+        currentLeftBlur += (targetLeftBlur - currentLeftBlur) * 0.05;
+        currentRightBlur += (targetRightBlur - currentRightBlur) * 0.05;
+      }
       const maxBlurPx = 8, maxDarken = 0.3;
       const maxSafeGap = width - winConfig.width * 2 - 80;
       const idealGap = Math.max(340, width * 0.25);
@@ -402,17 +406,24 @@ export function CRMBackground() {
       const totalWidth = winConfig.width * 2 + gap;
       const win1X = width / 2 - totalWidth / 2;
       const win1Y = height / 2 - winConfig.height / 2 - 140;
+      const allowBlur = width >= 1024;
       ctx.save();
-      ctx.filter = `blur(${currentLeftBlur * maxBlurPx}px) brightness(${1 - currentLeftBlur * maxDarken})`;
+      if (allowBlur) {
+        ctx.filter = `blur(${currentLeftBlur * maxBlurPx}px) brightness(${1 - currentLeftBlur * maxDarken})`;
+      }
       drawMacWindow(win1X, win1Y, app1, drawKanbanContent, null);
       ctx.restore();
       const win2X = win1X + winConfig.width + gap;
       const win2Y = height / 2 - winConfig.height / 2 + 160;
       ctx.save();
-      ctx.filter = `blur(${currentRightBlur * maxBlurPx}px) brightness(${1 - currentRightBlur * maxDarken})`;
+      if (allowBlur) {
+        ctx.filter = `blur(${currentRightBlur * maxBlurPx}px) brightness(${1 - currentRightBlur * maxDarken})`;
+      }
       drawMacWindow(win2X, win2Y, app2, drawKanbanContent, drawModalOverlay);
       ctx.restore();
-      raf = requestAnimationFrame(animate);
+      if (!reduced) {
+        raf = requestAnimationFrame(animate);
+      }
     }
 
     const onMouseMove = (e: MouseEvent) => { mouseX = e.clientX; };

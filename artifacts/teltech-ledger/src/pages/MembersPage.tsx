@@ -1,8 +1,10 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useAuth } from "../lib/auth-context";
-import { Loader } from "../components/Loader";
-import { X, KeyRound, Check, Camera, Pencil, Trash2 } from "lucide-react";
-import { useIsMobile } from "../hooks/use-mobile";
+import { MotionButton } from "../components/motion";
+import { SkeletonCrossfade, TableRowSkeleton, ListItemSkeleton } from "../components/skeletons";
+import { KeyRound, Check, Camera, Pencil, Trash2 } from "lucide-react";
+import { useViewport } from "../hooks/use-mobile";
+import { ResponsiveSheet } from "../components/mobile/ResponsiveSheet";
 
 const API = import.meta.env.VITE_API_URL !== undefined && import.meta.env.VITE_API_URL !== ""
   ? import.meta.env.VITE_API_URL
@@ -43,7 +45,7 @@ function getInitials(name: string) {
 function Avatar({ member, size = 44 }: { member: Member; size?: number }) {
   const idx = member.name.charCodeAt(0) % GRADIENT_COLORS.length;
   if (member.avatarUrl) {
-    return <img src={member.avatarUrl} alt={member.name} style={{ width: size, height: size, borderRadius: "50%", objectFit: "cover", border: "2px solid rgba(255,255,255,0.08)" }} />;
+    return <img src={member.avatarUrl} alt={member.name} style={{ width: size, height: size, borderRadius: "50%", objectFit: "cover", border: "2px solid rgba(255,255,255,0.08)", flexShrink: 0 }} />;
   }
   return (
     <div style={{ width: size, height: size, borderRadius: "50%", background: GRADIENT_COLORS[idx], display: "flex", alignItems: "center", justifyContent: "center", fontSize: size * 0.36, fontWeight: 700, color: "#fff", flexShrink: 0, border: "2px solid rgba(255,255,255,0.08)" }}>
@@ -52,42 +54,38 @@ function Avatar({ member, size = 44 }: { member: Member; size?: number }) {
   );
 }
 
-// ─── Modal Wrapper ────────────────────────────────────────────────────────────
+// ─── Modal Wrapper (Responsive Bottom Sheet on Mobile) ────────────────────────
 
-function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+function Modal({ title, onClose, footer, children }: { title: string; onClose: () => void; footer?: React.ReactNode; children: React.ReactNode }) {
   return (
-    <div onClick={e => { if (e.target === e.currentTarget) onClose(); }} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)", zIndex: 10000, display: "flex", alignItems: "center", justifyContent: "center", backdropFilter: "blur(4px)", padding: 16, animation: "fadeIn 0.15s ease" }}>
-      <div style={{ width: "min(460px, calc(100vw - 32px))", maxHeight: "90dvh", overflowY: "auto", background: "#1a1a1f", borderRadius: 16, border: "1px solid rgba(255,255,255,0.08)", boxShadow: "0 32px 80px rgba(0,0,0,0.8)", animation: "slideUp 0.2s cubic-bezier(0.34,1.2,0.64,1)" }}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "16px 20px", borderBottom: "1px solid rgba(255,255,255,0.06)" }}>
-          <h2 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#f0f0f0" }}>{title}</h2>
-          <button onClick={onClose} style={{ width: 28, height: 28, borderRadius: 7, background: "transparent", border: "1px solid rgba(255,255,255,0.08)", color: "#888", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", transition: "all 0.15s" }}
-            onMouseEnter={e => { e.currentTarget.style.color = "#fff"; e.currentTarget.style.background = "rgba(255,255,255,0.08)"; }}
-            onMouseLeave={e => { e.currentTarget.style.color = "#888"; e.currentTarget.style.background = "transparent"; }}>
-            <X size={15} />
-          </button>
-        </div>
-        <div style={{ padding: "20px" }}>{children}</div>
-      </div>
-    </div>
+    <ResponsiveSheet
+      open
+      onClose={onClose}
+      title={title}
+      desktopWidth={460}
+      layer="modal"
+      footer={footer}
+    >
+      {children}
+    </ResponsiveSheet>
   );
 }
 
 const inputStyle: React.CSSProperties = {
-  width: "100%", boxSizing: "border-box", background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.09)", borderRadius: 9, padding: "10px 14px", fontSize: 14, color: "#e0e0e0", outline: "none", fontFamily: "inherit",
+  width: "100%", boxSizing: "border-box", background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.09)", borderRadius: 9, padding: "10px 14px", fontSize: 14, color: "#e0e0e0", outline: "none", fontFamily: "inherit", minHeight: 42,
 };
 const labelStyle: React.CSSProperties = { fontSize: 12, color: "#888", fontWeight: 500, display: "block", marginBottom: 6 };
-const btnPrimary: React.CSSProperties = { padding: "10px 20px", borderRadius: 9, background: "linear-gradient(135deg,#5b3ea6,#7C5AC2)", border: "none", color: "#fff", fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" };
+const btnPrimary: React.CSSProperties = { padding: "10px 20px", minHeight: 44, borderRadius: 9, background: "linear-gradient(135deg,#5b3ea6,#7C5AC2)", border: "none", color: "#fff", fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", display: "inline-flex", alignItems: "center", justifyContent: "center" };
 const btnDanger: React.CSSProperties = { ...btnPrimary, background: "linear-gradient(135deg,#dc2626,#ef4444)" };
-const btnSecondary: React.CSSProperties = { padding: "10px 20px", borderRadius: 9, background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.1)", color: "#aaa", fontSize: 13, fontWeight: 500, cursor: "pointer", fontFamily: "inherit" };
+const btnSecondary: React.CSSProperties = { padding: "10px 20px", minHeight: 44, borderRadius: 9, background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.1)", color: "#aaa", fontSize: 13, fontWeight: 500, cursor: "pointer", fontFamily: "inherit", display: "inline-flex", alignItems: "center", justifyContent: "center" };
 
 // ─── Main Component ───────────────────────────────────────────────────────────
 
 export function MembersPage() {
   const { user, token } = useAuth();
-  const isMobile = useIsMobile();
+  const { isMobile } = useViewport();
   const [members, setMembers] = useState<Member[]>([]);
   const [loading, setLoading] = useState(true);
-  const [showLoader, setShowLoader] = useState(true);
   const [modal, setModal] = useState<ModalMode>(null);
   const [selected, setSelected] = useState<Member | null>(null);
   const [search, setSearch] = useState("");
@@ -224,14 +222,14 @@ export function MembersPage() {
   const ErrorBox = () => error ? <div style={{ background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 8, padding: "10px 14px", marginBottom: 14, fontSize: 13, color: "#f87171" }}>{error}</div> : null;
 
   return (
-    <div style={{ flex: 1, overflow: "auto", padding: isMobile ? "16px 14px" : "28px 32px", boxSizing: "border-box" }}>
+    <div className="ios-scroll-y" style={{ padding: isMobile ? "14px calc(14px + var(--sar)) 28px calc(14px + var(--sal))" : "28px 32px", boxSizing: "border-box" }}>
       {/* Header */}
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: isMobile ? 16 : 24, flexWrap: "wrap", gap: 12 }}>
-        <div>
+        <div style={{ minWidth: 0 }}>
           <h1 style={{ margin: 0, fontSize: isMobile ? 20 : 22, fontWeight: 700, color: "#f0f0f0" }}>Membros</h1>
-          <p style={{ margin: "4px 0 0", fontSize: 13, color: "#666" }}>{members.length} membro{members.length !== 1 ? "s" : ""} no workspace</p>
+          <p className="tabular-nums" style={{ margin: "4px 0 0", fontSize: 13, color: "#777" }}>{members.length} membro{members.length !== 1 ? "s" : ""} no workspace</p>
         </div>
-        <button onClick={openCreate} style={btnPrimary}>
+        <button type="button" className="btn-tactile" onClick={openCreate} style={btnPrimary}>
           <span style={{ marginRight: 6 }}>+</span>Novo Membro
         </button>
       </div>
@@ -242,11 +240,11 @@ export function MembersPage() {
       </div>
 
       {/* Table / Cards */}
-      {showLoader ? (
-        <div style={{ padding: 40, display: "flex", minHeight: 300 }}>
-          <Loader isReady={!loading} onFinish={() => setShowLoader(false)} />
-        </div>
-      ) : filtered.length === 0 ? (
+      <SkeletonCrossfade
+        isLoading={loading && members.length === 0}
+        skeleton={isMobile ? <ListItemSkeleton rows={5} withAvatar /> : <TableRowSkeleton rows={6} columns={5} withAvatar />}
+      >
+      {filtered.length === 0 ? (
         <div style={{ padding: 40, textAlign: "center", color: "#555" }}>Nenhum membro encontrado</div>
       ) : isMobile ? (
         /* Mobile Cards View */
@@ -297,21 +295,24 @@ export function MembersPage() {
 
                   <div style={{ display: "flex", gap: 8 }}>
                     {[
-                      { icon: <Camera size={14} />, title: "Foto", onClick: () => openAvatar(m) },
-                      { icon: <Pencil size={14} />, title: "Editar", onClick: () => openEdit(m) },
-                      { icon: <KeyRound size={14} />, title: "Senha", onClick: () => openPassword(m) },
-                      { icon: <Trash2 size={14} />, title: "Excluir", onClick: () => openDelete(m), danger: true },
+                      { icon: <Camera size={16} />, title: "Alterar foto", onClick: () => openAvatar(m) },
+                      { icon: <Pencil size={16} />, title: "Editar membro", onClick: () => openEdit(m) },
+                      { icon: <KeyRound size={16} />, title: "Alterar senha", onClick: () => openPassword(m) },
+                      { icon: <Trash2 size={16} />, title: "Excluir membro", onClick: () => openDelete(m), danger: true },
                     ].map((a, i) => (
                       <button
+                        type="button"
+                        className="ios-tap"
                         key={i}
                         onClick={a.onClick}
                         title={a.title}
+                        aria-label={a.title}
                         style={{
-                          width: 34,
-                          height: 34,
-                          borderRadius: 8,
-                          background: "rgba(255,255,255,0.04)",
-                          border: "1px solid rgba(255,255,255,0.08)",
+                          width: 42,
+                          height: 42,
+                          borderRadius: 10,
+                          background: a.danger ? "rgba(239,68,68,0.08)" : "rgba(255,255,255,0.04)",
+                          border: `1px solid ${a.danger ? "rgba(239,68,68,0.2)" : "rgba(255,255,255,0.08)"}`,
                           color: a.danger ? "#f87171" : "#ccc",
                           cursor: "pointer",
                           display: "flex",
@@ -329,29 +330,30 @@ export function MembersPage() {
           })}
         </div>
       ) : (
-        /* Desktop Table View */
-        <div style={{ background: "#161618", border: "1px solid rgba(255,255,255,0.06)", borderRadius: 14, overflow: "hidden" }}>
+        /* Desktop & Tablet Table View */
+        <div style={{ background: "#161618", border: "1px solid rgba(255,255,255,0.06)", borderRadius: 14, overflowX: "auto", WebkitOverflowScrolling: "touch" }}>
+          <div style={{ minWidth: 740 }}>
           {/* Table header */}
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 200px 140px 120px 160px", padding: "12px 20px", borderBottom: "1px solid rgba(255,255,255,0.06)", fontSize: 11, fontWeight: 600, color: "#555", letterSpacing: "0.05em", textTransform: "uppercase" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "minmax(180px, 1fr) minmax(180px, 210px) 110px 120px 156px", gap: 12, padding: "12px 20px", borderBottom: "1px solid rgba(255,255,255,0.06)", fontSize: 11, fontWeight: 600, color: "#555", letterSpacing: "0.05em", textTransform: "uppercase" }}>
             <span>Membro</span><span>Email</span><span>Cargo</span><span>Status</span><span style={{ textAlign: "right" }}>Ações</span>
           </div>
 
           {filtered.map(m => {
             const r = ROLE_LABELS[m.role] ?? { label: m.role || "Membro", color: "#888", bg: "rgba(255,255,255,0.06)" };
             return (
-              <div key={m.id} style={{ display: "grid", gridTemplateColumns: "1fr 200px 140px 120px 160px", padding: "14px 20px", borderBottom: "1px solid rgba(255,255,255,0.04)", alignItems: "center", transition: "background 0.15s" }}
+              <div key={m.id} style={{ display: "grid", gridTemplateColumns: "minmax(180px, 1fr) minmax(180px, 210px) 110px 120px 156px", gap: 12, padding: "14px 20px", borderBottom: "1px solid rgba(255,255,255,0.04)", alignItems: "center", transition: "background 0.15s" }}
                 onMouseEnter={e => e.currentTarget.style.background = "rgba(255,255,255,0.02)"}
                 onMouseLeave={e => e.currentTarget.style.background = "transparent"}>
                 {/* Name + avatar */}
-                <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
                   <Avatar member={m} size={38} />
-                  <div>
-                    <div style={{ fontSize: 14, fontWeight: 600, color: "#e0e0e0" }}>{m.name}</div>
-                    {m.phone && <div style={{ fontSize: 11, color: "#555" }}>{m.phone}</div>}
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 14, fontWeight: 600, color: "#e0e0e0", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.name}</div>
+                    {m.phone && <div style={{ fontSize: 11, color: "#666", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.phone}</div>}
                   </div>
                 </div>
                 {/* Email */}
-                <span style={{ fontSize: 13, color: "#888" }}>{m.email}</span>
+                <span style={{ fontSize: 13, color: "#888", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={m.email}>{m.email}</span>
                 {/* Role */}
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 5, background: r.bg, color: r.color, fontSize: 11, fontWeight: 600, padding: "4px 10px", borderRadius: 20, width: "fit-content" }}>
                   <span style={{ width: 6, height: 6, borderRadius: "50%", background: r.color }} />{r.label}
@@ -376,7 +378,7 @@ export function MembersPage() {
                     { icon: <KeyRound size={13} />, title: "Senha", onClick: () => openPassword(m) },
                     { icon: <Trash2 size={13} />, title: "Excluir", onClick: () => openDelete(m), danger: true },
                   ].map((a, i) => (
-                    <button key={i} onClick={a.onClick} title={a.title} style={{ width: 30, height: 30, borderRadius: 7, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.08)", color: a.danger ? "#f87171" : "#aaa", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", transition: "all 0.15s" }}
+                    <button key={i} type="button" onClick={a.onClick} title={a.title} aria-label={a.title} style={{ width: 32, height: 32, borderRadius: 7, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.08)", color: a.danger ? "#f87171" : "#aaa", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", transition: "all 0.15s" }}
                       onMouseEnter={e => { e.currentTarget.style.background = a.danger ? "rgba(239,68,68,0.15)" : "rgba(255,255,255,0.1)"; e.currentTarget.style.color = a.danger ? "#ef4444" : "#fff"; }}
                       onMouseLeave={e => { e.currentTarget.style.background = "rgba(255,255,255,0.04)"; e.currentTarget.style.color = a.danger ? "#f87171" : "#aaa"; }}>{a.icon}</button>
                   ))}
@@ -384,19 +386,30 @@ export function MembersPage() {
               </div>
             );
           })}
+          </div>
         </div>
       )}
+      </SkeletonCrossfade>
 
-      {/* ── Create Modal ── */}
+      {/* ── Modals / Bottom Sheets ── */}
       {modal === "create" && (
-        <Modal title="Novo Membro" onClose={closeModal}>
+        <Modal
+          title="Novo Membro"
+          onClose={closeModal}
+          footer={
+            <>
+              <button type="button" className="btn-tactile" onClick={closeModal} style={{ ...btnSecondary, flex: isMobile ? 1 : undefined }}>Cancelar</button>
+              <MotionButton onClick={handleCreate} status={formLoading ? "loading" : error ? "error" : "idle"} loadingLabel="Criando..." style={{ ...btnPrimary, flex: isMobile ? 1.4 : undefined }}>Criar Membro</MotionButton>
+            </>
+          }
+        >
           <ErrorBox />
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div><label style={labelStyle}>Nome</label><input value={formName} onChange={e => setFormName(e.target.value)} style={inputStyle} placeholder="Nome completo" /></div>
             <div><label style={labelStyle}>Email</label><input type="email" value={formEmail} onChange={e => setFormEmail(e.target.value)} style={inputStyle} placeholder="email@teltech.com.br" /></div>
-            <div style={{ display: "flex", gap: 12 }}>
+            <div style={{ display: "flex", flexDirection: isMobile ? "column" : "row", gap: 12 }}>
               <div style={{ flex: 1 }}><label style={labelStyle}>Senha</label><input type="password" value={formPassword} onChange={e => setFormPassword(e.target.value)} style={inputStyle} placeholder="Senha inicial" /></div>
-              <div style={{ flex: 1 }}><label style={labelStyle}>Telefone</label><input value={formPhone} onChange={e => setFormPhone(e.target.value)} style={inputStyle} placeholder="Opcional" /></div>
+              <div style={{ flex: 1 }}><label style={labelStyle}>Telefone</label><input type="tel" inputMode="tel" value={formPhone} onChange={e => setFormPhone(e.target.value)} style={inputStyle} placeholder="Opcional" /></div>
             </div>
             <div>
               <label style={labelStyle}>Cargo</label>
@@ -404,11 +417,14 @@ export function MembersPage() {
                 {Object.entries(ROLE_LABELS).map(([key, r]) => {
                   const isSelected = formRole === key;
                   return (
-                    <div
+                    <button
+                      type="button"
+                      className="ios-tap"
                       key={key}
                       onClick={() => setFormRole(key)}
                       style={{
                         flex: 1,
+                        minHeight: 44,
                         padding: "10px",
                         borderRadius: 10,
                         background: isSelected ? r.bg : "rgba(255,255,255,0.02)",
@@ -418,49 +434,58 @@ export function MembersPage() {
                         alignItems: "center",
                         justifyContent: "center",
                         gap: 6,
-                        transition: "all 0.2s ease"
+                        transition: "all 0.2s ease",
+                        fontFamily: "inherit",
                       }}
                     >
                       <span style={{ width: 8, height: 8, borderRadius: "50%", background: isSelected ? r.color : "#555" }} />
                       <span style={{ fontSize: 13, fontWeight: isSelected ? 600 : 500, color: isSelected ? r.color : "#aaa" }}>
                         {r.label}
                       </span>
-                    </div>
+                    </button>
                   );
                 })}
               </div>
             </div>
-            <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
-              <input type="checkbox" checked={formMustChange} onChange={e => setFormMustChange(e.target.checked)} style={{ accentColor: "#7C5AC2" }} />
-              <span style={{ fontSize: 13, color: "#888" }}>Exigir troca de senha no primeiro login</span>
+            <label style={{ display: "flex", alignItems: "center", gap: 10, minHeight: 44, cursor: "pointer" }}>
+              <input type="checkbox" checked={formMustChange} onChange={e => setFormMustChange(e.target.checked)} style={{ accentColor: "#7C5AC2", width: 18, height: 18 }} />
+              <span style={{ fontSize: 13, color: "#999" }}>Exigir troca de senha no primeiro login</span>
             </label>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 6 }}>
-              <button onClick={closeModal} style={btnSecondary}>Cancelar</button>
-              <button onClick={handleCreate} disabled={formLoading} style={btnPrimary}>{formLoading ? "Criando..." : "Criar Membro"}</button>
-            </div>
           </div>
         </Modal>
       )}
 
       {/* ── Edit Modal ── */}
       {modal === "edit" && selected && (
-        <Modal title={`Editar ${selected.name}`} onClose={closeModal}>
+        <Modal
+          title={`Editar ${selected.name}`}
+          onClose={closeModal}
+          footer={
+            <>
+              <button type="button" className="btn-tactile" onClick={closeModal} style={{ ...btnSecondary, flex: isMobile ? 1 : undefined }}>Cancelar</button>
+              <MotionButton onClick={handleUpdate} status={formLoading ? "loading" : error ? "error" : "idle"} loadingLabel="Salvando..." style={{ ...btnPrimary, flex: isMobile ? 1.4 : undefined }}>Salvar</MotionButton>
+            </>
+          }
+        >
           <ErrorBox />
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div><label style={labelStyle}>Nome</label><input value={formName} onChange={e => setFormName(e.target.value)} style={inputStyle} /></div>
             <div><label style={labelStyle}>Email</label><input type="email" value={formEmail} onChange={e => setFormEmail(e.target.value)} style={inputStyle} /></div>
-            <div><label style={labelStyle}>Telefone</label><input value={formPhone} onChange={e => setFormPhone(e.target.value)} style={inputStyle} placeholder="Opcional" /></div>
+            <div><label style={labelStyle}>Telefone</label><input type="tel" inputMode="tel" value={formPhone} onChange={e => setFormPhone(e.target.value)} style={inputStyle} placeholder="Opcional" /></div>
             <div>
               <label style={labelStyle}>Cargo</label>
               <div style={{ display: "flex", gap: 10 }}>
                 {Object.entries(ROLE_LABELS).map(([key, r]) => {
                   const isSelected = formRole === key;
                   return (
-                    <div
+                    <button
+                      type="button"
+                      className="ios-tap"
                       key={key}
                       onClick={() => setFormRole(key)}
                       style={{
                         flex: 1,
+                        minHeight: 44,
                         padding: "10px",
                         borderRadius: 10,
                         background: isSelected ? r.bg : "rgba(255,255,255,0.02)",
@@ -470,33 +495,47 @@ export function MembersPage() {
                         alignItems: "center",
                         justifyContent: "center",
                         gap: 6,
-                        transition: "all 0.2s ease"
+                        transition: "all 0.2s ease",
+                        fontFamily: "inherit",
                       }}
                     >
                       <span style={{ width: 8, height: 8, borderRadius: "50%", background: isSelected ? r.color : "#555" }} />
                       <span style={{ fontSize: 13, fontWeight: isSelected ? 600 : 500, color: isSelected ? r.color : "#aaa" }}>
                         {r.label}
                       </span>
-                    </div>
+                    </button>
                   );
                 })}
               </div>
             </div>
-            <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
-              <input type="checkbox" checked={formMustChange} onChange={e => setFormMustChange(e.target.checked)} style={{ accentColor: "#7C5AC2" }} />
-              <span style={{ fontSize: 13, color: "#888" }}>Exigir troca de senha no próximo login</span>
+            <label style={{ display: "flex", alignItems: "center", gap: 10, minHeight: 44, cursor: "pointer" }}>
+              <input type="checkbox" checked={formMustChange} onChange={e => setFormMustChange(e.target.checked)} style={{ accentColor: "#7C5AC2", width: 18, height: 18 }} />
+              <span style={{ fontSize: 13, color: "#999" }}>Exigir troca de senha no próximo login</span>
             </label>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 6 }}>
-              <button onClick={closeModal} style={btnSecondary}>Cancelar</button>
-              <button onClick={handleUpdate} disabled={formLoading} style={btnPrimary}>{formLoading ? "Salvando..." : "Salvar"}</button>
-            </div>
           </div>
         </Modal>
       )}
 
       {/* ── Password Modal ── */}
       {modal === "password" && selected && (
-        <Modal title={`Alterar Senha — ${selected.name}`} onClose={closeModal}>
+        <Modal
+          title={`Alterar Senha — ${selected.name}`}
+          onClose={closeModal}
+          footer={
+            <>
+              <button type="button" className="btn-tactile" onClick={closeModal} style={{ ...btnSecondary, flex: isMobile ? 1 : undefined }}>Cancelar</button>
+              <MotionButton
+                onClick={handleChangePassword}
+                disabled={!formPassword || (user?.id === selected.id && !formCurrentPassword)}
+                status={formLoading ? "loading" : error ? "error" : "idle"}
+                loadingLabel="Alterando..."
+                style={{ ...btnPrimary, flex: isMobile ? 1.4 : undefined }}
+              >
+                Alterar Senha
+              </MotionButton>
+            </>
+          }
+        >
           <ErrorBox />
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             {user?.id === selected.id && (
@@ -508,7 +547,7 @@ export function MembersPage() {
                   onChange={e => setFormCurrentPassword(e.target.value)}
                   style={inputStyle}
                   placeholder="Digite sua senha atual"
-                  autoFocus
+                  autoFocus={!isMobile}
                 />
               </div>
             )}
@@ -520,18 +559,8 @@ export function MembersPage() {
                 onChange={e => setFormPassword(e.target.value)}
                 style={inputStyle}
                 placeholder="Digite a nova senha (mínimo 6 caracteres)"
-                autoFocus={user?.id !== selected.id}
+                autoFocus={!isMobile && user?.id !== selected.id}
               />
-            </div>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 6 }}>
-              <button onClick={closeModal} style={btnSecondary}>Cancelar</button>
-              <button
-                onClick={handleChangePassword}
-                disabled={formLoading || !formPassword || (user?.id === selected.id && !formCurrentPassword)}
-                style={btnPrimary}
-              >
-                {formLoading ? "Alterando..." : "Alterar Senha"}
-              </button>
             </div>
           </div>
         </Modal>
@@ -539,35 +568,52 @@ export function MembersPage() {
 
       {/* ── Avatar Modal ── */}
       {modal === "avatar" && selected && (
-        <Modal title={`Foto de Perfil — ${selected.name}`} onClose={closeModal}>
+        <Modal
+          title={`Foto de Perfil — ${selected.name}`}
+          onClose={closeModal}
+          footer={
+            <button type="button" className="btn-tactile" onClick={closeModal} style={{ ...btnSecondary, width: isMobile ? "100%" : undefined }}>Fechar</button>
+          }
+        >
           <ErrorBox />
-          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 20 }}>
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 18, padding: "8px 0" }}>
             <Avatar member={selected} size={100} />
-            <input ref={fileRef} type="file" accept="image/*" onChange={handleAvatarUpload} style={{ display: "none" }} />
-            <button onClick={() => fileRef.current?.click()} disabled={formLoading} style={btnPrimary}>{formLoading ? "Enviando..." : "Escolher nova foto"}</button>
-            <button onClick={closeModal} style={btnSecondary}>Cancelar</button>
+            <input ref={fileRef} type="file" accept="image/*,.heic,.heif" onChange={handleAvatarUpload} style={{ display: "none" }} />
+            <MotionButton onClick={() => fileRef.current?.click()} status={formLoading ? "loading" : error ? "error" : "idle"} loadingLabel="Enviando..." style={{ ...btnPrimary, width: isMobile ? "100%" : undefined }}>Escolher nova foto</MotionButton>
           </div>
         </Modal>
       )}
 
       {/* ── Delete Modal ── */}
       {modal === "delete" && selected && (
-        <Modal title="Confirmar Exclusão" onClose={closeModal}>
+        <Modal
+          title="Confirmar Exclusão"
+          onClose={closeModal}
+          footer={
+            <>
+              <button type="button" className="btn-tactile" onClick={closeModal} style={{ ...btnSecondary, flex: isMobile ? 1 : undefined }}>Cancelar</button>
+              <MotionButton onClick={handleDelete} status={formLoading ? "loading" : error ? "error" : "idle"} loadingLabel="Excluindo..." style={{ ...btnDanger, flex: isMobile ? 1.4 : undefined }}>Excluir Membro</MotionButton>
+            </>
+          }
+        >
           <ErrorBox />
-          <div style={{ textAlign: "center", padding: "8px 0" }}>
-            <Avatar member={selected} size={64} />
-            <p style={{ fontSize: 15, color: "#e0e0e0", margin: "16px 0 6px", fontWeight: 600 }}>{selected.name}</p>
-            <p style={{ fontSize: 13, color: "#888", margin: "0 0 20px" }}>{selected.email}</p>
-            <p style={{ fontSize: 13, color: "#f87171", background: "rgba(239,68,68,0.08)", padding: "10px 16px", borderRadius: 8, border: "1px solid rgba(239,68,68,0.2)" }}>
+          <div style={{ textAlign: "center", padding: "4px 0" }}>
+            <div style={{ display: "flex", justifyContent: "center" }}>
+              <Avatar member={selected} size={64} />
+            </div>
+            <p style={{ fontSize: 15, color: "#e0e0e0", margin: "14px 0 4px", fontWeight: 600 }}>{selected.name}</p>
+            <p style={{ fontSize: 13, color: "#888", margin: "0 0 16px" }}>{selected.email}</p>
+            <p style={{ fontSize: 13, color: "#f87171", background: "rgba(239,68,68,0.08)", padding: "10px 14px", borderRadius: 8, border: "1px solid rgba(239,68,68,0.2)" }}>
               Esta ação é irreversível. Todas as tarefas atribuídas a este membro serão desvinculadas.
             </p>
             <div style={{ margin: "16px 0 4px", textAlign: "left" }}>
-              <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, color: "#ccc", marginBottom: 6 }}>
+              <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#ccc", marginBottom: 6 }}>
                 Digite a senha para autorizar (Senha: 1234):
               </label>
               <input
                 type="password"
-                autoFocus
+                inputMode="numeric"
+                autoFocus={!isMobile}
                 placeholder="Digite a senha (1234)"
                 value={deletePassword}
                 onChange={(e) => {
@@ -583,19 +629,16 @@ export function MembersPage() {
                 style={{
                   width: "100%",
                   boxSizing: "border-box",
-                  padding: "9px 12px",
+                  padding: "10px 12px",
+                  minHeight: 44,
                   borderRadius: 8,
                   background: "#18181b",
                   border: `1px solid ${error ? "#ef4444" : "rgba(255,255,255,0.15)"}`,
                   color: "#fafafa",
-                  fontSize: 13,
+                  fontSize: isMobile ? 16 : 13,
                   outline: "none",
                 }}
               />
-            </div>
-            <div style={{ display: "flex", justifyContent: "center", gap: 10, marginTop: 20 }}>
-              <button onClick={closeModal} style={btnSecondary}>Cancelar</button>
-              <button onClick={handleDelete} disabled={formLoading} style={btnDanger}>{formLoading ? "Excluindo..." : "Excluir Membro"}</button>
             </div>
           </div>
         </Modal>
