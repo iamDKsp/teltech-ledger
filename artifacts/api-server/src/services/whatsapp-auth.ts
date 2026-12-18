@@ -109,9 +109,13 @@ export async function useEncryptedDbAuthState(workspaceId: string): Promise<{
       decryptedCreds = null;
     }
   }
-  const creds = decryptedCreds && isCredsPaired(decryptedCreds)
-    ? decryptedCreds
-    : initAuthCreds();
+  const paired = Boolean(decryptedCreds && isCredsPaired(decryptedCreds));
+  const creds = paired ? decryptedCreds : initAuthCreds();
+  if (!paired) {
+    // Remove orphan Signal/LID keys left over from a previous failed or expired pairing
+    // so a fresh QR handshake always starts from a clean cryptographic state.
+    await db.delete(whatsappAuthKeysTable).where(eq(whatsappAuthKeysTable.workspaceId, workspaceId));
+  }
 
   const state: AuthenticationState = {
     creds,
@@ -127,11 +131,15 @@ export async function useEncryptedDbAuthState(workspaceId: string): Promise<{
             inArray(whatsappAuthKeysTable.keyId, ids),
           ));
         for (const row of rows) {
-          let value = decrypt(workspaceId, `${type}:${row.keyId}`, row.value);
-          if (type === "app-state-sync-key") {
-            value = proto.Message.AppStateSyncKeyData.fromObject(value);
+          try {
+            let value = decrypt(workspaceId, `${type}:${row.keyId}`, row.value);
+            if (type === "app-state-sync-key") {
+              value = proto.Message.AppStateSyncKeyData.fromObject(value);
+            }
+            result[row.keyId] = value;
+          } catch {
+            // Skip undecryptable legacy/corrupt key entries instead of crashing the socket
           }
-          result[row.keyId] = value;
         }
         return result;
       },
@@ -157,6 +165,20 @@ export async function useEncryptedDbAuthState(workspaceId: string): Promise<{
             }
           }
         });
+      },
+      clear: async () => {
+        await db.delete(whatsappAuthKeysTable).where(eq(whatsappAuthKeysTable.workspaceId, workspaceId));
+      },
+      listIds: async function* <T extends keyof SignalDataTypeMap>(type: T) {
+        const rows = await db.select({ keyId: whatsappAuthKeysTable.keyId })
+          .from(whatsappAuthKeysTable)
+          .where(and(
+            eq(whatsappAuthKeysTable.workspaceId, workspaceId),
+            eq(whatsappAuthKeysTable.keyType, type),
+          ));
+        for (const row of rows) {
+          yield row.keyId;
+        }
       },
     },
   };

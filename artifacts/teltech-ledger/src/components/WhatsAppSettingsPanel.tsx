@@ -160,14 +160,22 @@ export function WhatsAppSettingsPanel() {
     try {
       const next = await API.post<WhatsAppStatus>("/whatsapp/connect", {});
       if (next) setConnection(next);
-      await loadStatus();
-      toast.success(
-        next?.connected
-          ? "WhatsApp conectado com sucesso!"
-          : next?.paired
-          ? "Reconectando aparelho pareado…"
-          : "Conexão iniciada. Leia o QR com o WhatsApp da empresa."
-      );
+      const latest = await API.get<WhatsAppStatus>("/whatsapp/status").catch(() => next);
+      if (latest) setConnection(latest);
+      const current = latest ?? next;
+      if (current?.connected) {
+        toast.success("WhatsApp conectado com sucesso!");
+      } else if (current?.status === "qr") {
+        toast.success("QR Code gerado! Leia o código com o WhatsApp da empresa.");
+      } else if (current?.status === "connecting") {
+        toast.success(
+          current.paired
+            ? "Reconectando aparelho pareado…"
+            : "Conectando ao WhatsApp… Aguarde o QR Code."
+        );
+      } else {
+        toast.error(current?.lastError || "Não foi possível gerar o QR Code. Tente novamente.");
+      }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Não foi possível iniciar a conexão.");
     } finally {

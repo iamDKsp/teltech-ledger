@@ -2,10 +2,14 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import makeWASocket, {
+  DEFAULT_CONNECTION_CONFIG,
   DisconnectReason,
+  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   generateWAMessageFromContent,
   proto,
   type WASocket,
+  type WAVersion,
   downloadMediaMessage,
   downloadContentFromMessage,
 } from "@whiskeysockets/baileys";
@@ -17,6 +21,7 @@ import { logger } from "../lib/logger";
 import {
   clearWhatsAppAuth,
   extractPhoneFromCreds,
+  isCredsPaired,
   isWhatsAppEncryptionConfigured,
   readStoredWhatsAppCredsInfo,
   useEncryptedDbAuthState,
@@ -149,6 +154,99 @@ const connecting = new Map<string, Promise<void>>();
 const finalizing = new Map<string, Promise<void>>();
 const baileysLogger = pino({ level: "error" });
 const systemSentMessageIds = new Set<string>();
+
+export type WaVersionSource = "wa_web" | "baileys_repo" | "bundled_default";
+
+export interface ResolvedWaVersion {
+  version: WAVersion;
+  source: WaVersionSource;
+  fetchedAt: number;
+}
+
+const WA_VERSION_CACHE_TTL_MS = 6 * 60 * 60_000; // 6 hours
+const WA_VERSION_FETCH_TIMEOUT_MS = 8_000;
+let cachedWaVersion: ResolvedWaVersion | null = null;
+
+function isValidWaVersion(value: unknown): value is WAVersion {
+  return (
+    Array.isArray(value) &&
+    value.length === 3 &&
+    value.every((part) => typeof part === "number" && Number.isFinite(part) && part >= 0)
+  );
+}
+
+export function invalidateCachedWhatsAppVersion(): void {
+  cachedWaVersion = null;
+}
+
+export async function resolveWhatsAppVersion(options?: {
+  forceRefresh?: boolean;
+  now?: () => number;
+  fetchWaWeb?: () => Promise<{ version: WAVersion; isLatest: boolean; error?: unknown }>;
+  fetchBaileys?: () => Promise<{ version: WAVersion; isLatest: boolean; error?: unknown }>;
+  defaultVersion?: WAVersion;
+}): Promise<ResolvedWaVersion> {
+  const nowFn = options?.now ?? Date.now;
+  const currentNow = nowFn();
+  const useDefaultFetchers = !options?.fetchWaWeb && !options?.fetchBaileys && !options?.defaultVersion;
+
+  if (
+    useDefaultFetchers &&
+    !options?.forceRefresh &&
+    cachedWaVersion &&
+    currentNow - cachedWaVersion.fetchedAt < WA_VERSION_CACHE_TTL_MS
+  ) {
+    return cachedWaVersion;
+  }
+
+  const fetchWaWeb = options?.fetchWaWeb ?? (() => fetchLatestWaWebVersion());
+  const fetchBaileys = options?.fetchBaileys ?? (() => fetchLatestBaileysVersion());
+  const defaultVersion = options?.defaultVersion ?? DEFAULT_CONNECTION_CONFIG.version;
+
+  try {
+    const waWebResult = await withTimeout(fetchWaWeb(), WA_VERSION_FETCH_TIMEOUT_MS, "fetchLatestWaWebVersion");
+    if (waWebResult?.isLatest && isValidWaVersion(waWebResult.version)) {
+      const resolved: ResolvedWaVersion = {
+        version: [...waWebResult.version] as WAVersion,
+        source: "wa_web",
+        fetchedAt: nowFn(),
+      };
+      if (useDefaultFetchers) cachedWaVersion = resolved;
+      return resolved;
+    }
+    logger.warn(
+      { err: waWebResult?.error },
+      "fetchLatestWaWebVersion did not return latest version; trying Baileys repo fallback",
+    );
+  } catch (err) {
+    logger.warn({ err }, "fetchLatestWaWebVersion failed; trying Baileys repo fallback");
+  }
+
+  try {
+    const baileysResult = await withTimeout(fetchBaileys(), WA_VERSION_FETCH_TIMEOUT_MS, "fetchLatestBaileysVersion");
+    if (baileysResult?.isLatest && isValidWaVersion(baileysResult.version)) {
+      const resolved: ResolvedWaVersion = {
+        version: [...baileysResult.version] as WAVersion,
+        source: "baileys_repo",
+        fetchedAt: nowFn(),
+      };
+      if (useDefaultFetchers) cachedWaVersion = resolved;
+      return resolved;
+    }
+    logger.warn(
+      { err: baileysResult?.error },
+      "fetchLatestBaileysVersion did not return latest version; using bundled default",
+    );
+  } catch (err) {
+    logger.warn({ err }, "fetchLatestBaileysVersion failed; using bundled default");
+  }
+
+  return {
+    version: [...defaultVersion] as WAVersion,
+    source: "bundled_default",
+    fetchedAt: nowFn(),
+  };
+}
 
 function updateMemoryTelemetry(workspaceId: string, patch: Partial<CachedTelemetry>): CachedTelemetry {
   const prev = sessionTelemetry.get(workspaceId) ?? {
@@ -302,6 +400,15 @@ export function classifyDisconnectReason(
       internalStatus: "disconnected",
       reasonText: "Reinício de sessão solicitado pelo WhatsApp (515)",
       code: String(reasonCode),
+      isRevoked: false,
+    };
+  }
+  if (reasonCode === 405) {
+    return {
+      sessionState: "desconectado",
+      internalStatus: "disconnected",
+      reasonText: "Conexão recusada pelo WhatsApp (405) — versão do cliente ou sessão rejeitada",
+      code: "405",
       isRevoked: false,
     };
   }
@@ -1074,7 +1181,13 @@ function disconnectedReason(error: unknown): number | undefined {
   return (error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
 }
 
-function scheduleReconnect(workspaceId: string, session: Session, immediate = false, minDelayMs = 0): void {
+function scheduleReconnect(
+  workspaceId: string,
+  session: Session,
+  immediate = false,
+  minDelayMs = 0,
+  options?: { forceVersionRefresh?: boolean },
+): void {
   if (session.stopped || sessions.get(workspaceId) !== session) return;
   if (session.reconnectTimer) {
     clearTimeout(session.reconnectTimer);
@@ -1088,7 +1201,7 @@ function scheduleReconnect(workspaceId: string, session: Session, immediate = fa
   session.reconnectTimer = setTimeout(() => {
     session.reconnectTimer = null;
     if (sessions.get(workspaceId) !== session || session.stopped) return;
-    void connectWhatsApp(workspaceId).catch((error) => {
+    void connectWhatsApp(workspaceId, { forceVersionRefresh: options?.forceVersionRefresh }).catch((error) => {
       logger.error({ err: error, workspaceId }, "WhatsApp reconnect failed; scheduling retry");
       if (sessions.get(workspaceId) === session && !session.stopped) {
         scheduleReconnect(workspaceId, session, false);
@@ -1098,13 +1211,22 @@ function scheduleReconnect(workspaceId: string, session: Session, immediate = fa
   session.reconnectTimer.unref?.();
 }
 
-async function createSocket(workspaceId: string): Promise<void> {
+export interface ConnectWhatsAppOptions {
+  manual?: boolean;
+  forceVersionRefresh?: boolean;
+}
+
+async function createSocket(workspaceId: string, options: ConnectWhatsAppOptions = {}): Promise<void> {
   await finalizing.get(workspaceId);
   if (!isWhatsAppEncryptionConfigured()) throw new Error("WHATSAPP_SESSION_KEY não configurada ou inválida");
   const existing = sessions.get(workspaceId);
-  if (existing && !existing.stopped && ["connecting", "qr", "connected"].includes(existing.status)) return;
+  if (existing && !existing.stopped) {
+    if (existing.status === "connected") return;
+    if (existing.status === "qr" && existing.qr) return;
+    if (!options.manual && ["connecting", "qr"].includes(existing.status)) return;
+  }
 
-  const previousAttempt = existing?.reconnectAttempt ?? 0;
+  const previousAttempt = options.manual ? 0 : (existing?.reconnectAttempt ?? 0);
   const previousPhone = existing?.phone ?? null;
 
   if (existing) {
@@ -1121,14 +1243,29 @@ async function createSocket(workspaceId: string): Promise<void> {
     await existing.flushCreds().catch(() => undefined);
   }
 
-  const { state, saveCreds } = await useEncryptedDbAuthState(workspaceId);
+  const [{ state, saveCreds }, resolvedVersion] = await Promise.all([
+    useEncryptedDbAuthState(workspaceId),
+    resolveWhatsAppVersion({ forceRefresh: options.forceVersionRefresh }),
+  ]);
   const initialPhone = extractPhoneFromCreds(state.creds) ?? previousPhone;
+  logger.info(
+    {
+      workspaceId,
+      waVersion: resolvedVersion.version.join("."),
+      versionSource: resolvedVersion.source,
+      paired: isCredsPaired(state.creds),
+      manual: Boolean(options.manual),
+    },
+    "Starting WhatsApp Baileys socket",
+  );
   const socket = makeWASocket({
+    version: resolvedVersion.version,
     auth: state,
     logger: baileysLogger,
     browser: ["Teltech Ledger", "Chrome", "1.0.0"],
     markOnlineOnConnect: false,
     syncFullHistory: false,
+    connectTimeoutMs: 25_000,
   });
   const session: Session = {
     socket,
@@ -1137,9 +1274,9 @@ async function createSocket(workspaceId: string): Promise<void> {
     qr: null,
     phone: initialPhone,
     connectedAt: null,
-    disconnectedAt: existing?.disconnectedAt ?? null,
-    disconnectReason: existing?.disconnectReason ?? null,
-    disconnectCode: existing?.disconnectCode ?? null,
+    disconnectedAt: options.manual ? null : (existing?.disconnectedAt ?? null),
+    disconnectReason: options.manual ? null : (existing?.disconnectReason ?? null),
+    disconnectCode: options.manual ? null : (existing?.disconnectCode ?? null),
     lastActivityAt: existing?.lastActivityAt ?? null,
     lastError: null,
     reconnectAttempt: previousAttempt,
@@ -1171,7 +1308,11 @@ async function createSocket(workspaceId: string): Promise<void> {
         disconnectCode: session.disconnectCode,
       });
       void socket.end(undefined).catch(() => undefined);
-      scheduleReconnect(workspaceId, session, false);
+      if (isCredsPaired(state.creds) || session.reconnectAttempt < 1) {
+        scheduleReconnect(workspaceId, session, false, 0, { forceVersionRefresh: true });
+      } else {
+        session.stopped = true;
+      }
     }
   }, 40_000);
   session.connectTimeoutTimer.unref?.();
@@ -1249,6 +1390,7 @@ async function createSocket(workspaceId: string): Promise<void> {
       const now = new Date();
       session.status = "qr";
       session.sessionState = "aguardando_qr";
+      session.lastError = null;
       session.disconnectedAt = session.disconnectedAt ?? now.getTime();
       session.disconnectReason = "Aguardando leitura do QR Code para pareamento";
       session.disconnectCode = "awaiting_qr";
@@ -1312,10 +1454,19 @@ async function createSocket(workspaceId: string): Promise<void> {
         session.connectTimeoutTimer = null;
       }
       const now = new Date();
+      const wasAwaitingQr = session.status === "qr";
       session.qr = null;
       session.connectedAt = null;
-      const reason = disconnectedReason(update.lastDisconnect?.error);
-      const classified = classifyDisconnectReason(reason, update.lastDisconnect?.error);
+      const rawError = update.lastDisconnect?.error;
+      const reason = disconnectedReason(rawError);
+      const isPaired = isCredsPaired(state.creds);
+      if (reason === 405) {
+        invalidateCachedWhatsAppVersion();
+      }
+      const classified = classifyDisconnectReason(reason, rawError);
+      if (wasAwaitingQr && !isPaired && reason === DisconnectReason.timedOut) {
+        classified.reasonText = "QR Code expirado; clique em Conectar para gerar um novo código (408)";
+      }
       session.status = classified.internalStatus;
       session.sessionState = classified.sessionState;
       session.disconnectedAt = session.disconnectedAt ?? now.getTime();
@@ -1359,9 +1510,33 @@ async function createSocket(workspaceId: string): Promise<void> {
         });
         const isReplaced = reason === DisconnectReason.connectionReplaced;
         const immediate = reason === DisconnectReason.restartRequired;
-        scheduleReconnect(workspaceId, session, immediate, isReplaced ? 25_000 : 0);
+        if (immediate) {
+          scheduleReconnect(workspaceId, session, true, 0);
+        } else if (isPaired) {
+          scheduleReconnect(workspaceId, session, false, isReplaced ? 25_000 : 0, {
+            forceVersionRefresh: reason === 405,
+          });
+        } else if (reason === 405 && session.reconnectAttempt < 2) {
+          // Force a live version refresh and retry briefly when an unpaired handshake gets 405.
+          scheduleReconnect(workspaceId, session, false, 0, { forceVersionRefresh: true });
+        } else if (reason !== DisconnectReason.timedOut && session.reconnectAttempt < 2) {
+          scheduleReconnect(workspaceId, session, false, 0);
+        } else {
+          // Unpaired QR pairing timed out or exhausted retries; stop looping in the background.
+          session.stopped = true;
+        }
       }
-      logger.warn({ workspaceId, reason, state: classified.sessionState }, "WhatsApp disconnected");
+      logger.warn(
+        {
+          workspaceId,
+          reason,
+          errMessage: rawError instanceof Error ? rawError.message : undefined,
+          state: classified.sessionState,
+          paired: isPaired,
+          waVersion: resolvedVersion.version.join("."),
+        },
+        "WhatsApp disconnected",
+      );
     }
   });
 }
@@ -1484,14 +1659,32 @@ export async function processMessageReceiptUpdates(workspaceId: string, receipts
   }
 }
 
-export function connectWhatsApp(workspaceId: string): Promise<void> {
+export function connectWhatsApp(workspaceId: string, options: ConnectWhatsAppOptions = {}): Promise<void> {
   const inFlight = connecting.get(workspaceId);
   if (inFlight) return inFlight;
-  const promise = createSocket(workspaceId).finally(() => {
+  const promise = createSocket(workspaceId, options).finally(() => {
     if (connecting.get(workspaceId) === promise) connecting.delete(workspaceId);
   });
   connecting.set(workspaceId, promise);
   return promise;
+}
+
+/**
+ * Waits briefly after initiating a connection so manual "Conectar" calls can return
+ * an already-rendered QR Data URL (or connected/error state) on the very first response.
+ */
+export async function waitForWhatsAppConnectInitialState(
+  workspaceId: string,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const session = sessions.get(workspaceId);
+    if (session?.status === "connected") return;
+    if (session?.status === "qr" && session.qr) return;
+    if (session?.stopped && !connecting.has(workspaceId)) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
 }
 
 export async function disconnectWhatsApp(
@@ -1614,15 +1807,15 @@ export async function getWhatsAppSessionSnapshot(
   let estadoSessao: WhatsAppSessionState;
   if (connected) {
     estadoSessao = "conectado";
-  } else if (session?.sessionState && session.sessionState !== "conectado") {
-    estadoSessao = session.sessionState;
-  } else if (session?.status === "qr") {
+  } else if (session && !session.stopped && session.status === "qr") {
     estadoSessao = "aguardando_qr";
-  } else if (mem?.sessionState && mem.sessionState !== "conectado") {
+  } else if (session?.sessionState && session.sessionState !== "conectado" && session.sessionState !== "aguardando_qr") {
+    estadoSessao = session.sessionState;
+  } else if (mem?.sessionState && mem.sessionState !== "conectado" && mem.sessionState !== "aguardando_qr") {
     estadoSessao = mem.sessionState;
   } else if (
     persisted?.sessionState &&
-    ["desconectado", "aguardando_qr", "sessao_expirada", "restrito", "banido"].includes(persisted.sessionState)
+    ["desconectado", "sessao_expirada", "restrito", "banido"].includes(persisted.sessionState)
   ) {
     estadoSessao = persisted.sessionState as WhatsAppSessionState;
   } else {
@@ -1677,6 +1870,27 @@ export async function getWhatsAppSessionSnapshot(
   };
 }
 
+export function resolveEffectiveConnectionStatus(params: {
+  connected: boolean;
+  sessionState: WhatsAppSessionState;
+  reconnecting: boolean;
+  configured: boolean;
+  activeSessionStatus?: SessionStatus | null;
+  activeSessionStopped?: boolean;
+  isConnectingInFlight?: boolean;
+}): "connecting" | "qr" | "connected" | "disconnected" {
+  if (params.connected) return "connected";
+  if (params.sessionState === "aguardando_qr" || (!params.activeSessionStopped && params.activeSessionStatus === "qr")) {
+    return "qr";
+  }
+  const activePairingHandshake = Boolean(
+    params.configured &&
+      ((!params.activeSessionStopped && params.activeSessionStatus === "connecting") || params.isConnectingInFlight),
+  );
+  if (params.reconnecting || activePairingHandshake) return "connecting";
+  return "disconnected";
+}
+
 export async function getWhatsAppStatus(workspaceId: string): Promise<{
   status: "connecting" | "qr" | "connected" | "disconnected";
   connected: boolean;
@@ -1692,13 +1906,16 @@ export async function getWhatsAppStatus(workspaceId: string): Promise<{
   lastActivityAt: string | null;
 }> {
   const snap = await getWhatsAppSessionSnapshot(workspaceId, { autoConnect: true });
-  const effectiveStatus: "connecting" | "qr" | "connected" | "disconnected" = snap.conectado
-    ? "connected"
-    : snap.estadoSessao === "aguardando_qr"
-      ? "qr"
-      : snap.reconnecting
-        ? "connecting"
-        : "disconnected";
+  const activeSession = sessions.get(workspaceId);
+  const effectiveStatus = resolveEffectiveConnectionStatus({
+    connected: snap.conectado,
+    sessionState: snap.estadoSessao,
+    reconnecting: snap.reconnecting,
+    configured: snap.configured,
+    activeSessionStatus: activeSession?.status ?? null,
+    activeSessionStopped: activeSession?.stopped ?? false,
+    isConnectingInFlight: connecting.has(workspaceId),
+  });
 
   return {
     status: effectiveStatus,
@@ -1708,7 +1925,10 @@ export async function getWhatsAppStatus(workspaceId: string): Promise<{
     qr: snap.qr,
     phone: snap.numeroConectado ?? snap.ultimoNumero,
     connectedAt: snap.conectadoDesde ? snap.conectadoDesde.toISOString() : null,
-    lastError: snap.conectado ? null : snap.motivoDesconexao,
+    lastError:
+      snap.conectado || effectiveStatus === "qr" || effectiveStatus === "connecting"
+        ? null
+        : snap.motivoDesconexao,
     sessionState: snap.estadoSessao,
     disconnectedAt: snap.desconectadoDesde ? snap.desconectadoDesde.toISOString() : null,
     disconnectReason: snap.motivoDesconexao,

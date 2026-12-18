@@ -41,6 +41,7 @@ import {
   sendManualTextMessage,
   sendManualMediaMessage,
   sendWhatsAppMessage,
+  waitForWhatsAppConnectInitialState,
 } from "../services/whatsapp-session";
 import {
   getDetailedWhatsAppStatus,
@@ -230,7 +231,8 @@ router.get("/status", async (req, res) => {
 router.post("/connect", async (req, res) => {
   const wsId = workspaceId(req);
   try {
-    await connectWhatsApp(wsId);
+    await connectWhatsApp(wsId, { manual: true });
+    await waitForWhatsAppConnectInitialState(wsId, 5_000);
     res.json(await getWhatsAppStatus(wsId));
   } catch (error) {
     logger.error({ err: error, workspaceId: wsId }, "WhatsApp connect failed");
@@ -2098,7 +2100,8 @@ router.post("/monitoring/conversations/:target/toggle-optin", async (req, res) =
 router.post("/monitoring/reconnect", async (req, res) => {
   const wsId = workspaceId(req);
   try {
-    await connectWhatsApp(wsId);
+    await connectWhatsApp(wsId, { manual: true });
+    await waitForWhatsAppConnectInitialState(wsId, 5_000);
     const status = await getWhatsAppStatus(wsId);
     res.json({ ok: true, status });
   } catch (error) {
