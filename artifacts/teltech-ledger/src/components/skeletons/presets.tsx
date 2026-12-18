@@ -21,10 +21,11 @@ export function KpiCardSkeleton({
       style={{
         display: "grid",
         gridTemplateColumns: isMobile
-          ? "repeat(2, 1fr)"
+          ? "repeat(2, minmax(0, 1fr))"
           : `repeat(auto-fit, minmax(${count >= 4 ? 190 : 220}px, 1fr))`,
         gap: isMobile ? 10 : 14,
         width: "100%",
+        minWidth: 0,
       }}
     >
       {Array.from({ length: count }).map((_, i) => (
@@ -56,11 +57,16 @@ export function TableRowSkeleton({
   rows = 6,
   columns = 5,
   withAvatar = true,
+  isMobile = false,
 }: {
   rows?: number;
   columns?: number;
   withAvatar?: boolean;
+  isMobile?: boolean;
 }) {
+  if (isMobile) {
+    return <ListItemSkeleton rows={rows} withAvatar={withAvatar} />;
+  }
   return (
     <div
       style={{
@@ -388,9 +394,9 @@ export function TimelineGanttSkeleton({ isMobile = false }: { isMobile?: boolean
 
 export function CalendarGridSkeleton({ isMobile = false }: { isMobile?: boolean }) {
   return (
-    <div style={{ padding: isMobile ? 14 : 24, display: "flex", flexDirection: "column", gap: 16, width: "100%" }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <Skeleton variant="text" width={170} height={22} />
+    <div style={{ padding: isMobile ? 14 : 24, display: "flex", flexDirection: "column", gap: 16, width: "100%", boxSizing: "border-box" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+        <Skeleton variant="text" width={isMobile ? 120 : 170} height={22} />
         <div style={{ display: "flex", gap: 8 }}>
           <Skeleton variant="rect" width={34} height={34} radius={8} />
           <Skeleton variant="rect" width={68} height={34} radius={8} />
@@ -533,27 +539,27 @@ export function ModalDetailSkeleton({
 
 // ─── 11. File Grid / List Skeleton ────────────────────────────────────────────
 
-export function FileGridSkeleton({ viewMode = "grid" }: { viewMode?: "grid" | "list" }) {
+export function FileGridSkeleton({ viewMode = "grid", isMobile = false }: { viewMode?: "grid" | "list"; isMobile?: boolean }) {
   if (viewMode === "list") {
     return (
-      <div style={{ padding: 24 }}>
+      <div style={{ padding: isMobile ? 14 : 24, width: "100%", boxSizing: "border-box" }}>
         <ListItemSkeleton rows={5} withAvatar />
       </div>
     );
   }
   return (
-    <div style={{ padding: 24, display: "flex", flexDirection: "column", gap: 20 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <Skeleton variant="text" width={120} height={24} />
-        <div style={{ display: "flex", gap: 10 }}>
-          <Skeleton variant="rect" width={200} height={36} radius={8} />
-          <Skeleton variant="rect" width={76} height={36} radius={8} />
+    <div style={{ padding: isMobile ? 14 : 24, display: "flex", flexDirection: "column", gap: 16, width: "100%", boxSizing: "border-box" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+        <Skeleton variant="text" width={110} height={24} />
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", width: isMobile ? "100%" : undefined }}>
+          <Skeleton variant="rect" width={isMobile ? "100%" : 200} height={36} radius={8} />
+          {!isMobile && <Skeleton variant="rect" width={76} height={36} radius={8} />}
         </div>
       </div>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))", gap: 16 }}>
-        {Array.from({ length: 8 }).map((_, i) => (
-          <div key={i} style={{ ...cardBoxStyle, padding: 16, display: "flex", flexDirection: "column", gap: 12 }}>
-            <Skeleton variant="rect" width={48} height={48} radius={10} />
+      <div style={{ display: "grid", gridTemplateColumns: isMobile ? "repeat(2, minmax(0, 1fr))" : "repeat(auto-fill, minmax(220px, 1fr))", gap: isMobile ? 10 : 16 }}>
+        {Array.from({ length: isMobile ? 4 : 8 }).map((_, i) => (
+          <div key={i} style={{ ...cardBoxStyle, padding: isMobile ? 12 : 16, display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
+            <Skeleton variant="rect" width={40} height={40} radius={10} />
             <Skeleton variant="text" width="80%" height={14} />
             <Skeleton variant="text" width="45%" height={11} />
           </div>
@@ -567,19 +573,19 @@ export function FileGridSkeleton({ viewMode = "grid" }: { viewMode?: "grid" | "l
 
 export function InicioDashboardSkeleton({ isMobile = false }: { isMobile?: boolean }) {
   return (
-    <div className="responsive-page-pad" style={{ flex: 1, padding: "clamp(16px, 3vw, 32px)", display: "flex", flexDirection: "column", gap: 22, overflowY: "auto" }}>
+    <div className="ios-scroll-y responsive-page-pad" style={{ flex: 1, padding: isMobile ? "14px calc(14px + var(--sar)) 32px calc(14px + var(--sal))" : "clamp(16px, 3vw, 32px)", display: "flex", flexDirection: "column", gap: isMobile ? 14 : 22, width: "100%", boxSizing: "border-box" }}>
       {/* Welcome Banner */}
-      <div style={{ ...cardBoxStyle, padding: "clamp(18px, 3vw, 28px)", borderRadius: 16, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 16 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 18 }}>
-          <Skeleton variant="circle" width={isMobile ? 58 : 74} height={isMobile ? 58 : 74} />
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <Skeleton variant="text" width={isMobile ? 160 : 240} height={24} />
-            <Skeleton variant="text" width={180} height={13} />
+      <div style={{ ...cardBoxStyle, padding: isMobile ? 14 : "clamp(18px, 3vw, 28px)", borderRadius: 16, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 14, width: "100%" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: isMobile ? 12 : 18, minWidth: 0, flex: 1 }}>
+          <Skeleton variant="circle" width={isMobile ? 52 : 74} height={isMobile ? 52 : 74} />
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, minWidth: 0, flex: 1 }}>
+            <Skeleton variant="text" width={isMobile ? "75%" : 240} height={22} />
+            <Skeleton variant="text" width={isMobile ? "60%" : 180} height={13} />
           </div>
         </div>
-        <div style={{ display: "flex", gap: 10 }}>
-          <Skeleton variant="rect" width={118} height={38} radius={8} />
-          <Skeleton variant="rect" width={118} height={38} radius={8} />
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", width: isMobile ? "100%" : undefined }}>
+          <Skeleton variant="rect" width={104} height={44} radius={10} />
+          <Skeleton variant="rect" width={104} height={44} radius={10} />
         </div>
       </div>
       <KpiCardSkeleton count={4} isMobile={isMobile} />

@@ -74,7 +74,7 @@ export const MCP_PROMPTS: readonly McpPromptDefinition[] = [
                 "Faça a triagem de inadimplentes hoje:",
                 "1. Chame `contas_receber_vencidas` e verifique os clientes com parcelas em atraso.",
                 "2. Se tiver `whatsapp:ler`, verifique as conversas recentes desses clientes para evitar cobrar quem já enviou comprovante.",
-                "3. Para os elegíveis, gere apenas a PRÉVIA (`confirmado=false`) com `cobranca_enviar_whatsapp` e aguarde aprovação explícita antes de disparar qualquer mensagem.",
+                "3. Para os elegíveis, gere apenas a PRÉVIA (`confirmado=false`) com `cobranca_enviar_whatsapp` e pergunte explicitamente ao usuário se deseja enviar a mensagem (`enviar_mensagem_cliente=true|false`) antes de confirmar.",
               ].join("\n"),
             },
           },

@@ -138,6 +138,7 @@ function makeSettings(overrides: Partial<WhatsappSettings> = {}): WhatsappSettin
     assistantName: "Nexus",
     companyName: "Teltech",
     receiptEnabled: true,
+    confirmBeforeClientMessage: true,
     paymentAlertsEnabled: false,
     optOutHintEnabled: true,
     dailyMessageLimit: 100,
@@ -448,7 +449,7 @@ test("Aceitação 1: cobrança enviada pelo MCP, pela interface e pela régua ap
       method: "tools/call",
       params: {
         name: "cobranca_enviar_whatsapp",
-        arguments: { lancamento_id: txMcp.id, confirmado: true, idempotency_key: "acc1-mcp" },
+        arguments: { lancamento_id: txMcp.id, confirmado: true, enviar_mensagem_cliente: true, idempotency_key: "acc1-mcp" },
       },
     },
     principal,
@@ -554,7 +555,7 @@ test("Aceitação 2: tentar enviar a mesma cobrança duas vezes no mesmo dia bar
       method: "tools/call",
       params: {
         name: "cobranca_enviar_whatsapp",
-        arguments: { lancamento_id: tx.id, confirmado: true, idempotency_key: "dup-1" },
+        arguments: { lancamento_id: tx.id, confirmado: true, enviar_mensagem_cliente: true, idempotency_key: "dup-1" },
       },
     },
     principal,
@@ -572,7 +573,7 @@ test("Aceitação 2: tentar enviar a mesma cobrança duas vezes no mesmo dia bar
       method: "tools/call",
       params: {
         name: "cobranca_enviar_whatsapp",
-        arguments: { lancamento_id: tx.id, confirmado: true, idempotency_key: "dup-2" },
+        arguments: { lancamento_id: tx.id, confirmado: true, enviar_mensagem_cliente: true, idempotency_key: "dup-2" },
       },
     },
     principal,
@@ -878,7 +879,7 @@ test("Aceitação 5: cliente sem autorização, inativo, régua pausada, lançam
           method: "tools/call",
           params: {
             name: "cobranca_enviar_whatsapp",
-            arguments: { lancamento_id: c.tx.id, confirmado: true, idempotency_key: `acc5-${idx}` },
+            arguments: { lancamento_id: c.tx.id, confirmado: true, enviar_mensagem_cliente: true, idempotency_key: `acc5-${idx}` },
           },
         },
         principal,

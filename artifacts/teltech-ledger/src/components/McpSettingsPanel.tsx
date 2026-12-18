@@ -22,6 +22,10 @@ import { McpApiLibraryPanel } from "./McpApiLibraryPanel";
 import { MotionButton, MotionCollapse, SlidingTabs, TabTransition } from "./motion";
 import { ListItemSkeleton } from "./skeletons";
 import { useIsMobile } from "../hooks/use-mobile";
+import {
+  notifyClientMessagingPolicyUpdated,
+  useClientMessagingPolicy,
+} from "../hooks/use-client-messaging-policy";
 
 interface McpWorkspaceMember {
   id: string;
@@ -240,6 +244,33 @@ export function McpSettingsPanel() {
   const [newlyCreatedToken, setNewlyCreatedToken] = useState<string | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const messagingPolicy = useClientMessagingPolicy();
+  const [savingPolicy, setSavingPolicy] = useState(false);
+
+  const handleToggleConfirmClientMessage = async () => {
+    const nextValue = !messagingPolicy.confirmBeforeClientMessage;
+    setSavingPolicy(true);
+    try {
+      const res = await API.put<{ settings?: { confirmBeforeClientMessage?: boolean; receiptEnabled?: boolean; autoBillingEnabled?: boolean } }>(
+        "/whatsapp/settings",
+        { confirmBeforeClientMessage: nextValue },
+      );
+      notifyClientMessagingPolicyUpdated({
+        confirmBeforeClientMessage: res?.settings?.confirmBeforeClientMessage ?? nextValue,
+        receiptEnabled: res?.settings?.receiptEnabled ?? messagingPolicy.receiptEnabled,
+        autoBillingEnabled: res?.settings?.autoBillingEnabled ?? messagingPolicy.autoBillingEnabled,
+      });
+      toast.success(
+        nextValue
+          ? "Confirmação obrigatória ativada: interface e MCP sempre perguntarão antes de enviar mensagem ao cliente."
+          : "Confirmação obrigatória desativada: interface e MCP usarão o padrão configurado (ainda com opção por ação).",
+      );
+    } catch (err: any) {
+      toast.error(err?.message || "Não foi possível atualizar a política de envio ao cliente.");
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
 
   const mcpUrl =
     typeof window !== "undefined"
@@ -536,6 +567,124 @@ export function McpSettingsPanel() {
         >
           <Copy size={13} /> Copiar URL
         </MotionButton>
+      </div>
+
+      {/* Global Client-Messaging Policy Switch (synced with Configurações → WhatsApp and MCP) */}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 14,
+          padding: "13px 16px",
+          borderRadius: 12,
+          background: messagingPolicy.confirmBeforeClientMessage
+            ? "linear-gradient(135deg, hsl(152 65% 45% / 0.10), hsl(240 3% 12% / 0.9))"
+            : "linear-gradient(135deg, rgba(245, 158, 11, 0.08), hsl(240 3% 12% / 0.9))",
+          border: messagingPolicy.confirmBeforeClientMessage
+            ? "1px solid hsl(152 65% 45% / 0.35)"
+            : "1px solid rgba(245, 158, 11, 0.32)",
+          flexWrap: "wrap",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0, flex: "1 1 260px" }}>
+          <div
+            style={{
+              width: 34,
+              height: 34,
+              borderRadius: 9,
+              background: messagingPolicy.confirmBeforeClientMessage
+                ? "hsl(152 65% 45% / 0.16)"
+                : "rgba(245, 158, 11, 0.16)",
+              color: messagingPolicy.confirmBeforeClientMessage ? "hsl(152 65% 58%)" : "#fbbf24",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              flexShrink: 0,
+              marginTop: 1,
+            }}
+          >
+            <Shield size={16} />
+          </div>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <span style={{ fontSize: 13, fontWeight: 700, color: "#fafafa" }}>
+                Sempre perguntar antes de enviar mensagem ao cliente
+              </span>
+              <span
+                style={{
+                  fontSize: 10,
+                  fontWeight: 700,
+                  textTransform: "uppercase",
+                  padding: "2px 8px",
+                  borderRadius: 999,
+                  background: messagingPolicy.confirmBeforeClientMessage
+                    ? "hsl(152 65% 45% / 0.2)"
+                    : "rgba(245, 158, 11, 0.2)",
+                  color: messagingPolicy.confirmBeforeClientMessage ? "hsl(152 65% 65%)" : "#fcd34d",
+                }}
+              >
+                {messagingPolicy.confirmBeforeClientMessage ? "Ativado" : "Desativado"}
+              </span>
+            </div>
+            <p style={{ margin: "3px 0 0", fontSize: 11.5, color: "#a1a1aa", lineHeight: 1.45 }}>
+              Controla o comportamento global na <strong>interface</strong> e no <strong>MCP</strong> (exige <code style={{ color: "#c4b5fd" }}>enviar_mensagem_cliente: true | false</code> em baixas, lançamentos pagos, cobranças Pix, reenvios e cadência).
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={messagingPolicy.confirmBeforeClientMessage}
+          disabled={savingPolicy}
+          onClick={() => void handleToggleConfirmClientMessage()}
+          className="ios-tap"
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 8,
+            minHeight: 38,
+            padding: "6px 12px",
+            borderRadius: 999,
+            border: messagingPolicy.confirmBeforeClientMessage
+              ? "1px solid hsl(152 65% 45% / 0.55)"
+              : "1px solid rgba(255,255,255,0.16)",
+            background: messagingPolicy.confirmBeforeClientMessage
+              ? "hsl(152 65% 45% / 0.22)"
+              : "rgba(255,255,255,0.06)",
+            color: messagingPolicy.confirmBeforeClientMessage ? "hsl(152 65% 68%)" : "#d4d4d8",
+            fontSize: 12,
+            fontWeight: 700,
+            cursor: savingPolicy ? "wait" : "pointer",
+            flexShrink: 0,
+          }}
+        >
+          <span
+            style={{
+              width: 30,
+              height: 18,
+              borderRadius: 999,
+              background: messagingPolicy.confirmBeforeClientMessage ? "hsl(152 65% 45%)" : "#3f3f46",
+              position: "relative",
+              display: "inline-block",
+              transition: "background 0.2s ease",
+            }}
+          >
+            <span
+              style={{
+                width: 14,
+                height: 14,
+                borderRadius: "50%",
+                background: "#fff",
+                position: "absolute",
+                top: 2,
+                left: messagingPolicy.confirmBeforeClientMessage ? 14 : 2,
+                transition: "left 0.2s ease",
+              }}
+            />
+          </span>
+          {savingPolicy ? "Salvando..." : messagingPolicy.confirmBeforeClientMessage ? "Ativado" : "Desativado"}
+        </button>
       </div>
 
       <TabTransition activeKey={activeTab}>

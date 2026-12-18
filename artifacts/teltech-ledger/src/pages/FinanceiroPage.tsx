@@ -65,7 +65,9 @@ import { AnimatePresence, motion } from "framer-motion";
 import { backdropFade, modalPop, sheetSlide, MOTION_SPRING } from "../lib/motion";
 import { TabTransition } from "../components/motion";
 import { SkeletonCrossfade, FinanceCockpitSkeleton, ModalDetailSkeleton } from "../components/skeletons";
-import { Drawer, Select, Checkbox, DateInput, Tip, FinanceUiRoot, drawerBtn, confirmDialog } from "../components/finance-ui";
+import { Drawer, Select, Checkbox, DateInput, Tip, FinanceUiRoot, drawerBtn, confirmDialog, confirmClientMessageDialog } from "../components/finance-ui";
+import { ClientMessageToggleCard } from "../components/ClientMessageToggleCard";
+import { useClientMessagingPolicy } from "../hooks/use-client-messaging-policy";
 import {
   SalesWizardModal,
   ModulesCatalogModal,
@@ -779,7 +781,7 @@ function CockpitProductMacroReport({
   const [periodFilter, setPeriodFilter] = useState<"6m" | "12m" | "past" | "future">("6m");
   const [metricMode, setMetricMode] = useState<"total" | "paid" | "pending">("total");
   const [natureFilter, setNatureFilter] = useState<"all" | "recurring" | "one_time">("all");
-  const [viewMode, setViewMode] = useState<"matrix" | "cards">("matrix");
+  const [viewMode, setViewMode] = useState<"matrix" | "cards">(() => (isMobile ? "cards" : "matrix"));
   const [selectedCell, setSelectedCell] = useState<{
     product: ProductMacroRow;
     month: ProductMacroMonth;
@@ -2291,7 +2293,7 @@ function CockpitProductMacroReport({
         }
       >
         {selectedCell && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 16, padding: isMobile ? "16px calc(16px + var(--sar)) 18px calc(16px + var(--sal))" : "20px", boxSizing: "border-box" }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
                 <ProductAvatar
@@ -2316,8 +2318,8 @@ function CockpitProductMacroReport({
                 aria-label="Fechar detalhes"
                 onClick={() => setSelectedCell(null)}
                 style={{
-                  width: 38,
-                  height: 38,
+                  width: isMobile ? 44 : 38,
+                  height: isMobile ? 44 : 38,
                   background: "rgba(255,255,255,0.06)",
                   border: "none",
                   borderRadius: 8,
@@ -2804,10 +2806,11 @@ function TaxForecastCockpitCard({
 // ─────────────────────────────────────────────────────────────────────────────
 
 export function FinanceiroPage() {
-  const isMobile = useIsMobile();
+  const { isMobile, isPhoneSmall } = useViewport();
 
   // Routine Tabs
   const [activeTab, setActiveTab] = useState<TabType>("dashboard");
+  const messagingPolicy = useClientMessagingPolicy();
 
   // Selected Period
   const [selectedMonth, setSelectedMonth] = useState<number>(new Date().getMonth() + 1);
@@ -3119,10 +3122,23 @@ export function FinanceiroPage() {
       toast.error("Este cliente está inativo. Revise a ficha antes de cobrar.");
       return;
     }
-    if (selectedTx.pauseBilling) {
-      if (!(await confirmDialog({ title: "Cobrança pausada", message: "Esta parcela está marcada como 'Cobrança Pausada'. Deseja realmente enviar a cobrança via WhatsApp?", confirmLabel: "Enviar mesmo assim" }))) {
-        return;
-      }
+    if (messagingPolicy.confirmBeforeClientMessage || selectedTx.pauseBilling) {
+      const decision = await confirmClientMessageDialog({
+        title: selectedTx.pauseBilling ? "Cobrança pausada — enviar mesmo assim?" : "Enviar cobrança Pix ao cliente?",
+        message: `Lançamento: ${selectedTx.description}\nValor: ${formatBRL(selectedTx.amount)}`,
+        recipientName: selectedClient.name,
+        recipientPhone: selectedClient.phone ?? null,
+        messageLabel: "Mensagem de cobrança Pix no WhatsApp",
+        actionProceedsWithoutMessage: false,
+        requireExplicitChoice: true,
+        confirmLabel: "Enviar cobrança",
+        enableLabel: "Sim, enviar cobrança",
+        disableLabel: "Não enviar",
+        warningNote: selectedTx.pauseBilling
+          ? "Atenção: esta parcela está marcada como 'Cobrança Pausada'."
+          : null,
+      });
+      if (!decision.confirmed || !decision.sendClientMessage) return;
     }
     if (sendingBillingId) return;
     setSendingBillingId(selectedTx.id);
@@ -3161,11 +3177,13 @@ export function FinanceiroPage() {
             alignItems: "center",
             justifyContent: "space-between",
             flexWrap: "wrap",
-            padding: "8px 12px",
+            padding: "8px calc(12px + var(--sar)) 8px calc(12px + var(--sal))",
             borderBottom: "1px solid rgba(255,255,255,0.08)",
             background: "linear-gradient(180deg, #18181c 0%, #131316 100%)",
             gap: 8,
             flexShrink: 0,
+            width: "100%",
+            boxSizing: "border-box",
           }}
         >
           {/* Month Stepper - Compact */}
@@ -3189,8 +3207,8 @@ export function FinanceiroPage() {
                 border: "none",
                 color: "#ccc",
                 cursor: "pointer",
-                width: 36,
-                height: 36,
+                width: 40,
+                height: 40,
                 borderRadius: 8,
                 display: "flex",
                 alignItems: "center",
@@ -3205,9 +3223,10 @@ export function FinanceiroPage() {
                 fontSize: 12,
                 fontWeight: 700,
                 color: "#fff",
-                padding: "0 6px",
-                minWidth: 78,
+                padding: "0 4px",
+                minWidth: 68,
                 textAlign: "center",
+                whiteSpace: "nowrap",
                 fontVariantNumeric: "tabular-nums",
               }}
             >
@@ -3222,8 +3241,8 @@ export function FinanceiroPage() {
                 border: "none",
                 color: "#ccc",
                 cursor: "pointer",
-                width: 36,
-                height: 36,
+                width: 40,
+                height: 40,
                 borderRadius: 8,
                 display: "flex",
                 alignItems: "center",
@@ -3236,16 +3255,17 @@ export function FinanceiroPage() {
           </div>
 
           {/* Quick Actions Aligned on the Same Line */}
-          <div style={{ display: "flex", alignItems: "center", gap: 6, marginLeft: "auto" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, marginLeft: "auto", flexShrink: 0 }}>
             <button
               type="button"
               onClick={handleExportCSV}
+              aria-label="Exportar CSV"
               style={{
                 display: "inline-flex",
                 alignItems: "center",
                 justifyContent: "center",
                 gap: 4,
-                padding: "0 11px",
+                padding: isPhoneSmall ? "0 10px" : "0 11px",
                 borderRadius: 10,
                 background: "rgba(255,255,255,0.06)",
                 border: "1px solid rgba(255,255,255,0.12)",
@@ -3253,12 +3273,14 @@ export function FinanceiroPage() {
                 fontSize: 12,
                 fontWeight: 600,
                 cursor: "pointer",
-                minHeight: 40,
+                minWidth: 44,
+                minHeight: 44,
+                whiteSpace: "nowrap",
               }}
               title="Exportar CSV"
             >
-              <Download style={{ width: 14, height: 14 }} />
-              <span>CSV</span>
+              <Download style={{ width: 14, height: 14, flexShrink: 0 }} />
+              {!isPhoneSmall && <span>CSV</span>}
             </button>
 
             <button
@@ -3275,7 +3297,7 @@ export function FinanceiroPage() {
                 alignItems: "center",
                 justifyContent: "center",
                 gap: 5,
-                padding: "0 13px",
+                padding: isPhoneSmall ? "0 11px" : "0 13px",
                 borderRadius: 10,
                 background: "linear-gradient(135deg, #8B5CF6 0%, #7C3AED 100%)",
                 border: "none",
@@ -3284,7 +3306,7 @@ export function FinanceiroPage() {
                 fontWeight: 700,
                 cursor: "pointer",
                 boxShadow: "0 2px 10px rgba(139,92,246,0.35)",
-                minHeight: 40,
+                minHeight: 44,
                 whiteSpace: "nowrap",
               }}
             >
@@ -3523,14 +3545,14 @@ export function FinanceiroPage() {
       </ScrollableTabs>
 
       {/* ─── Content Body ─────────────────────────────────────────────────── */}
-      <div className="ios-scroll-y" style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", width: "100%" }}>
+      <div className="ios-scroll-y" style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", width: "100%", paddingBottom: isMobile ? 28 : 0, boxSizing: "border-box" }}>
         <SkeletonCrossfade
           isLoading={loading && !dashboard}
           immediate
           skeleton={<FinanceCockpitSkeleton isMobile={isMobile} />}
           style={{ flex: 1, display: "flex", flexDirection: "column" }}
         >
-          <TabTransition activeKey={activeTab} style={{ flex: 1, display: "flex", flexDirection: "column", width: "100%" }}>
+          <TabTransition activeKey={activeTab} style={{ flex: 1, display: "flex", flexDirection: "column", width: "100%", minWidth: 0, maxWidth: "100%" }}>
             {activeTab === "dashboard" && (
               <CockpitView
                 dashboard={dashboard}
@@ -3702,6 +3724,7 @@ export function FinanceiroPage() {
           key="finance-settle-modal"
           tx={settlingTx}
           accounts={accounts}
+          clientInfo={clients.find((c) => c.id === settlingTx.clientId) ?? null}
           onClose={() => setSettlingTx(null)}
           onSettled={() => {
             setSettlingTx(null);
@@ -4265,9 +4288,9 @@ function CockpitView({
       />
 
       {/* ─── Row 2: 2-Column Grid (Left: 2/3 Content, Right: 1/3 Pendencies) ─── */}
-      <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "2fr 1fr", gap: 20, alignItems: "start" }}>
+      <div style={{ display: "grid", gridTemplateColumns: isMobile ? "minmax(0, 1fr)" : "2fr 1fr", gap: 20, alignItems: "start", width: "100%", minWidth: 0 }}>
         {/* LEFT COLUMN (2/3) */}
-        <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 20, minWidth: 0 }}>
           {/* Cash Flow Evolution Chart */}
           <div
             style={{
@@ -4381,7 +4404,7 @@ function CockpitView({
                           }}
                         />
                       </div>
-                      <span style={{ fontSize: 11, color: isSelected ? "#C4B5FD" : "#888", fontWeight: isSelected ? 700 : 600 }}>{d.month}</span>
+                      <span style={{ fontSize: 11, color: isSelected ? "#C4B5FD" : "#888", fontWeight: isSelected ? 700 : 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: "100%" }}>{d.month}</span>
                     </button>
                   );
                 })
@@ -4485,7 +4508,7 @@ function CockpitView({
         </div>
 
         {/* RIGHT COLUMN (1/3) — Central de Pendências Críticas ("O que eu faço agora?") */}
-        <div style={{ display: "flex", flexDirection: "column", gap: 18, order: isMobile ? -1 : 0 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 18, order: isMobile ? -1 : 0, minWidth: 0 }}>
           <div
             style={{
               background: "linear-gradient(135deg, rgba(30,30,36,0.98), rgba(22,22,26,0.98))",
@@ -4494,6 +4517,9 @@ function CockpitView({
               padding: isMobile ? "16px 14px" : "20px",
               boxShadow: "0 8px 32px rgba(0,0,0,0.4)",
               position: "relative",
+              minWidth: 0,
+              width: "100%",
+              boxSizing: "border-box",
             }}
           >
             {/* Header: Title + Expand Button + Urgent Badge */}
@@ -5079,18 +5105,18 @@ function CockpitView({
                             padding: isMobile ? "12px 10px" : "12px 14px",
                           }}
                         >
-                          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
-                            <span style={{ fontSize: 12, fontWeight: 700, color: "#fff" }}>{item.description}</span>
-                            <span style={{ fontSize: 12, fontWeight: 800, color: "#EF4444" }}>{formatBRL(item.amount)}</span>
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, marginBottom: 4 }}>
+                            <span style={{ fontSize: 12, fontWeight: 700, color: "#fff", minWidth: 0, flex: 1, overflowWrap: "anywhere" }}>{item.description}</span>
+                            <span className="tabular-nums" style={{ fontSize: 12, fontWeight: 800, color: "#EF4444", whiteSpace: "nowrap", flexShrink: 0 }}>{formatBRL(item.amount)}</span>
                           </div>
-                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, color: "#888" }}>
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, fontSize: 11, color: "#888" }}>
                             <span>Vencimento: {formatShortDate(item.dueDate)}</span>
                             <button
                               onClick={() => handleQuickMarkPaid(item)}
                               disabled={isPaying}
                               style={{
                                 padding: "4px 10px",
-                                minHeight: isMobile ? 36 : 28,
+                                minHeight: isMobile ? 40 : 28,
                                 borderRadius: 5,
                                 background: "rgba(16,185,129,0.2)",
                                 border: "1px solid rgba(16,185,129,0.4)",
@@ -5101,6 +5127,7 @@ function CockpitView({
                                 display: "inline-flex",
                                 alignItems: "center",
                                 gap: 4,
+                                whiteSpace: "nowrap",
                               }}
                             >
                               {isPaying ? <RefreshCw className="animate-spin" size={11} /> : <CheckCircle2 size={11} />}
@@ -5135,24 +5162,26 @@ function CockpitView({
                           padding: "10px 12px",
                         }}
                       >
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 4 }}>
-                          <span style={{ fontSize: 12, fontWeight: 700, color: "#fff" }}>{item.description}</span>
-                          <span style={{ fontSize: 12, fontWeight: 800, color: "#EF4444" }}>{formatBRL(item.amount)}</span>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, marginBottom: 6 }}>
+                          <span style={{ fontSize: 12, fontWeight: 700, color: "#fff", minWidth: 0, flex: 1, overflowWrap: "anywhere" }}>{item.description}</span>
+                          <span className="tabular-nums" style={{ fontSize: 12, fontWeight: 800, color: "#EF4444", whiteSpace: "nowrap", flexShrink: 0 }}>{formatBRL(item.amount)}</span>
                         </div>
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, color: "#888" }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, fontSize: 11, color: "#888" }}>
                           <span>Por: {item.partnerName || "Membro"}</span>
-                          <div style={{ display: "flex", gap: 6 }}>
+                          <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
                             <button
                               onClick={() => onApprove(item.id)}
                               style={{
-                                padding: "4px 10px",
-                                borderRadius: 5,
+                                minHeight: isMobile ? 38 : undefined,
+                                padding: isMobile ? "6px 12px" : "4px 10px",
+                                borderRadius: 6,
                                 background: "#10B981",
                                 border: "none",
                                 color: "#fff",
-                                fontSize: 10,
+                                fontSize: isMobile ? 11.5 : 10,
                                 fontWeight: 700,
                                 cursor: "pointer",
+                                whiteSpace: "nowrap",
                               }}
                             >
                               Aprovar
@@ -5160,14 +5189,16 @@ function CockpitView({
                             <button
                               onClick={() => onReject(item.id)}
                               style={{
-                                padding: "4px 10px",
-                                borderRadius: 5,
+                                minHeight: isMobile ? 38 : undefined,
+                                padding: isMobile ? "6px 12px" : "4px 10px",
+                                borderRadius: 6,
                                 background: "rgba(239,68,68,0.2)",
                                 border: "1px solid rgba(239,68,68,0.4)",
                                 color: "#EF4444",
-                                fontSize: 10,
+                                fontSize: isMobile ? 11.5 : 10,
                                 fontWeight: 600,
                                 cursor: "pointer",
+                                whiteSpace: "nowrap",
                               }}
                             >
                               Reprovar
@@ -5305,7 +5336,9 @@ function CockpitView({
             flexDirection: "column",
             flex: 1,
             minHeight: 0,
-            margin: isMobile ? "-16px -16px -20px" : "-18px -20px",
+            minWidth: 0,
+            width: "100%",
+            height: "100%",
           }}
         >
           {/* Modal Header */}
@@ -5315,13 +5348,16 @@ function CockpitView({
               justifyContent: "space-between",
               alignItems: "center",
               gap: 10,
-              padding: isMobile ? "14px 16px" : "18px 24px",
+              padding: isMobile
+                ? "calc(12px + var(--sat)) calc(14px + var(--sar)) 12px calc(14px + var(--sal))"
+                : "18px 24px",
               borderBottom: "1px solid rgba(255,255,255,0.08)",
               background: "rgba(255,255,255,0.02)",
               flexShrink: 0,
+              boxSizing: "border-box",
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
               <div
                 style={{
                   padding: 8,
@@ -5337,7 +5373,7 @@ function CockpitView({
               >
                 <ShieldCheck size={20} />
               </div>
-              <div style={{ minWidth: 0 }}>
+              <div style={{ minWidth: 0, flex: 1 }}>
                 <h3 style={{ margin: 0, fontSize: isMobile ? 15 : 17, fontWeight: 800, color: "#fff" }}>
                   Central de Cobranças & Recebimentos 360°
                 </h3>
@@ -5351,8 +5387,8 @@ function CockpitView({
               aria-label="Fechar Central 360"
               onClick={() => setShowFullCollectionModal(false)}
               style={{
-                width: 40,
-                height: 40,
+                width: isMobile ? 44 : 40,
+                height: isMobile ? 44 : 40,
                 background: "rgba(255,255,255,0.06)",
                 border: "none",
                 color: "#a1a1aa",
@@ -6178,6 +6214,7 @@ function TransactionsLedgerView({
                         fontWeight: 800,
                         color: isAbonado ? "#38BDF8" : isInflow ? "#10B981" : "#fafafa",
                         textDecoration: isAbonado ? "line-through" : "none",
+                        whiteSpace: "nowrap",
                       }}>
                         {isInflow ? "+" : "-"} {formatBRL(tx.amount)}
                       </div>
@@ -6849,7 +6886,7 @@ function ClientsView({
           />
         </div>
 
-        <div className={isMobile ? "no-scrollbar" : undefined} style={{ display: "flex", gap: 6, flexWrap: isMobile ? "nowrap" : "wrap", overflowX: isMobile ? "auto" : undefined, WebkitOverflowScrolling: "touch", maxWidth: "100%", alignItems: "center", paddingBottom: isMobile ? 2 : 0 }}>
+        <div className={isMobile ? "no-scrollbar" : undefined} style={{ display: "flex", gap: 6, flexWrap: isMobile ? "nowrap" : "wrap", overflowX: isMobile ? "auto" : undefined, WebkitOverflowScrolling: "touch", width: isMobile ? "100%" : undefined, maxWidth: "100%", alignItems: "center", paddingBottom: isMobile ? 2 : 0 }}>
           {[
             { id: "active",   label: `Ativos (${activeCount})` },
             { id: "all",      label: `Todos (${clients.length})` },
@@ -6860,7 +6897,8 @@ function ClientsView({
               type="button"
               onClick={() => setStatusFilter(tab.id as any)}
               style={{
-                padding: "6px 12px",
+                padding: isMobile ? "8px 12px" : "6px 12px",
+                minHeight: isMobile ? 38 : undefined,
                 borderRadius: 20,
                 fontSize: 12,
                 fontWeight: statusFilter === tab.id ? 700 : 500,
@@ -6868,12 +6906,14 @@ function ClientsView({
                 border: statusFilter === tab.id ? "1px solid #8B5CF6" : "1px solid rgba(255,255,255,0.08)",
                 color: statusFilter === tab.id ? "#fff" : "#a1a1aa",
                 cursor: "pointer",
+                whiteSpace: "nowrap",
+                flexShrink: 0,
               }}
             >
               {tab.label}
             </button>
           ))}
-          <span style={{ width: 1, height: 18, background: "rgba(255,255,255,0.1)", margin: "0 2px" }} />
+          <span style={{ width: 1, height: 18, background: "rgba(255,255,255,0.1)", margin: "0 2px", flexShrink: 0 }} />
           {[
             { id: "all",         label: "Todos os tipos" },
             { id: "normal",      label: `Pagantes (${activePayingCount})` },
@@ -6887,9 +6927,10 @@ function ClientsView({
               type="button"
               onClick={() => setTypeFilter(tab.id as any)}
               style={{
-                padding: "5px 10px",
+                padding: isMobile ? "8px 12px" : "5px 10px",
+                minHeight: isMobile ? 38 : undefined,
                 borderRadius: 20,
-                fontSize: 11,
+                fontSize: isMobile ? 11.5 : 11,
                 fontWeight: typeFilter === tab.id ? 700 : 500,
                 background: typeFilter === tab.id
                   ? (tab.id === "beta_tester" ? "rgba(6,182,212,0.2)" : "rgba(16,185,129,0.18)")
@@ -6899,6 +6940,8 @@ function ClientsView({
                   : "1px solid rgba(255,255,255,0.08)",
                 color: typeFilter === tab.id ? "#fff" : "#a1a1aa",
                 cursor: "pointer",
+                whiteSpace: "nowrap",
+                flexShrink: 0,
               }}
             >
               {tab.label}
@@ -6950,8 +6993,8 @@ function ClientsView({
                   opacity: isInactive ? 0.85 : 1,
                 }}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
-                  <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: isMobile ? "wrap" : "nowrap", gap: 10 }}>
+                  <div style={{ minWidth: 0, flex: "1 1 180px" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6, minWidth: 0 }}>
                       <ClientAvatar name={client.name} photoUrl={client.photoUrl} />
                       <h4 style={{ margin: 0, fontSize: 15, fontWeight: 700, color: "#fff", wordBreak: "break-word" }}>{client.name}</h4>
@@ -7073,20 +7116,20 @@ function ClientsView({
                   </div>
                 </div>
 
-                <div style={{ display: "grid", gridTemplateColumns: isPhoneSmall ? "repeat(2, minmax(0, 1fr))" : "repeat(3, minmax(0, 1fr))", gap: 8, background: "rgba(0,0,0,0.25)", padding: "10px", borderRadius: 8, fontVariantNumeric: "tabular-nums" }}>
+                <div style={{ display: "grid", gridTemplateColumns: isMobile ? "repeat(2, minmax(0, 1fr))" : "repeat(3, minmax(0, 1fr))", gap: 8, background: "rgba(0,0,0,0.25)", padding: "10px", borderRadius: 8, fontVariantNumeric: "tabular-nums" }}>
                   <div style={{ minWidth: 0 }}>
                     <span style={{ fontSize: 10, color: "#777" }}>Faturado:</span>
-                    <div style={{ fontSize: 12, fontWeight: 700, color: "#10B981" }}>{formatBRL(totalBilled)}</div>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: "#10B981", whiteSpace: "nowrap" }}>{formatBRL(totalBilled)}</div>
                   </div>
                   <div style={{ minWidth: 0 }}>
                     <span style={{ fontSize: 10, color: "#777" }}>Vencido:</span>
-                    <div style={{ fontSize: 12, fontWeight: 700, color: overdueAmount > 0 ? "#EF4444" : "#aaa" }}>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: overdueAmount > 0 ? "#EF4444" : "#aaa", whiteSpace: "nowrap" }}>
                       {formatBRL(overdueAmount)}
                     </div>
                   </div>
-                  <div style={{ minWidth: 0, gridColumn: isPhoneSmall ? "1 / -1" : undefined }}>
+                  <div style={{ minWidth: 0, gridColumn: isMobile ? "1 / -1" : undefined }}>
                     <span style={{ fontSize: 10, color: "#777" }}>A Vencer:</span>
-                    <div style={{ fontSize: 12, fontWeight: 700, color: futureAmount > 0 ? "#F59E0B" : "#aaa" }}>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: futureAmount > 0 ? "#F59E0B" : "#aaa", whiteSpace: "nowrap" }}>
                       {formatBRL(futureAmount)}
                     </div>
                   </div>
@@ -7502,72 +7545,118 @@ function DREView({
         </p>
       </div>
 
-      {/* DRE Accounting Cascade Table */}
-      <StickyMatrixTable hint="Arraste para o lado para ver percentuais e valores" fadeColor="#18181c">
-        <div style={{ background: "#18181c", minWidth: isMobile ? 520 : "auto", fontVariantNumeric: "tabular-nums" }}>
-          <div style={{ padding: "16px 20px", borderBottom: "1px solid rgba(255,255,255,0.08)", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
-            <span style={{ fontSize: 14, fontWeight: 700, color: "#fff" }}>Estrutura de Demonstração de Resultado</span>
-            <span style={{ fontSize: 12, color: "#888", whiteSpace: "nowrap" }}>Base: Regime de Caixa (lançamentos liquidados)</span>
-          </div>
+      {/* DRE Accounting Cascade Table (Desktop) / Stacked Cards (Mobile) */}
+      {(() => {
+        const dreRows = [
+          { label: "(+) RECEITA BRUTA OPERACIONAL", val: dre.grossRevenue, pct: 100, bold: true, color: "#10B981" },
+          ...(((dre.recurringRevenue ?? 0) > 0 || (dre.oneTimeRevenue ?? 0) > 0)
+            ? [
+                { label: "    ↳ Recorrente (mensalidades SaaS / manutenção)", val: dre.recurringRevenue ?? 0, pct: dre.grossRevenue > 0 ? ((dre.recurringRevenue ?? 0) / dre.grossRevenue) * 100 : 0, color: "#34D399" },
+                { label: "    ↳ Pontual (projetos / entradas)", val: dre.oneTimeRevenue ?? 0, pct: dre.grossRevenue > 0 ? ((dre.oneTimeRevenue ?? 0) / dre.grossRevenue) * 100 : 0, color: "#6EE7B7" },
+                ...((dre.otherRevenue ?? 0) > 0
+                  ? [{ label: "    ↳ Outras receitas (lançamentos avulsos)", val: dre.otherRevenue ?? 0, pct: dre.grossRevenue > 0 ? ((dre.otherRevenue ?? 0) / dre.grossRevenue) * 100 : 0, color: "#A7F3D0" }]
+                  : []),
+              ]
+            : []),
+          { label: `    (-) Provisão Tributária (Simples Nacional ${taxPctLabel}%)`, val: dre.taxDeductions, pct: dre.grossRevenue > 0 ? (dre.taxDeductions / dre.grossRevenue) * 100 : 0, sign: "-", color: "#EC4899" },
+          { label: "(=) RECEITA OPERACIONAL LÍQUIDA", val: dre.netRevenue, pct: dre.grossRevenue > 0 ? (dre.netRevenue / dre.grossRevenue) * 100 : 0, bold: true, color: "#fff", divider: true },
+          { label: "    (-) Custos Diretos dos Serviços Prestados (CPV / COGS)", val: dre.totalCOGS, pct: dre.grossRevenue > 0 ? (dre.totalCOGS / dre.grossRevenue) * 100 : 0, sign: "-", color: "#3B82F6" },
+          { label: "(=) MARGEM BRUTA OPERACIONAL", val: dre.grossProfit, pct: dre.grossMarginPercent, bold: true, color: "#3B82F6", highlight: true },
+          { label: "    (-) Despesas Operacionais Fixas (Infra, Cloud, Software)", val: dre.fixedExpenses, pct: dre.grossRevenue > 0 ? (dre.fixedExpenses / dre.grossRevenue) * 100 : 0, sign: "-", color: "#F59E0B" },
+          ...((dre.marketingExpenses ?? 0) > 0
+            ? [{ label: "    (-) Marketing & Aquisição", val: dre.marketingExpenses ?? 0, pct: dre.grossRevenue > 0 ? ((dre.marketingExpenses ?? 0) / dre.grossRevenue) * 100 : 0, sign: "-", color: "#06B6D4" }]
+            : []),
+          ...((dre.taxPaidExpenses ?? 0) > 0
+            ? [{ label: "    (-) Impostos & Taxas Pagas", val: dre.taxPaidExpenses ?? 0, pct: dre.grossRevenue > 0 ? ((dre.taxPaidExpenses ?? 0) / dre.grossRevenue) * 100 : 0, sign: "-", color: "#F472B6" }]
+            : []),
+          ...((dre.investments ?? 0) > 0
+            ? [{ label: "    (-) Investimentos & Expansão", val: dre.investments ?? 0, pct: dre.grossRevenue > 0 ? ((dre.investments ?? 0) / dre.grossRevenue) * 100 : 0, sign: "-", color: "#14B8A6" }]
+            : []),
+          { label: "    (-) Retiradas de Sócios (Pró-labore & Dividendos)", val: dre.partnerWithdrawals, pct: dre.grossRevenue > 0 ? (dre.partnerWithdrawals / dre.grossRevenue) * 100 : 0, sign: "-", color: "#8B5CF6" },
+          { label: "(=) RESULTADO LÍQUIDO DO EXERCÍCIO (LUCRO LÍQUIDO)", val: dre.netProfit, pct: dre.netMarginPercent, bold: true, color: dre.netProfit >= 0 ? "#10B981" : "#EF4444", final: true },
+        ];
 
-          <div style={{ padding: "12px 20px", display: "flex", flexDirection: "column", gap: 2 }}>
-          {[
-            { label: "(+) RECEITA BRUTA OPERACIONAL", val: dre.grossRevenue, pct: 100, bold: true, color: "#10B981" },
-            ...(((dre.recurringRevenue ?? 0) > 0 || (dre.oneTimeRevenue ?? 0) > 0)
-              ? [
-                  { label: "    ↳ Recorrente (mensalidades SaaS / manutenção)", val: dre.recurringRevenue ?? 0, pct: dre.grossRevenue > 0 ? ((dre.recurringRevenue ?? 0) / dre.grossRevenue) * 100 : 0, color: "#34D399" },
-                  { label: "    ↳ Pontual (projetos / entradas)", val: dre.oneTimeRevenue ?? 0, pct: dre.grossRevenue > 0 ? ((dre.oneTimeRevenue ?? 0) / dre.grossRevenue) * 100 : 0, color: "#6EE7B7" },
-                  ...((dre.otherRevenue ?? 0) > 0
-                    ? [{ label: "    ↳ Outras receitas (lançamentos avulsos)", val: dre.otherRevenue ?? 0, pct: dre.grossRevenue > 0 ? ((dre.otherRevenue ?? 0) / dre.grossRevenue) * 100 : 0, color: "#A7F3D0" }]
-                    : []),
-                ]
-              : []),
-            { label: `    (-) Provisão Tributária (Simples Nacional ${taxPctLabel}%)`, val: dre.taxDeductions, pct: dre.grossRevenue > 0 ? (dre.taxDeductions / dre.grossRevenue) * 100 : 0, sign: "-", color: "#EC4899" },
-            { label: "(=) RECEITA OPERACIONAL LÍQUIDA", val: dre.netRevenue, pct: dre.grossRevenue > 0 ? (dre.netRevenue / dre.grossRevenue) * 100 : 0, bold: true, color: "#fff", divider: true },
-            { label: "    (-) Custos Diretos dos Serviços Prestados (CPV / COGS)", val: dre.totalCOGS, pct: dre.grossRevenue > 0 ? (dre.totalCOGS / dre.grossRevenue) * 100 : 0, sign: "-", color: "#3B82F6" },
-            { label: "(=) MARGEM BRUTA OPERACIONAL", val: dre.grossProfit, pct: dre.grossMarginPercent, bold: true, color: "#3B82F6", highlight: true },
-            { label: "    (-) Despesas Operacionais Fixas (Infra, Cloud, Software)", val: dre.fixedExpenses, pct: dre.grossRevenue > 0 ? (dre.fixedExpenses / dre.grossRevenue) * 100 : 0, sign: "-", color: "#F59E0B" },
-            ...((dre.marketingExpenses ?? 0) > 0
-              ? [{ label: "    (-) Marketing & Aquisição", val: dre.marketingExpenses ?? 0, pct: dre.grossRevenue > 0 ? ((dre.marketingExpenses ?? 0) / dre.grossRevenue) * 100 : 0, sign: "-", color: "#06B6D4" }]
-              : []),
-            ...((dre.taxPaidExpenses ?? 0) > 0
-              ? [{ label: "    (-) Impostos & Taxas Pagas", val: dre.taxPaidExpenses ?? 0, pct: dre.grossRevenue > 0 ? ((dre.taxPaidExpenses ?? 0) / dre.grossRevenue) * 100 : 0, sign: "-", color: "#F472B6" }]
-              : []),
-            ...((dre.investments ?? 0) > 0
-              ? [{ label: "    (-) Investimentos & Expansão", val: dre.investments ?? 0, pct: dre.grossRevenue > 0 ? ((dre.investments ?? 0) / dre.grossRevenue) * 100 : 0, sign: "-", color: "#14B8A6" }]
-              : []),
-            { label: "    (-) Retiradas de Sócios (Pró-labore & Dividendos)", val: dre.partnerWithdrawals, pct: dre.grossRevenue > 0 ? (dre.partnerWithdrawals / dre.grossRevenue) * 100 : 0, sign: "-", color: "#8B5CF6" },
-            { label: "(=) RESULTADO LÍQUIDO DO EXERCÍCIO (LUCRO LÍQUIDO)", val: dre.netProfit, pct: dre.netMarginPercent, bold: true, color: dre.netProfit >= 0 ? "#10B981" : "#EF4444", final: true },
-          ].map((row, i) => (
-            <div
-              key={i}
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                padding: row.final ? "14px 16px" : row.highlight ? "10px 14px" : "8px 0",
-                background: row.final ? "rgba(16,185,129,0.12)" : row.highlight ? "rgba(59,130,246,0.1)" : "transparent",
-                borderRadius: row.final || row.highlight ? 8 : 0,
-                borderTop: row.divider ? "1px solid rgba(255,255,255,0.1)" : "none",
-                marginTop: row.divider ? 4 : 0,
-              }}
-            >
-              <span style={{ fontSize: row.final ? 14 : 13, fontWeight: row.bold ? 800 : 500, color: row.bold ? "#fafafa" : "#a1a1aa", fontFamily: "monospace" }}>
-                {row.label}
-              </span>
-              <div style={{ display: "flex", gap: 16, alignItems: "center", flexShrink: 0 }}>
-                <span style={{ fontSize: 11, color: "#777", minWidth: 50, textAlign: "right", whiteSpace: "nowrap" }}>
-                  {row.pct ? `${row.pct.toFixed(1)}%` : "—"}
-                </span>
-                <span style={{ fontSize: row.final ? 16 : 13, fontWeight: 800, color: row.color, minWidth: 120, textAlign: "right", whiteSpace: "nowrap" }}>
-                  {row.sign === "-" ? `- ${formatBRL(row.val)}` : formatBRL(row.val)}
-                </span>
+        if (isMobile) {
+          return (
+            <div style={{ background: "#18181c", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 14, overflow: "hidden", width: "100%", boxSizing: "border-box", fontVariantNumeric: "tabular-nums" }}>
+              <div style={{ padding: "14px", borderBottom: "1px solid rgba(255,255,255,0.08)", display: "flex", flexDirection: "column", gap: 4 }}>
+                <span style={{ fontSize: 14, fontWeight: 700, color: "#fff" }}>Estrutura de Demonstração de Resultado</span>
+                <span style={{ fontSize: 11.5, color: "#888" }}>Base: Regime de Caixa (lançamentos liquidados)</span>
+              </div>
+              <div style={{ padding: "10px 12px", display: "flex", flexDirection: "column", gap: 6 }}>
+                {dreRows.map((row, i) => (
+                  <div
+                    key={i}
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                      padding: row.final ? "12px" : row.highlight ? "10px 12px" : "8px 6px",
+                      background: row.final ? "rgba(16,185,129,0.12)" : row.highlight ? "rgba(59,130,246,0.1)" : "rgba(255,255,255,0.015)",
+                      borderRadius: 8,
+                      borderTop: row.divider ? "1px solid rgba(255,255,255,0.12)" : undefined,
+                      minWidth: 0,
+                    }}
+                  >
+                    <span style={{ fontSize: row.final ? 12.5 : 12, fontWeight: row.bold ? 700 : 500, color: row.bold ? "#fafafa" : "#a1a1aa", lineHeight: 1.35, overflowWrap: "anywhere" }}>
+                      {row.label.trim()}
+                    </span>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <span style={{ fontSize: 11, color: "#71717a", whiteSpace: "nowrap" }}>
+                        {row.pct ? `${row.pct.toFixed(1)}% da receita` : "—"}
+                      </span>
+                      <span style={{ fontSize: row.final ? 15 : 13.5, fontWeight: 800, color: row.color, whiteSpace: "nowrap", flexShrink: 0 }}>
+                        {row.sign === "-" ? `- ${formatBRL(row.val)}` : formatBRL(row.val)}
+                      </span>
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
-          ))}
-          </div>
-        </div>
-      </StickyMatrixTable>
+          );
+        }
+
+        return (
+          <StickyMatrixTable hint="Arraste para o lado para ver percentuais e valores" fadeColor="#18181c">
+            <div style={{ background: "#18181c", minWidth: "auto", fontVariantNumeric: "tabular-nums" }}>
+              <div style={{ padding: "16px 20px", borderBottom: "1px solid rgba(255,255,255,0.08)", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                <span style={{ fontSize: 14, fontWeight: 700, color: "#fff" }}>Estrutura de Demonstração de Resultado</span>
+                <span style={{ fontSize: 12, color: "#888", whiteSpace: "nowrap" }}>Base: Regime de Caixa (lançamentos liquidados)</span>
+              </div>
+
+              <div style={{ padding: "12px 20px", display: "flex", flexDirection: "column", gap: 2 }}>
+                {dreRows.map((row, i) => (
+                  <div
+                    key={i}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      padding: row.final ? "14px 16px" : row.highlight ? "10px 14px" : "8px 0",
+                      background: row.final ? "rgba(16,185,129,0.12)" : row.highlight ? "rgba(59,130,246,0.1)" : "transparent",
+                      borderRadius: row.final || row.highlight ? 8 : 0,
+                      borderTop: row.divider ? "1px solid rgba(255,255,255,0.1)" : "none",
+                      marginTop: row.divider ? 4 : 0,
+                    }}
+                  >
+                    <span style={{ fontSize: row.final ? 14 : 13, fontWeight: row.bold ? 800 : 500, color: row.bold ? "#fafafa" : "#a1a1aa", fontFamily: "monospace" }}>
+                      {row.label}
+                    </span>
+                    <div style={{ display: "flex", gap: 16, alignItems: "center", flexShrink: 0 }}>
+                      <span style={{ fontSize: 11, color: "#777", minWidth: 50, textAlign: "right", whiteSpace: "nowrap" }}>
+                        {row.pct ? `${row.pct.toFixed(1)}%` : "—"}
+                      </span>
+                      <span style={{ fontSize: row.final ? 16 : 13, fontWeight: 800, color: row.color, minWidth: 120, textAlign: "right", whiteSpace: "nowrap" }}>
+                        {row.sign === "-" ? `- ${formatBRL(row.val)}` : formatBRL(row.val)}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </StickyMatrixTable>
+        );
+      })()}
 
       {/* Rentabilidade por Projeto (Sofia, PDV, Ledger) */}
       <div>
@@ -7642,10 +7731,10 @@ function DREView({
                   </span>
                 </div>
 
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, background: "rgba(0,0,0,0.25)", padding: "10px", borderRadius: 8 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8, background: "rgba(0,0,0,0.25)", padding: "10px", borderRadius: 8 }}>
                   <div style={{ minWidth: 0 }}>
                     <span style={{ fontSize: 11, color: "#777" }}>Receita:</span>
-                    <div style={{ fontSize: 13, fontWeight: 700, color: "#10B981" }}>{formatBRL(p.revenue)}</div>
+                    <div style={{ fontSize: 13, fontWeight: 700, color: "#10B981", whiteSpace: "nowrap" }}>{formatBRL(p.revenue)}</div>
                   </div>
                   <div style={{ minWidth: 0 }}>
                     <span style={{ fontSize: 11, color: "#777" }}>CPV Direto:</span>
@@ -8218,6 +8307,40 @@ function TransactionModal({
   const [isRecurring, setIsRecurring] = useState(false);
   const [recurringInterval, setRecurringInterval] = useState("monthly");
   const [pauseBilling, setPauseBilling] = useState(tx?.pauseBilling === true);
+  const messagingPolicy = useClientMessagingPolicy();
+  const selectedClient = useMemo(
+    () => (type === "inflow" && clientId ? clients.find((c) => c.id === clientId) ?? null : null),
+    [type, clientId, clients],
+  );
+  const willTriggerClientReceipt =
+    type === "inflow" && Boolean(clientId) && status === "paid" && (!tx || tx.status !== "paid");
+  const clientMsgDisabledReason = !willTriggerClientReceipt
+    ? null
+    : !messagingPolicy.receiptEnabled
+      ? "Confirmações de pagamento ao cliente estão desativadas em Configurações → WhatsApp."
+      : selectedClient && selectedClient.status !== "active"
+        ? "Cliente inativo — nenhuma mensagem será enviada."
+        : selectedClient && !selectedClient.whatsappOptIn
+          ? "Cliente sem autorização (opt-in) de WhatsApp cadastrada."
+          : selectedClient && !selectedClient.phone?.replace(/\D/g, "")
+            ? "Cliente sem número de WhatsApp cadastrado."
+            : null;
+  const clientMsgEligible = willTriggerClientReceipt && !clientMsgDisabledReason;
+  const [sendClientMessage, setSendClientMessage] = useState<boolean | null>(() =>
+    !clientMsgEligible ? false : messagingPolicy.confirmBeforeClientMessage ? null : messagingPolicy.receiptEnabled,
+  );
+  const [showMsgChoiceError, setShowMsgChoiceError] = useState(false);
+
+  useEffect(() => {
+    setShowMsgChoiceError(false);
+    if (!clientMsgEligible) {
+      setSendClientMessage(false);
+    } else if (messagingPolicy.confirmBeforeClientMessage) {
+      setSendClientMessage(null);
+    } else {
+      setSendClientMessage(messagingPolicy.receiptEnabled);
+    }
+  }, [clientMsgEligible, clientId, messagingPolicy.confirmBeforeClientMessage, messagingPolicy.receiptEnabled]);
 
   const [saving, setSaving] = useState(false);
 
@@ -8271,6 +8394,11 @@ function TransactionModal({
       toast.error("Informe a data de vencimento.");
       return;
     }
+    if (clientMsgEligible && messagingPolicy.confirmBeforeClientMessage && sendClientMessage === null) {
+      setShowMsgChoiceError(true);
+      toast.error("Escolha se deseja enviar ou não a mensagem de recibo ao cliente no WhatsApp.");
+      return;
+    }
 
     try {
       setSaving(true);
@@ -8292,6 +8420,7 @@ function TransactionModal({
         receiptUrl: receiptUrl || null,
         notes: notes.trim() || null,
         pauseBilling,
+        ...(willTriggerClientReceipt ? { sendClientMessage: clientMsgEligible ? Boolean(sendClientMessage) : false } : {}),
       };
 
       if (!tx && isInstallment && installmentsCount > 1) {
@@ -8618,12 +8747,12 @@ function TransactionModal({
               </div>
               {isInstallment && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                     <span style={{ fontSize: 12, color: "#888" }}>Número de parcelas:</span>
                     <Select
                       value={String(installmentsCount)}
                       onChange={(e) => setInstallmentsCount(parseInt(e.target.value))}
-                      style={{ width: 160, background: "#111113", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 6, padding: "6px 8px", color: "#fff", fontSize: 13 }}
+                      style={{ width: isMobile ? "100%" : 160, background: "#111113", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 6, padding: "6px 8px", color: "#fff", fontSize: isMobile ? 16 : 13 }}
                     >
                       {[2, 3, 4, 5, 6, 10, 12, 24, 36, 48].map(n => (
                         <option key={n} value={n}>{n}x mensais</option>
@@ -8639,6 +8768,7 @@ function TransactionModal({
                         type="button"
                         onClick={() => setInstallmentMode("per_installment")}
                         style={{
+                          minHeight: isMobile ? 44 : undefined,
                           padding: "8px 10px",
                           borderRadius: 6,
                           fontSize: 11,
@@ -8660,6 +8790,7 @@ function TransactionModal({
                         type="button"
                         onClick={() => setInstallmentMode("total")}
                         style={{
+                          minHeight: isMobile ? 44 : undefined,
                           padding: "8px 10px",
                           borderRadius: 6,
                           fontSize: 11,
@@ -8711,6 +8842,24 @@ function TransactionModal({
                 </div>
               )}
             </div>
+          )}
+
+          {willTriggerClientReceipt && (
+            <ClientMessageToggleCard
+              value={sendClientMessage}
+              onChange={(next) => {
+                setSendClientMessage(next);
+                setShowMsgChoiceError(false);
+              }}
+              requireExplicitChoice={messagingPolicy.confirmBeforeClientMessage}
+              showValidationError={showMsgChoiceError}
+              recipientName={selectedClient?.name ?? null}
+              recipientPhone={selectedClient?.phone ?? null}
+              messageLabel="Recibo de confirmação de pagamento no WhatsApp"
+              disabledReason={clientMsgDisabledReason}
+              enableLabel="Sim, enviar recibo"
+              disableLabel="Não enviar mensagem"
+            />
           )}
 
           {type === "inflow" && (
@@ -9215,24 +9364,29 @@ function ClientModal({
   return (
     <Drawer
       title={
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          {client ? "Editar Cliente" : "Novo Cliente Corporativo"}
-          {client?.photoUrl && <ClientAvatar name={client.name} photoUrl={client.photoUrl} size={32} />}
-          {client && (
-            <span style={{
-              fontSize: 11,
-              padding: "3px 8px",
-              borderRadius: 6,
-              fontWeight: 700,
-              background: client.status === "inactive" ? "rgba(239,68,68,0.15)" : "rgba(16,185,129,0.15)",
-              color: client.status === "inactive" ? "#EF4444" : "#10B981",
-              border: client.status === "inactive" ? "1px solid rgba(239,68,68,0.3)" : "1px solid rgba(16,185,129,0.3)",
-            }}>
-              {client.status === "inactive" ? "Contrato Cancelado / Inativo" : "Contrato Ativo"}
-            </span>
-          )}
-        </span>
+        isMobile ? (
+          client ? `Editar Cliente · ${client.name}` : "Novo Cliente Corporativo"
+        ) : (
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            {client ? "Editar Cliente" : "Novo Cliente Corporativo"}
+            {client?.photoUrl && <ClientAvatar name={client.name} photoUrl={client.photoUrl} size={32} />}
+            {client && (
+              <span style={{
+                fontSize: 11,
+                padding: "3px 8px",
+                borderRadius: 6,
+                fontWeight: 700,
+                background: client.status === "inactive" ? "rgba(239,68,68,0.15)" : "rgba(16,185,129,0.15)",
+                color: client.status === "inactive" ? "#EF4444" : "#10B981",
+                border: client.status === "inactive" ? "1px solid rgba(239,68,68,0.3)" : "1px solid rgba(16,185,129,0.3)",
+              }}>
+                {client.status === "inactive" ? "Contrato Cancelado / Inativo" : "Contrato Ativo"}
+              </span>
+            )}
+          </span>
+        )
       }
+      subtitle={isMobile && client ? (client.status === "inactive" ? "Contrato Cancelado / Inativo" : "Contrato Ativo") : undefined}
       icon={<Building2 size={18} />}
       onClose={onClose}
       width={560}

@@ -91,7 +91,15 @@ import {
   normalizeTemplateModelKey,
   type BillingMonitorDeps,
 } from "../services/whatsapp-billing-monitor";
-import { composeBilling } from "../services/whatsapp-compose";
+import { composeBilling, composeReceipt } from "../services/whatsapp-compose";
+import {
+  assertClientMessageDecisionConfirmed,
+  evaluateClientReceiptEligibility,
+  loadClientMessagingSettings,
+  parseOptionalClientMessageArg,
+  resolveClientMessageDecision,
+  type ClientMessageDecisionResult,
+} from "../services/client-messaging-policy";
 import { canonicalBrazilianPhone, normalizeWhatsAppPhone } from "../services/whatsapp-session";
 import {
   buildDryRunResponse,
@@ -196,11 +204,16 @@ export function createCobrancaEnviarWhatsAppTool(options?: {
         cliente_id: { type: "string" },
         modelo: { type: "string", description: "Modelo/template opcional (ex.: billing_before, billing_due, billing_overdue)." },
         mensagem: { type: "string", description: "Mensagem customizada opcional" },
+        enviar_mensagem_cliente: {
+          type: "boolean",
+          description: "true envia a cobrança ao cliente; false cancela sem enviar. Obrigatório se perguntar_antes_enviar_cliente estiver ativo.",
+        },
       },
     },
     async execute(args, ctx) {
       const wsId = ctx.principal.workspaceId;
       const deps = resolveDeps();
+      const explicitSend = parseOptionalClientMessageArg(args.enviar_mensagem_cliente);
       let transactionId: string | null = null;
 
       if (args.lancamento_id) {
@@ -261,6 +274,29 @@ export function createCobrancaEnviarWhatsAppTool(options?: {
                 },
                 [`Ao confirmar, esta cobrança será barrada e registrada como nao_enviada (cliente_beta_tester): ${detail}.`],
               );
+            }
+
+            if (explicitSend === false) {
+              return {
+                dry_run: false,
+                confirmado: true,
+                enviado: false,
+                enfileirado: false,
+                bloqueado: false,
+                mensagem_enviada: false,
+                enviar_mensagem_cliente: false,
+                status: "nao_enviada",
+                motivo: "envio_desativado_operador",
+                detalhe: "Envio ao cliente desativado (enviar_mensagem_cliente=false).",
+                cliente: {
+                  id: targetClient.id,
+                  nome: targetClient.name,
+                  tipo_cliente: targetClient.clientType,
+                },
+                lancamento_id: null,
+                origem: "mcp",
+                modelo: resolvedModel,
+              };
             }
 
             const { inserted } = await deps.insertMessage({
@@ -341,6 +377,16 @@ export function createCobrancaEnviarWhatsAppTool(options?: {
         ? `https://wa.me/${phoneCanon.replace(/\D/g, "")}?text=${encodeURIComponent(previewText)}`
         : null;
 
+      const clientMsgDecision = resolveClientMessageDecision({
+        explicitSend,
+        wouldSendClientMessage: true,
+        confirmBeforeClientMessage: waSettings?.confirmBeforeClientMessage ?? true,
+        recipientName: client?.name ?? null,
+        recipientPhone: phoneCanon,
+        messageKindLabel: "cobrança Pix",
+        previewText,
+      });
+
       if (!ctx.confirmed) {
         const [hasDup, sessionSnap] = await Promise.all([
           deps.hasActiveBillingDuplicate(wsId, dedupeKey),
@@ -355,6 +401,9 @@ export function createCobrancaEnviarWhatsAppTool(options?: {
           hasActiveDuplicate: hasDup,
         });
         const avisos: string[] = [];
+        if (clientMsgDecision.dryRunAviso) {
+          avisos.push(clientMsgDecision.dryRunAviso);
+        }
         if (!eligibility.allowed) {
           avisos.push(`Ao confirmar, esta cobrança será barrada e registrada como nao_enviada (${eligibility.reason}): ${eligibility.detail}.`);
         } else if (!phoneCanon) {
@@ -387,9 +436,31 @@ export function createCobrancaEnviarWhatsAppTool(options?: {
             vencimento: formatDateISO(txRow.dueDate),
             mensagem_previa: previewText,
             link_wa_me: waLink,
+            mensagem_cliente: clientMsgDecision.mcpPreview,
           },
           avisos,
         );
+      }
+
+      assertClientMessageDecisionConfirmed(clientMsgDecision, "cobranca_enviar_whatsapp");
+      if (!clientMsgDecision.shouldSend) {
+        return {
+          dry_run: false,
+          confirmado: true,
+          canal: "whatsapp",
+          origem: "mcp",
+          enviado: false,
+          na_fila: false,
+          bloqueada: false,
+          mensagem_enviada: false,
+          enviar_mensagem_cliente: false,
+          status: "nao_enviada",
+          motivo: "envio_desativado_operador",
+          modelo: resolvedModel,
+          chave_deduplicacao: dedupeKey,
+          detalhe: "Envio de cobrança ao cliente desativado (enviar_mensagem_cliente=false).",
+          link_wa_me: waLink,
+        };
       }
 
       const result = await dispatchBillingMessage(
@@ -410,6 +481,7 @@ export function createCobrancaEnviarWhatsAppTool(options?: {
       const dispatchPayload: Record<string, unknown> = {
         canal: "whatsapp",
         origem: "mcp",
+        enviar_mensagem_cliente: true,
         enviado: statusMcp === "enviada" || statusMcp === "entregue" || statusMcp === "lida",
         na_fila: statusMcp === "na_fila",
         bloqueada: Boolean(result.blocked),
@@ -509,6 +581,10 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           type: "boolean",
           description: "true evita enfileirar recibos/alertas no WhatsApp (ativado automaticamente quando data_pagamento é anterior a hoje).",
         },
+        enviar_mensagem_cliente: {
+          type: "boolean",
+          description: "true envia recibo WhatsApp ao cliente; false cria sem enviar mensagem ao cliente. Obrigatório se entrada liquidada com cliente e perguntar_antes_enviar_cliente ativo.",
+        },
         parcelas: {
           type: "object",
           properties: {
@@ -571,8 +647,17 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       const isHistoricalPaid = statusDb === "paid" && Boolean(paidAtDateISO && paidAtDateISO < todayISO);
       const rawExternalId = typeof args.external_id === "string" && args.external_id.trim() ? args.external_id.trim() : null;
       const atualizarSaldoConta = args.atualizar_saldo_conta !== false;
+      const explicitSendClientMessage = parseOptionalClientMessageArg(args.enviar_mensagem_cliente);
+      if (explicitSendClientMessage === true && args.silenciar_notificacoes === true) {
+        throw new FinanceDomainError(
+          "validacao",
+          "Parâmetros conflitantes: não é possível informar enviar_mensagem_cliente=true junto com silenciar_notificacoes=true.",
+          { campos: ["enviar_mensagem_cliente", "silenciar_notificacoes"] },
+        );
+      }
       const silenciarNotificacoes =
-        args.silenciar_notificacoes === true || (args.silenciar_notificacoes !== false && (isHistoricalPaid || Boolean(rawExternalId)));
+        args.silenciar_notificacoes === true ||
+        (args.silenciar_notificacoes !== false && explicitSendClientMessage !== true && (isHistoricalPaid || Boolean(rawExternalId)));
 
       const costTypeDb = normalizeCostTypeToDb(args.tipo_custo_dre as string | undefined, dbType);
       const paymentMethodDb = normalizePaymentMethodToDb(args.forma_pagamento as string | undefined);
@@ -589,6 +674,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
 
       let clientName: string | null = null;
       let clientId: string | null = null;
+      let clientRow: Awaited<ReturnType<typeof verifyClientExists>> | null = null;
       if (dbType === "inflow" && args.cliente_id) {
         const c = await verifyClientExists(wsId, String(args.cliente_id));
         if (
@@ -601,6 +687,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
             { cliente_id: c.id, tipo_cliente: c.clientType },
           );
         }
+        clientRow = c;
         clientId = c.id;
         clientName = c.name;
       }
@@ -712,6 +799,39 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         avisos.push("Nenhuma conta bancária ativa encontrada; o lançamento ficará sem conta vinculada.");
       }
 
+      const firstPaidPlanned = planned.find((p) => p.status_inicial === "liquidado" && !p.exige_alcada) ?? null;
+      let clientMsgDecision: ClientMessageDecisionResult | null = null;
+      if (dbType === "inflow" && clientRow && firstPaidPlanned) {
+        const policySettings = await loadClientMessagingSettings(wsId);
+        const eligibility = evaluateClientReceiptEligibility(clientRow, policySettings);
+        const receiptPreview = eligibility.eligible
+          ? composeReceipt(
+              {
+                description: firstPaidPlanned.descricao,
+                amount: firstPaidPlanned.valor_centavos,
+                paidAt: firstPaidPlanned.paidAtDate ?? new Date(),
+              },
+              clientRow,
+              policySettings,
+            ).text
+          : null;
+        clientMsgDecision = resolveClientMessageDecision({
+          explicitSend: explicitSendClientMessage,
+          silenced: silenciarNotificacoes,
+          wouldSendClientMessage: eligibility.eligible,
+          confirmBeforeClientMessage: policySettings.confirmBeforeClientMessage,
+          defaultWhenUnconfirmed: policySettings.receiptEnabled,
+          recipientName: clientRow.name,
+          recipientPhone: eligibility.recipientPhone,
+          messageKindLabel: "recibo de pagamento",
+          previewText: receiptPreview,
+          notEligibleReason: eligibility.reason,
+        });
+        if (clientMsgDecision.dryRunAviso) {
+          avisos.push(clientMsgDecision.dryRunAviso);
+        }
+      }
+
       if (!ctx.confirmed) {
         return buildDryRunResponse(
           "lancamento_criar",
@@ -722,6 +842,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
             data_pagamento: paidAtDateISO,
             atualizar_saldo_conta: atualizarSaldoConta,
             silenciar_notificacoes: silenciarNotificacoes,
+            mensagem_cliente: clientMsgDecision?.mcpPreview ?? null,
             projeto: projectName,
             cliente: clientName,
             socio: partnerName,
@@ -735,6 +856,10 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           },
           avisos,
         );
+      }
+
+      if (clientMsgDecision) {
+        assertClientMessageDecisionConfirmed(clientMsgDecision, "lancamento_criar");
       }
 
       const groupId = qty > 1 ? randomUUID() : null;
@@ -753,6 +878,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       const createdResult = await db.transaction(async (tx) => {
         const list = [];
         const referralOutcomes: ReferralPaymentOutcome[] = [];
+        let clientReceiptQueued = false;
         for (let i = 0; i < planned.length; i++) {
           const item = planned[i];
           const isPaid = item.status_inicial === "liquidado" && !item.exige_alcada;
@@ -826,7 +952,10 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
               }
             } else if (row.type === "inflow") {
               if (row.status === "paid" && row.clientId) {
-                await enqueuePaymentReceipt(tx, wsId, row);
+                const queued = await enqueuePaymentReceipt(tx, wsId, row, {
+                  sendClientReceipt: clientMsgDecision ? clientMsgDecision.shouldSend : explicitSendClientMessage,
+                });
+                if (queued) clientReceiptQueued = true;
               } else if (i === 0 || row.status === "paid") {
                 await enqueueMovementAlert(tx, wsId, row, ctx.actor.userId ?? null, row.status === "paid" ? "paid" : "registered");
               }
@@ -850,7 +979,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
           }
         }
 
-        return { list, referralOutcomes };
+        return { list, referralOutcomes, clientReceiptQueued };
       });
       const created = createdResult.list;
 
@@ -862,6 +991,8 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         confirmado: true,
         quantidade_criada: created.length,
         alcada_necessaria: created.some((r) => r.approvalStatus === "pending_approval"),
+        enviar_mensagem_cliente: clientMsgDecision ? clientMsgDecision.shouldSend : false,
+        mensagem_cliente_enviada: createdResult.clientReceiptQueued,
         total: moneyFields(totalCents),
         lancamentos: created.map((r) => formatTransactionMcp({ transaction: r }, todayISO)),
         indicacoes_processadas: createdResult.referralOutcomes.map((o) => ({
@@ -1088,6 +1219,10 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         forma_pagamento: { type: "string", enum: ["pix", "boleto", "cartao", "transferencia", "dinheiro"] },
         comprovante_url: { type: "string" },
         observacao: { type: "string" },
+        enviar_mensagem_cliente: {
+          type: "boolean",
+          description: "true envia recibo WhatsApp ao cliente; false liquida sem enviar mensagem ao cliente. Obrigatório em entradas de cliente se perguntar_antes_enviar_cliente estiver ativo.",
+        },
       },
       required: ["id"],
     },
@@ -1149,8 +1284,47 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       const isPartial = receivedCents < existing.amount;
       const remainderCents = existing.amount - receivedCents;
 
+      const explicitSendClientMessage = parseOptionalClientMessageArg(args.enviar_mensagem_cliente);
+      let clientMsgDecision: ClientMessageDecisionResult | null = null;
+      if (existing.type === "inflow" && existing.clientId) {
+        const [[client], policySettings] = await Promise.all([
+          db.select().from(clientsTable).where(and(eq(clientsTable.id, existing.clientId), eq(clientsTable.workspaceId, wsId))).limit(1),
+          loadClientMessagingSettings(wsId),
+        ]);
+        const eligibility = evaluateClientReceiptEligibility(client, policySettings);
+        const receiptPreview = eligibility.eligible && client
+          ? composeReceipt(
+              {
+                description: existing.description,
+                amount: receivedCents,
+                paidAt: parseOptionalPaymentDate(paidAtStr, "data_pagamento") ?? new Date(),
+              },
+              client,
+              policySettings,
+            ).text
+          : null;
+        clientMsgDecision = resolveClientMessageDecision({
+          explicitSend: explicitSendClientMessage,
+          wouldSendClientMessage: eligibility.eligible,
+          confirmBeforeClientMessage: policySettings.confirmBeforeClientMessage,
+          defaultWhenUnconfirmed: policySettings.receiptEnabled,
+          recipientName: client?.name ?? null,
+          recipientPhone: eligibility.recipientPhone,
+          messageKindLabel: "recibo de pagamento",
+          previewText: receiptPreview,
+          notEligibleReason: eligibility.reason,
+        });
+      }
+
       if (!ctx.confirmed) {
         const delta = existing.type === "inflow" ? receivedCents : -receivedCents;
+        const avisos: string[] = [];
+        if (isPartial) {
+          avisos.push(`Será gerado automaticamente um novo lançamento pendente de ${formatBRL(remainderCents)} com o saldo restante.`);
+        }
+        if (clientMsgDecision?.dryRunAviso) {
+          avisos.push(clientMsgDecision.dryRunAviso);
+        }
         return buildDryRunResponse(
           "lancamento_baixar",
           `${isPartial ? "Baixa PARCIAL" : "Dar baixa"} em "${existing.description}" no valor de ${formatBRL(receivedCents)} em ${paidAtStr}${account ? ` na conta ${account.name}` : ""}.`,
@@ -1163,6 +1337,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
             saldo_restante_novo_lancamento: isPartial ? moneyFields(remainderCents) : null,
             data_pagamento: paidAtStr,
             forma_pagamento: paymentMethodDb,
+            mensagem_cliente: clientMsgDecision?.mcpPreview ?? null,
             conta: account
               ? {
                   id: account.id,
@@ -1172,8 +1347,12 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
                 }
               : null,
           },
-          isPartial ? [`Será gerado automaticamente um novo lançamento pendente de ${formatBRL(remainderCents)} com o saldo restante.`] : [],
+          avisos,
         );
+      }
+
+      if (clientMsgDecision) {
+        assertClientMessageDecisionConfirmed(clientMsgDecision, "lancamento_baixar");
       }
 
       const result = await settleTransaction({
@@ -1185,6 +1364,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         paymentMethod: args.forma_pagamento as string | undefined,
         receiptUrl: args.comprovante_url as string | undefined,
         paymentNotes: args.observacao as string | undefined,
+        sendClientReceipt: clientMsgDecision ? clientMsgDecision.shouldSend : explicitSendClientMessage,
         actor: ctx.actor,
       });
 
@@ -1193,6 +1373,8 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         dry_run: false,
         confirmado: true,
         baixa_parcial: result.partial,
+        enviar_mensagem_cliente: clientMsgDecision ? clientMsgDecision.shouldSend : false,
+        mensagem_cliente_enviada: result.clientReceiptQueued,
         lancamento: formatTransactionMcp({ transaction: result.transaction }, todayISO),
         saldo_restante_lancamento: result.remainderTransaction
           ? formatTransactionMcp({ transaction: result.remainderTransaction }, todayISO)
@@ -3838,6 +4020,10 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
       type: "object",
       properties: {
         ...WRITE_BASE_PROPS,
+        enviar_mensagem_cliente: {
+          type: "boolean",
+          description: "Padrão do lote para ações 'baixar': true envia recibo WhatsApp aos clientes; false liquida sem enviar mensagem.",
+        },
         acoes: {
           type: "array",
           items: {
@@ -3852,6 +4038,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
               forma_pagamento: { type: "string" },
               motivo: { type: "string" },
               recalcular_saldo: { type: "boolean" },
+              enviar_mensagem_cliente: { type: "boolean" },
               campos: { type: "object" },
             },
             required: ["acao"],
@@ -3870,6 +4057,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         throw new FinanceDomainError("validacao", "Limite máximo de 200 ações por lote.");
       }
 
+      const batchSendClientFlag = parseOptionalClientMessageArg(args.enviar_mensagem_cliente);
       // Validate all items upfront for dry-run preview
       const previewItems = acoes.map((item: any, index: number) => {
         const acao = String(item?.acao ?? "");
@@ -3879,23 +4067,123 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
         if (acao !== "migrar_conta_geral" && !isUuid(item.lancamento_id)) {
           throw new FinanceDomainError("validacao", `lancamento_id inválido no item #${index + 1}.`);
         }
-        return { indice: index + 1, ...item };
+        const itemSendFlag = parseOptionalClientMessageArg(
+          item.enviar_mensagem_cliente,
+          `acoes[${index}].enviar_mensagem_cliente`,
+        );
+        return { indice: index + 1, ...item, _resolvedSendClientFlag: itemSendFlag ?? batchSendClientFlag };
       });
 
+      // Evaluate whether any 'baixar' action in the batch would trigger a client WhatsApp receipt
+      const settleIds = previewItems
+        .filter((i: any) => i.acao === "baixar" && isUuid(i.lancamento_id))
+        .map((i: any) => String(i.lancamento_id));
+
+      let batchPolicyConfirm = true;
+      let batchDefaultSend = true;
+      const eligibleClientSettles: Array<{
+        indice: number;
+        lancamento_id: string;
+        cliente_nome: string;
+        telefone: string | null;
+        enviar_mensagem_cliente: boolean | null;
+      }> = [];
+
+      if (settleIds.length > 0) {
+        const [policySettings, settleTxs] = await Promise.all([
+          loadClientMessagingSettings(wsId),
+          db
+            .select()
+            .from(financialTransactionsTable)
+            .where(
+              and(
+                eq(financialTransactionsTable.workspaceId, wsId),
+                inArray(financialTransactionsTable.id, settleIds),
+                isNull(financialTransactionsTable.deletedAt),
+              ),
+            ),
+        ]);
+        batchPolicyConfirm = policySettings.confirmBeforeClientMessage;
+        batchDefaultSend = policySettings.receiptEnabled;
+        const clientIds = Array.from(
+          new Set(settleTxs.filter((t) => t.type === "inflow" && t.clientId).map((t) => t.clientId!)),
+        );
+        const clients = clientIds.length
+          ? await db
+              .select()
+              .from(clientsTable)
+              .where(and(eq(clientsTable.workspaceId, wsId), inArray(clientsTable.id, clientIds)))
+          : [];
+        const txById = new Map(settleTxs.map((t) => [t.id, t]));
+        const clientById = new Map(clients.map((c) => [c.id, c]));
+
+        for (const item of previewItems) {
+          if (item.acao !== "baixar") continue;
+          const t = txById.get(String(item.lancamento_id));
+          if (!t || t.type !== "inflow" || !t.clientId) continue;
+          const c = clientById.get(t.clientId);
+          const elig = evaluateClientReceiptEligibility(c, policySettings);
+          if (elig.eligible && c) {
+            eligibleClientSettles.push({
+              indice: item.indice,
+              lancamento_id: t.id,
+              cliente_nome: c.name,
+              telefone: elig.recipientPhone,
+              enviar_mensagem_cliente: item._resolvedSendClientFlag ?? null,
+            });
+          }
+        }
+      }
+
+      const missingClientDecisionItems = batchPolicyConfirm
+        ? eligibleClientSettles.filter((e) => e.enviar_mensagem_cliente === null)
+        : [];
+
       if (!ctx.confirmed) {
+        const avisos = ["A execução é atômica: se qualquer item falhar, nenhuma alteração do lote é aplicada."];
+        if (missingClientDecisionItems.length > 0) {
+          avisos.push(
+            `PERGUNTE AO USUÁRIO ANTES DE CONFIRMAR: ${missingClientDecisionItems.length} baixa(s) enviaria(m) recibo de pagamento no WhatsApp para clientes (${missingClientDecisionItems.map((m) => m.cliente_nome).join(", ")}). Informe enviar_mensagem_cliente=true (enviar) ou enviar_mensagem_cliente=false (não enviar) no lote ou por item.`,
+          );
+        }
         return buildDryRunResponse(
           "regularizacao_aplicar_lote",
           `Executar lote transacional (tudo ou nada) com ${previewItems.length} ação(ões) de regularização.`,
           {
             total_acoes: previewItems.length,
-            acoes: previewItems,
+            acoes: previewItems.map(({ _resolvedSendClientFlag: _f, ...rest }) => rest),
+            mensagem_cliente: eligibleClientSettles.length > 0
+              ? {
+                  perguntar_antes_enviar_cliente: batchPolicyConfirm,
+                  exige_decisao_envio_cliente: batchPolicyConfirm,
+                  baixas_elegiveis_recibo: eligibleClientSettles,
+                  pergunta_ao_usuario:
+                    missingClientDecisionItems.length > 0
+                      ? "Deseja enviar recibo de pagamento no WhatsApp aos clientes das baixas deste lote? Informe enviar_mensagem_cliente=true ou enviar_mensagem_cliente=false."
+                      : null,
+                }
+              : null,
           },
-          ["A execução é atômica: se qualquer item falhar, nenhuma alteração do lote é aplicada."],
+          avisos,
+        );
+      }
+
+      if (missingClientDecisionItems.length > 0) {
+        throw new FinanceDomainError(
+          "validacao",
+          `Confirmação de envio ao cliente obrigatória em 'regularizacao_aplicar_lote': ${missingClientDecisionItems.length} baixa(s) enviariam recibo WhatsApp aos clientes (${missingClientDecisionItems.map((m) => m.cliente_nome).join(", ")}). Pergunte ao usuário e informe enviar_mensagem_cliente=true ou enviar_mensagem_cliente=false.`,
+          {
+            ferramenta: "regularizacao_aplicar_lote",
+            campo: "enviar_mensagem_cliente",
+            perguntar_antes_enviar_cliente: true,
+            opcoes_permitidas: [true, false],
+            itens_pendentes: missingClientDecisionItems,
+          },
         );
       }
 
       // Separate orphan account migration if present, and run row operations inside one ACID transaction
-      const relatorio: Array<{ indice: number; acao: string; lancamento_id?: string; ok: boolean; resumo: string }> = [];
+      const relatorio: Array<{ indice: number; acao: string; lancamento_id?: string; ok: boolean; resumo: string; mensagem_cliente_enviada?: boolean }> = [];
 
       await db.transaction(async (tx) => {
         for (let i = 0; i < previewItems.length; i++) {
@@ -3915,6 +4203,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
               accountId: item.conta_id ?? null,
               paymentMethod: item.forma_pagamento,
               paymentNotes: item.observacao,
+              sendClientReceipt: item._resolvedSendClientFlag ?? batchDefaultSend,
               actor: ctx.actor,
             });
             relatorio.push({
@@ -3922,6 +4211,7 @@ export const WRITE_TOOLS: McpToolDefinition[] = [
               acao,
               lancamento_id: item.lancamento_id,
               ok: true,
+              mensagem_cliente_enviada: res.clientReceiptQueued,
               resumo: `Liquidado ${formatBRL(res.transaction.amount)}${res.partial ? " (parcial)" : ""}`,
             });
           } else if (acao === "reverter_baixa") {

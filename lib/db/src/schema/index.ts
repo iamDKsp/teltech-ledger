@@ -988,6 +988,7 @@ export const whatsappSettingsTable = pgTable("whatsapp_settings", {
   assistantName: text("assistant_name").notNull().default("Nexus"),
   companyName: text("company_name").notNull().default("Teltech"),
   receiptEnabled: boolean("receipt_enabled").notNull().default(true),
+  confirmBeforeClientMessage: boolean("confirm_before_client_message").notNull().default(true),
   paymentAlertsEnabled: boolean("payment_alerts_enabled").notNull().default(false),
   optOutHintEnabled: boolean("opt_out_hint_enabled").notNull().default(true),
   dailyMessageLimit: integer("daily_message_limit").notNull().default(100),

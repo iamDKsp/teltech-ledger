@@ -352,7 +352,7 @@ export function ProjectModal({ project, onClose, onSaved }: {
         <div>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
             <label style={{ fontSize: 12, color: "#888", fontWeight: 500 }}>Etapas do Funil</label>
-            <button type="button" className="ios-tap" onClick={addColumn} style={{ fontSize: 12, color: "#a78bfa", background: "rgba(124,90,194,0.12)", border: "1px solid rgba(124,90,194,0.25)", borderRadius: 8, minHeight: isMobile ? 38 : 28, padding: "4px 12px", cursor: "pointer", fontWeight: 600 }}>+ Adicionar</button>
+            <button type="button" className="ios-tap" onClick={addColumn} style={{ fontSize: 12, color: "#a78bfa", background: "rgba(124,90,194,0.12)", border: "1px solid rgba(124,90,194,0.25)", borderRadius: 8, minHeight: isMobile ? 44 : 28, padding: "4px 12px", cursor: "pointer", fontWeight: 600 }}>+ Adicionar</button>
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             {columns.map((col, idx) => (
@@ -378,16 +378,16 @@ export function ProjectModal({ project, onClose, onSaved }: {
                     </svg>
                   </div>
                 ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 2, flexShrink: 0 }}>
+                  <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
                     <button
                       type="button"
                       className="ios-tap"
                       disabled={idx === 0}
                       onClick={() => moveColumn(idx, -1)}
                       aria-label="Mover etapa para cima"
-                      style={{ width: 32, height: 22, borderRadius: 5, background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.08)", color: idx === 0 ? "#444" : "#bbb", display: "flex", alignItems: "center", justifyContent: "center", cursor: idx === 0 ? "default" : "pointer" }}
+                      style={{ width: 34, height: 38, borderRadius: 7, background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.08)", color: idx === 0 ? "#444" : "#bbb", display: "flex", alignItems: "center", justifyContent: "center", cursor: idx === 0 ? "default" : "pointer" }}
                     >
-                      <ChevronUp size={13} />
+                      <ChevronUp size={15} />
                     </button>
                     <button
                       type="button"
@@ -395,9 +395,9 @@ export function ProjectModal({ project, onClose, onSaved }: {
                       disabled={idx === columns.length - 1}
                       onClick={() => moveColumn(idx, 1)}
                       aria-label="Mover etapa para baixo"
-                      style={{ width: 32, height: 22, borderRadius: 5, background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.08)", color: idx === columns.length - 1 ? "#444" : "#bbb", display: "flex", alignItems: "center", justifyContent: "center", cursor: idx === columns.length - 1 ? "default" : "pointer" }}
+                      style={{ width: 34, height: 38, borderRadius: 7, background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.08)", color: idx === columns.length - 1 ? "#444" : "#bbb", display: "flex", alignItems: "center", justifyContent: "center", cursor: idx === columns.length - 1 ? "default" : "pointer" }}
                     >
-                      <ChevronDown size={13} />
+                      <ChevronDown size={15} />
                     </button>
                   </div>
                 )}
@@ -407,7 +407,7 @@ export function ProjectModal({ project, onClose, onSaved }: {
                 <button type="button" className="ios-tap" onClick={() => deleteColumn(col.id)}
                   title="Excluir etapa"
                   aria-label="Excluir etapa"
-                  style={{ width: isMobile ? 42 : 30, height: isMobile ? 42 : 30, borderRadius: 8, background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.18)", color: "#f87171", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, transition: "all 0.15s" }}
+                  style={{ width: isMobile ? 44 : 30, height: isMobile ? 44 : 30, borderRadius: 8, background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.18)", color: "#f87171", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, transition: "all 0.15s" }}
                 >
                   <Trash2 size={15} />
                 </button>

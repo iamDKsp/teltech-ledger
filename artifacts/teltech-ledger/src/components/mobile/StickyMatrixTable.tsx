@@ -39,6 +39,7 @@ export function StickyMatrixTable({
     el.addEventListener("scroll", checkOverflow, { passive: true });
     const ro = new ResizeObserver(checkOverflow);
     ro.observe(el);
+    if (el.firstElementChild) ro.observe(el.firstElementChild);
     return () => {
       el.removeEventListener("scroll", checkOverflow);
       ro.disconnect();

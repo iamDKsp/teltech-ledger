@@ -6,6 +6,7 @@ import { ptBR } from "date-fns/locale";
 import { TaskModal } from "../components/TaskModal";
 import { AnimatePresence, motion } from "framer-motion";
 import { SlidingTabs, TabTransition } from "../components/motion";
+import { ScrollableTabs } from "../components/mobile/ScrollableTabs";
 import { SkeletonCrossfade, ListItemSkeleton } from "../components/skeletons";
 import { getStaggerDelay, MOTION_EASE } from "../lib/motion";
 import { useIsMobile } from "../hooks/use-mobile";
@@ -104,25 +105,29 @@ export default function MinhasTarefasPage() {
     <div
       className="ios-scroll-y responsive-page-pad"
       style={{
-        padding: isMobile ? "14px calc(14px + var(--sar)) 24px calc(14px + var(--sal))" : "clamp(1rem, 3vw, 2rem)",
+        padding: isMobile ? "14px calc(14px + var(--sar)) 36px calc(14px + var(--sal))" : "clamp(1rem, 3vw, 2rem)",
         display: "flex",
         flexDirection: "column",
         boxSizing: "border-box",
+        width: "100%",
+        maxWidth: "100%",
+        minWidth: 0,
         fontFamily: "'Inter', 'SF Pro Display', -apple-system, sans-serif",
       }}
     >
-      <div style={{ marginBottom: "1.25rem", flexShrink: 0 }}>
+      <div style={{ marginBottom: "1.25rem", flexShrink: 0, width: "100%", minWidth: 0 }}>
         <h1 style={{ fontSize: "clamp(1.35rem, 4vw, 2rem)", fontWeight: 600, color: "#fafafa", margin: "0 0 0.85rem 0" }}>
           Minhas Tarefas
         </h1>
         
-        <div className="no-scrollbar" style={{ overflowX: "auto", paddingBottom: "0.35rem", scrollbarWidth: "none", WebkitOverflowScrolling: "touch" }}>
+        <ScrollableTabs activeKey={filter} fadeColor="#111113" gap={0} padding="0" ariaLabel="Filtrar minhas tarefas">
           <SlidingTabs
             layoutId="minhas-tarefas-filter-tabs"
             variant="pill"
             value={filter}
             onChange={(val) => setFilter(val)}
             containerStyle={{ width: "fit-content" }}
+            buttonStyle={isMobile ? { minHeight: 42, padding: "8px 13px", fontSize: 13 } : undefined}
             items={[
               { id: "todas", label: "Todas" },
               { id: "hoje", label: "Para Hoje" },
@@ -131,7 +136,7 @@ export default function MinhasTarefasPage() {
               { id: "concluidas", label: "Concluídas" },
             ]}
           />
-        </div>
+        </ScrollableTabs>
       </div>
 
       <SkeletonCrossfade isLoading={loading} skeleton={<ListItemSkeleton rows={6} />}>
@@ -203,7 +208,7 @@ export default function MinhasTarefasPage() {
                   <h3 style={{ color: "#e0e0e0", margin: 0, fontSize: isMobile ? "0.98rem" : "1.1rem", fontWeight: 600, lineHeight: 1.35, overflowWrap: "anywhere" }}>{task.title}</h3>
                 </div>
                 
-                <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexShrink: 0 }}>
+                <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexShrink: 0, maxWidth: isMobile ? "42%" : undefined }}>
                   <span style={{
                     background: "#2b2b2e",
                     color: "#e0e0e0",
@@ -211,6 +216,9 @@ export default function MinhasTarefasPage() {
                     borderRadius: "6px",
                     fontSize: "0.75rem",
                     whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    maxWidth: "100%",
                     border: "1px solid #313136"
                   }}>
                     {task.columnTitle}

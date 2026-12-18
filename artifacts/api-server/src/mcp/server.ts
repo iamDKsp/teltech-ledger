@@ -145,6 +145,11 @@ const COMMON_FIELD_HINTS: Record<string, string[]> = {
   indicacao: ["indicacao_id"],
   valor_total: ["valor", "valor_centavos"],
   data: ["vencimento", "data_pagamento", "data"],
+  enviar_mensagem: ["enviar_mensagem_cliente"],
+  enviar_recibo: ["enviar_mensagem_cliente"],
+  notificar_cliente: ["enviar_mensagem_cliente"],
+  send_receipt: ["enviar_mensagem_cliente"],
+  send_client_message: ["enviar_mensagem_cliente"],
 };
 
 function suggestClosestField(unknownKey: string, allowedKeys: string[]): string | null {

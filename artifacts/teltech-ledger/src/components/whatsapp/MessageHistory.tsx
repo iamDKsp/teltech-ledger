@@ -20,6 +20,8 @@ import {
 import { toast } from "sonner";
 import { API } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { confirmClientMessageDialog } from "../finance-ui";
+import { useClientMessagingPolicy } from "../../hooks/use-client-messaging-policy";
 import type { WhatsAppMessage } from "./types";
 import { Badge, Btn, Card, formatPhone, readableDate, WhatsAppText } from "./ui";
 
@@ -98,6 +100,17 @@ export function MessageHistory({
   const [filter, setFilter] = useState<Filter>("all");
   const [openId, setOpenId] = useState<string | null>(null);
   const [retrying, setRetrying] = useState<string | null>(null);
+  const policy = useClientMessagingPolicy();
+
+  const PARTNER_ALERT_KINDS = new Set([
+    "withdrawal_alert",
+    "partner_withdrawal",
+    "payment_alert",
+    "expense_registered",
+    "expense_paid",
+    "income_registered",
+    "test_message",
+  ]);
 
   const counts = useMemo(
     () => Object.fromEntries(filters.map((item) => [item.value, messages.filter((message) => item.match(message.status ?? "queued")).length])) as Record<Filter, number>,
@@ -107,6 +120,20 @@ export function MessageHistory({
 
   const retry = async (message: WhatsAppMessage) => {
     if (!message.id) return;
+    const isClientMessage = !PARTNER_ALERT_KINDS.has(message.kind ?? "");
+    if (isClientMessage && policy.confirmBeforeClientMessage) {
+      const decision = await confirmClientMessageDialog({
+        title: "Reenviar mensagem ao cliente?",
+        message: "Esta mensagem voltará para a fila de envio no WhatsApp do cliente.",
+        recipientName: message.clientName ?? null,
+        recipientPhone: message.recipient ? formatPhone(message.recipient) : null,
+        messageLabel: kindInfo[message.kind ?? ""]?.label ?? "Mensagem WhatsApp",
+        actionProceedsWithoutMessage: false,
+        requireExplicitChoice: true,
+        confirmLabel: "Reenviar agora",
+      });
+      if (!decision.confirmed || !decision.sendClientMessage) return;
+    }
     setRetrying(message.id);
     try {
       await API.post(`/whatsapp/messages/${message.id}/retry`, {});

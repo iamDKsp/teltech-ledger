@@ -35,6 +35,7 @@ export interface WhatsAppSettings {
   clientMessagePushEnabled: boolean;
   paymentAlertsEnabled: boolean;
   receiptEnabled: boolean;
+  confirmBeforeClientMessage: boolean;
   optOutHintEnabled: boolean;
   dailyMessageLimit: number;
   assistantName: string;
@@ -61,6 +62,7 @@ export const emptySettings: WhatsAppSettings = {
   clientMessagePushEnabled: true,
   paymentAlertsEnabled: false,
   receiptEnabled: true,
+  confirmBeforeClientMessage: true,
   optOutHintEnabled: true,
   dailyMessageLimit: 100,
   assistantName: "Nexus",

@@ -33,7 +33,9 @@ import {
 import { toast } from "sonner";
 import { API } from "../lib/api";
 import { useIsMobile } from "../hooks/use-mobile";
-import { confirmDialog } from "../components/finance-ui";
+import { confirmDialog, confirmClientMessageDialog } from "../components/finance-ui";
+import { ClientMessageToggleCard } from "../components/ClientMessageToggleCard";
+import { useClientMessagingPolicy } from "../hooks/use-client-messaging-policy";
 import { ResponsiveSheet } from "../components/mobile/ResponsiveSheet";
 import { ScrollableTabs } from "../components/mobile/ScrollableTabs";
 import { KpiGrid } from "../components/mobile/KpiGrid";
@@ -263,12 +265,21 @@ export function DemoLeadsPage() {
   const [savingCadence, setSavingCadence] = useState<boolean>(false);
 
   // Simulate lead modal
+  const messagingPolicy = useClientMessagingPolicy();
   const [showSimulateModal, setShowSimulateModal] = useState<boolean>(false);
   const [simName, setSimName] = useState<string>("");
   const [simPhone, setSimPhone] = useState<string>("");
   const [simSource, setSimSource] = useState<string>("pdv_lojista");
   const [simNotes, setSimNotes] = useState<string>("");
+  const [simSendClientMessage, setSimSendClientMessage] = useState<boolean | null>(null);
+  const [showSimMsgError, setShowSimMsgError] = useState<boolean>(false);
   const [creatingSim, setCreatingSim] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!showSimulateModal) return;
+    setShowSimMsgError(false);
+    setSimSendClientMessage(messagingPolicy.confirmBeforeClientMessage ? null : true);
+  }, [showSimulateModal, messagingPolicy.confirmBeforeClientMessage]);
 
   // Webhook connection modal
   const [showWebhookModal, setShowWebhookModal] = useState<boolean>(false);
@@ -372,13 +383,29 @@ export function DemoLeadsPage() {
   };
 
   const handleSendNextNow = async (lead: DemoLeadItem) => {
-    const ok = await confirmDialog({
-      title: "Disparar mensagem agora?",
-      message: `Enviar imediatamente a próxima provocação no WhatsApp para ${lead.name} (${formatPhoneBr(lead.phone)})?`,
-      confirmLabel: "Enviar Agora",
-      cancelLabel: "Cancelar",
-    });
-    if (!ok) return;
+    if (messagingPolicy.confirmBeforeClientMessage) {
+      const decision = await confirmClientMessageDialog({
+        title: "Disparar mensagem agora?",
+        message: `Enviar imediatamente a próxima provocação da régua "${lead.sourceLabel}" no WhatsApp?`,
+        recipientName: lead.name,
+        recipientPhone: formatPhoneBr(lead.phone),
+        messageLabel: "Próxima etapa da cadência comercial",
+        actionProceedsWithoutMessage: false,
+        requireExplicitChoice: true,
+        confirmLabel: "Enviar Agora",
+        enableLabel: "Sim, enviar agora",
+        disableLabel: "Não enviar",
+      });
+      if (!decision.confirmed || !decision.sendClientMessage) return;
+    } else {
+      const ok = await confirmDialog({
+        title: "Disparar mensagem agora?",
+        message: `Enviar imediatamente a próxima provocação no WhatsApp para ${lead.name} (${formatPhoneBr(lead.phone)})?`,
+        confirmLabel: "Enviar Agora",
+        cancelLabel: "Cancelar",
+      });
+      if (!ok) return;
+    }
     setBusyLeadId(lead.id);
     try {
       const res = await API.post<{ stepOrder: number; stepTitle: string }>(
@@ -418,6 +445,12 @@ export function DemoLeadsPage() {
   const handleCreateSimulatedLead = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!simName.trim() || !simPhone.trim()) return;
+    if (messagingPolicy.confirmBeforeClientMessage && simSendClientMessage === null) {
+      setShowSimMsgError(true);
+      toast.error("Escolha se deseja iniciar os envios automáticos no WhatsApp para este lead.");
+      return;
+    }
+    const startCadence = simSendClientMessage ?? true;
     setCreatingSim(true);
     try {
       const matchedSrc = sources.find((s) => s.source === simSource);
@@ -427,8 +460,13 @@ export function DemoLeadsPage() {
         name: simName.trim(),
         phone: simPhone.trim(),
         notes: simNotes.trim() || null,
+        sendClientMessage: startCadence,
       });
-      toast.success("Lead adicionado na régua automática! A 1ª mensagem já está agendada.");
+      toast.success(
+        startCadence
+          ? "Lead adicionado na régua automática! A 1ª mensagem já está agendada."
+          : "Lead cadastrado em modo pausado (nenhuma mensagem será enviada automaticamente).",
+      );
       setShowSimulateModal(false);
       setSimName("");
       setSimPhone("");
@@ -1934,6 +1972,21 @@ export function DemoLeadsPage() {
               }}
             />
           </div>
+
+          <ClientMessageToggleCard
+            value={simSendClientMessage}
+            onChange={(next) => {
+              setSimSendClientMessage(next);
+              setShowSimMsgError(false);
+            }}
+            requireExplicitChoice={messagingPolicy.confirmBeforeClientMessage}
+            showValidationError={showSimMsgError}
+            recipientName={simName.trim() || null}
+            recipientPhone={simPhone.trim() || null}
+            messageLabel="Cadência automática de mensagens no WhatsApp"
+            enableLabel="Sim, iniciar envios"
+            disableLabel="Não enviar (pausado)"
+          />
         </div>
       </ResponsiveSheet>
 

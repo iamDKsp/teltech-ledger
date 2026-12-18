@@ -248,6 +248,14 @@ export function BillingRules({ settings, onChange }: { settings: WhatsAppSetting
       >
         <div className="space-y-3">
           <ToggleRow
+            icon={<ShieldCheck size={18} />}
+            title="Sempre perguntar antes de enviar mensagem ao cliente"
+            description="Exibe um controle Enable/Disable em toda ação da interface e exige enviar_mensagem_cliente no MCP antes de disparar WhatsApp ao cliente."
+            help="Quando ativado, baixas, lançamentos pagos, cobranças Pix, reenvios e novos leads sempre questionam se a mensagem deve ou não ser enviada."
+            checked={settings.confirmBeforeClientMessage}
+            onChange={(value) => onChange({ confirmBeforeClientMessage: value })}
+          />
+          <ToggleRow
             title="Confirmar pagamento ao cliente"
             description="Quando um pagamento é confirmado no caixa, o Nexus agradece ao cliente."
             checked={settings.receiptEnabled}

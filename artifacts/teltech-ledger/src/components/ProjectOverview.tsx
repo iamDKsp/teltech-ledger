@@ -70,7 +70,7 @@ export function ProjectOverview() {
       style={{
         display: "flex",
         flexDirection: "column",
-        padding: isMobile ? "14px calc(14px + var(--sar)) 28px calc(14px + var(--sal))" : "24px",
+        padding: isMobile ? "14px calc(14px + var(--sar)) 36px calc(14px + var(--sal))" : "24px",
         color: "#fafafa",
         gap: isMobile ? "16px" : "24px",
         boxSizing: "border-box",
@@ -92,17 +92,32 @@ export function ProjectOverview() {
           borderRadius: "10px",
           padding: isMobile ? "12px" : "16px",
           display: "flex",
-          alignItems: "center",
+          flexDirection: isMobile ? "column" : "row",
+          alignItems: isMobile ? "stretch" : "center",
           gap: isMobile ? "10px" : "16px",
           minWidth: 0,
         }}>
-          <div style={{ padding: isMobile ? "8px" : "12px", backgroundColor: "#2b2b2e", borderRadius: "8px", color: "#a1a1aa", flexShrink: 0, display: "flex" }}>
-            <ListTodo size={isMobile ? 18 : 24} />
-          </div>
-          <div style={{ minWidth: 0 }}>
-            <div style={{ color: "#a1a1aa", fontSize: isMobile ? "12px" : "14px", marginBottom: "2px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Total</div>
-            <div className="tabular-nums" style={{ fontSize: isMobile ? "20px" : "24px", fontWeight: "bold" }}>{stats.totalTasks}</div>
-          </div>
+          {isMobile ? (
+            <>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <div style={{ width: 34, height: 34, backgroundColor: "#2b2b2e", borderRadius: "8px", color: "#a1a1aa", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                  <ListTodo size={18} />
+                </div>
+                <div className="tabular-nums" style={{ fontSize: "22px", fontWeight: "bold" }}>{stats.totalTasks}</div>
+              </div>
+              <div style={{ color: "#a1a1aa", fontSize: "12.5px", fontWeight: 500 }}>Total</div>
+            </>
+          ) : (
+            <>
+              <div style={{ padding: "12px", backgroundColor: "#2b2b2e", borderRadius: "8px", color: "#a1a1aa", flexShrink: 0, display: "flex" }}>
+                <ListTodo size={24} />
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ color: "#a1a1aa", fontSize: "14px", marginBottom: "2px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Total</div>
+                <div className="tabular-nums" style={{ fontSize: "24px", fontWeight: "bold" }}>{stats.totalTasks}</div>
+              </div>
+            </>
+          )}
         </div>
 
         {/* Completed Tasks */}
@@ -112,17 +127,32 @@ export function ProjectOverview() {
           borderRadius: "10px",
           padding: isMobile ? "12px" : "16px",
           display: "flex",
-          alignItems: "center",
+          flexDirection: isMobile ? "column" : "row",
+          alignItems: isMobile ? "stretch" : "center",
           gap: isMobile ? "10px" : "16px",
           minWidth: 0,
         }}>
-          <div style={{ padding: isMobile ? "8px" : "12px", backgroundColor: "rgba(16, 185, 129, 0.1)", borderRadius: "8px", color: "#10B981", flexShrink: 0, display: "flex" }}>
-            <CheckCircle size={isMobile ? 18 : 24} />
-          </div>
-          <div style={{ minWidth: 0 }}>
-            <div style={{ color: "#a1a1aa", fontSize: isMobile ? "12px" : "14px", marginBottom: "2px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Concluídas</div>
-            <div className="tabular-nums" style={{ fontSize: isMobile ? "20px" : "24px", fontWeight: "bold", color: "#10B981" }}>{stats.completedTasks}</div>
-          </div>
+          {isMobile ? (
+            <>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <div style={{ width: 34, height: 34, backgroundColor: "rgba(16, 185, 129, 0.1)", borderRadius: "8px", color: "#10B981", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                  <CheckCircle size={18} />
+                </div>
+                <div className="tabular-nums" style={{ fontSize: "22px", fontWeight: "bold", color: "#10B981" }}>{stats.completedTasks}</div>
+              </div>
+              <div style={{ color: "#a1a1aa", fontSize: "12.5px", fontWeight: 500 }}>Concluídas</div>
+            </>
+          ) : (
+            <>
+              <div style={{ padding: "12px", backgroundColor: "rgba(16, 185, 129, 0.1)", borderRadius: "8px", color: "#10B981", flexShrink: 0, display: "flex" }}>
+                <CheckCircle size={24} />
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ color: "#a1a1aa", fontSize: "14px", marginBottom: "2px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Concluídas</div>
+                <div className="tabular-nums" style={{ fontSize: "24px", fontWeight: "bold", color: "#10B981" }}>{stats.completedTasks}</div>
+              </div>
+            </>
+          )}
         </div>
 
         {/* In Progress Tasks */}
@@ -132,17 +162,32 @@ export function ProjectOverview() {
           borderRadius: "10px",
           padding: isMobile ? "12px" : "16px",
           display: "flex",
-          alignItems: "center",
+          flexDirection: isMobile ? "column" : "row",
+          alignItems: isMobile ? "stretch" : "center",
           gap: isMobile ? "10px" : "16px",
           minWidth: 0,
         }}>
-          <div style={{ padding: isMobile ? "8px" : "12px", backgroundColor: "rgba(59, 130, 246, 0.1)", borderRadius: "8px", color: "#3b82f6", flexShrink: 0, display: "flex" }}>
-            <Clock size={isMobile ? 18 : 24} />
-          </div>
-          <div style={{ minWidth: 0 }}>
-            <div style={{ color: "#a1a1aa", fontSize: isMobile ? "12px" : "14px", marginBottom: "2px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Em Progresso</div>
-            <div className="tabular-nums" style={{ fontSize: isMobile ? "20px" : "24px", fontWeight: "bold", color: "#3b82f6" }}>{Math.max(0, stats.totalTasks - stats.completedTasks)}</div>
-          </div>
+          {isMobile ? (
+            <>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <div style={{ width: 34, height: 34, backgroundColor: "rgba(59, 130, 246, 0.1)", borderRadius: "8px", color: "#3b82f6", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                  <Clock size={18} />
+                </div>
+                <div className="tabular-nums" style={{ fontSize: "22px", fontWeight: "bold", color: "#3b82f6" }}>{Math.max(0, stats.totalTasks - stats.completedTasks)}</div>
+              </div>
+              <div style={{ color: "#a1a1aa", fontSize: "12.5px", fontWeight: 500 }}>Em Progresso</div>
+            </>
+          ) : (
+            <>
+              <div style={{ padding: "12px", backgroundColor: "rgba(59, 130, 246, 0.1)", borderRadius: "8px", color: "#3b82f6", flexShrink: 0, display: "flex" }}>
+                <Clock size={24} />
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ color: "#a1a1aa", fontSize: "14px", marginBottom: "2px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Em Progresso</div>
+                <div className="tabular-nums" style={{ fontSize: "24px", fontWeight: "bold", color: "#3b82f6" }}>{Math.max(0, stats.totalTasks - stats.completedTasks)}</div>
+              </div>
+            </>
+          )}
         </div>
 
         {/* Overdue Tasks */}
@@ -152,17 +197,32 @@ export function ProjectOverview() {
           borderRadius: "10px",
           padding: isMobile ? "12px" : "16px",
           display: "flex",
-          alignItems: "center",
+          flexDirection: isMobile ? "column" : "row",
+          alignItems: isMobile ? "stretch" : "center",
           gap: isMobile ? "10px" : "16px",
           minWidth: 0,
         }}>
-          <div style={{ padding: isMobile ? "8px" : "12px", backgroundColor: stats.overdueTasks > 0 ? "rgba(239, 68, 68, 0.1)" : "#2b2b2e", borderRadius: "8px", color: stats.overdueTasks > 0 ? "#ef4444" : "#a1a1aa", flexShrink: 0, display: "flex" }}>
-            <AlertTriangle size={isMobile ? 18 : 24} />
-          </div>
-          <div style={{ minWidth: 0 }}>
-            <div style={{ color: "#a1a1aa", fontSize: isMobile ? "12px" : "14px", marginBottom: "2px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Atrasadas</div>
-            <div className="tabular-nums" style={{ fontSize: isMobile ? "20px" : "24px", fontWeight: "bold", color: stats.overdueTasks > 0 ? "#ef4444" : "#fafafa" }}>{stats.overdueTasks}</div>
-          </div>
+          {isMobile ? (
+            <>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <div style={{ width: 34, height: 34, backgroundColor: stats.overdueTasks > 0 ? "rgba(239, 68, 68, 0.1)" : "#2b2b2e", borderRadius: "8px", color: stats.overdueTasks > 0 ? "#ef4444" : "#a1a1aa", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                  <AlertTriangle size={18} />
+                </div>
+                <div className="tabular-nums" style={{ fontSize: "22px", fontWeight: "bold", color: stats.overdueTasks > 0 ? "#ef4444" : "#fafafa" }}>{stats.overdueTasks}</div>
+              </div>
+              <div style={{ color: "#a1a1aa", fontSize: "12.5px", fontWeight: 500 }}>Atrasadas</div>
+            </>
+          ) : (
+            <>
+              <div style={{ padding: "12px", backgroundColor: stats.overdueTasks > 0 ? "rgba(239, 68, 68, 0.1)" : "#2b2b2e", borderRadius: "8px", color: stats.overdueTasks > 0 ? "#ef4444" : "#a1a1aa", flexShrink: 0, display: "flex" }}>
+                <AlertTriangle size={24} />
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ color: "#a1a1aa", fontSize: "14px", marginBottom: "2px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Atrasadas</div>
+                <div className="tabular-nums" style={{ fontSize: "24px", fontWeight: "bold", color: stats.overdueTasks > 0 ? "#ef4444" : "#fafafa" }}>{stats.overdueTasks}</div>
+              </div>
+            </>
+          )}
         </div>
 
       </div>

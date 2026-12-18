@@ -47,6 +47,8 @@ const simulateLeadSchema = z.object({
   phone: z.string().trim().min(8).max(40),
   email: z.string().email().max(254).nullable().optional(),
   notes: z.string().max(2000).nullable().optional(),
+  sendClientMessage: z.boolean().optional(),
+  startCadence: z.boolean().optional(),
 }).strict();
 
 const cadenceStepInputSchema = z.object({
@@ -199,11 +201,12 @@ router.post("/simulate", async (req: Request, res: Response) => {
       return;
     }
 
+    const shouldStartCadence = (data.sendClientMessage ?? data.startCadence) !== false;
     const steps = await ensureCadenceStepsForSource(db, workspaceId, data.source, data.sourceLabel);
     const enabledSeq = steps.filter((s) => s.stepKind === "sequence" && s.enabled).sort((a, b) => a.stepOrder - b.stepOrder);
     const firstStep = enabledSeq[0];
     const now = new Date();
-    const nextStepAt = firstStep
+    const nextStepAt = shouldStartCadence && firstStep
       ? computeScheduledSendTime(
           now,
           firstStep.delayMinutes,
@@ -226,7 +229,8 @@ router.post("/simulate", async (req: Request, res: Response) => {
         accessCount: 1,
         firstAccessAt: now,
         lastAccessAt: now,
-        status: firstStep ? "active_cadence" : "completed",
+        status: !shouldStartCadence ? "paused" : firstStep ? "active_cadence" : "completed",
+        pauseReason: !shouldStartCadence ? "Envio automático desativado no cadastro" : null,
         currentStep: 0,
         nextStepOrder: firstStep?.stepOrder ?? null,
         nextStepAt,
@@ -235,7 +239,7 @@ router.post("/simulate", async (req: Request, res: Response) => {
       })
       .returning();
 
-    res.status(201).json({ lead: created });
+    res.status(201).json({ lead: created, cadenceStarted: shouldStartCadence && Boolean(firstStep) });
   } catch (err) {
     logger.error({ err, workspaceId }, "Failed to simulate demo lead");
     res.status(500).json({ error: "Não foi possível cadastrar o lead de teste" });

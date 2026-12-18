@@ -247,6 +247,19 @@ export const MCP_BEST_PRACTICES = [
       "O servidor dedupe automaticamente por (workspace_id, external_id), silencia alertas/recibos de WhatsApp e projeta o impacto exato no saldo de cada conta antes da confirmação.",
     ],
   },
+  {
+    id: "client_message_confirmation",
+    title: "8. Confirmação explícita antes de enviar mensagem ao cliente (Enable/Disable)",
+    badge: "WhatsApp",
+    summary:
+      "Quando perguntar_antes_enviar_cliente=true (padrão global em Configurações → WhatsApp e whatsapp_admin_gerenciar), toda ação que envia WhatsApp ao cliente exige enviar_mensagem_cliente=true ou false.",
+    rules: [
+      "Aplica-se a baixas (lancamento_baixar, whatsapp_conversa_agir, regularizacao_aplicar_lote), lançamentos já liquidados (lancamento_criar), cobranças (cobranca_enviar_whatsapp), envios diretos (whatsapp_enviar_mensagem, whatsapp_enviar_pix) e cadência de leads (lead_demo_agir).",
+      "No dry_run (confirmado=false), o servidor retorna o bloco mensagem_cliente com a prévia do texto e a pergunta ao usuário.",
+      "Ao confirmar (confirmado=true), informe enviar_mensagem_cliente=true para disparar a mensagem ou enviar_mensagem_cliente=false para executar a ação sem enviar mensagem ao cliente (ou cancelar envios diretos).",
+      "Para ligar/desligar globalmente a exigência via MCP, use whatsapp_admin_gerenciar(acao='atualizar_configuracoes', perguntar_antes_enviar_cliente=true|false).",
+    ],
+  },
 ];
 
 export const MCP_ERROR_CODES = [

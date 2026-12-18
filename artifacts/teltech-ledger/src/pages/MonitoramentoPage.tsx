@@ -61,6 +61,8 @@ import { MotionCollapse } from "../components/motion";
 import { ListItemSkeleton, ChatThreadSkeleton } from "../components/skeletons";
 import { useIsMobile } from "../hooks/use-mobile";
 import { ResponsiveSheet } from "../components/mobile/ResponsiveSheet";
+import { confirmClientMessageDialog } from "../components/finance-ui";
+import { useClientMessagingPolicy } from "../hooks/use-client-messaging-policy";
 import {
   checkPushSupport,
   getCurrentPushSubscription,
@@ -967,21 +969,25 @@ function WhatsAppDocumentCard({
         width: "100%",
       }}
     >
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 12,
-          padding: "10px 14px",
-          background: isOutbound ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.35)",
-          borderRadius: 10,
-          border: isPdf
-            ? "1px solid rgba(239, 68, 68, 0.35)"
-            : isOutbound
-            ? "1px solid hsl(265 85% 62% / 0.3)"
-            : "1px solid rgba(255,255,255,0.1)",
-        }}
-      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 10,
+            padding: "10px 12px",
+            background: isOutbound ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.35)",
+            borderRadius: 10,
+            border: isPdf
+              ? "1px solid rgba(239, 68, 68, 0.35)"
+              : isOutbound
+              ? "1px solid hsl(265 85% 62% / 0.3)"
+              : "1px solid rgba(255,255,255,0.1)",
+            minWidth: 0,
+            maxWidth: "100%",
+            boxSizing: "border-box",
+          }}
+        >
         <div
           style={{
             width: 38,
@@ -1011,7 +1017,7 @@ function WhatsAppDocumentCard({
           )}
         </div>
 
-        <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ flex: "1 1 120px", minWidth: 0 }}>
           <div
             style={{
               fontSize: 12,
@@ -1278,8 +1284,11 @@ export function MonitoramentoPage({
       if (vv.height > maxHeight || currentFull > maxHeight) {
         maxHeight = Math.max(currentFull, vv.height);
       }
+      const scale = vv.scale ?? 1;
+      const activeTag = document.activeElement?.tagName?.toLowerCase();
+      const hasFocusedInput = activeTag === "input" || activeTag === "textarea" || (document.activeElement as HTMLElement | null)?.isContentEditable === true;
       const delta = currentFull - vv.height;
-      const keyboardOpen = delta > 120;
+      const keyboardOpen = scale <= 1.02 && hasFocusedInput && delta > 120;
 
       if (keyboardOpen) {
         setMobileViewport({
@@ -1377,6 +1386,8 @@ export function MonitoramentoPage({
     },
     [pushMobileHistory]
   );
+
+  const messagingPolicy = useClientMessagingPolicy();
 
   const handleBackToList = useCallback(() => {
     setShowInvoiceSelector(false);
@@ -1534,8 +1545,37 @@ export function MonitoramentoPage({
     setShowScrollDownBtn(!nearBottom && el.scrollHeight > el.clientHeight + 200);
   }, []);
 
+  // Conversa ativa selecionada
+  const activeConversation = useMemo(() => {
+    return conversations.find((c) => c.id === selectedTarget) || null;
+  }, [conversations, selectedTarget]);
+
   const handleRetryMessage = useCallback(async (messageId: string) => {
     if (retryingMessageId) return;
+    const msgObj = messages.find((m) => m.id === messageId);
+    const partnerAlertKinds = new Set([
+      "withdrawal_alert",
+      "partner_withdrawal",
+      "payment_alert",
+      "expense_registered",
+      "expense_paid",
+      "income_registered",
+      "test_message",
+    ]);
+    const isClientMsg = !activeConversation?.isPartner && !partnerAlertKinds.has(msgObj?.kind ?? "");
+    if (isClientMsg && messagingPolicy.confirmBeforeClientMessage) {
+      const decision = await confirmClientMessageDialog({
+        title: "Reenviar mensagem ao cliente?",
+        message: "A mensagem com falha será recolocada na fila para envio no WhatsApp.",
+        recipientName: activeConversation?.clientName ?? null,
+        recipientPhone: activeConversation?.phone ?? null,
+        messageLabel: "Reenvio de mensagem WhatsApp",
+        actionProceedsWithoutMessage: false,
+        requireExplicitChoice: true,
+        confirmLabel: "Reenviar mensagem",
+      });
+      if (!decision.confirmed || !decision.sendClientMessage) return;
+    }
     setRetryingMessageId(messageId);
     try {
       await API.post(`/whatsapp/messages/${messageId}/retry`, {});
@@ -1548,17 +1588,29 @@ export function MonitoramentoPage({
     } finally {
       setRetryingMessageId(null);
     }
-  }, [retryingMessageId, fetchMessages]);
-
-  // Conversa ativa selecionada
-  const activeConversation = useMemo(() => {
-    return conversations.find((c) => c.id === selectedTarget) || null;
-  }, [conversations, selectedTarget]);
+  }, [retryingMessageId, fetchMessages, messages, activeConversation, messagingPolicy.confirmBeforeClientMessage]);
 
   // Enviar mensagem manual (texto ou anexo de mídia)
   const handleSendMessage = async (textToSend?: string) => {
     const text = (textToSend ?? messageInput).trim();
     if ((!text && !selectedAttachment) || !selectedTarget || isSending) return;
+
+    // Respostas rápidas (1 clique) sempre confirmam antes de disparar ao cliente quando a política global está ativa
+    if (textToSend && !activeConversation?.isPartner && messagingPolicy.confirmBeforeClientMessage) {
+      const decision = await confirmClientMessageDialog({
+        title: "Enviar resposta rápida ao cliente?",
+        message: `Mensagem: "${text}"`,
+        recipientName: activeConversation?.clientName ?? null,
+        recipientPhone: activeConversation?.phone ?? null,
+        messageLabel: "Mensagem rápida no WhatsApp",
+        actionProceedsWithoutMessage: false,
+        requireExplicitChoice: true,
+        confirmLabel: "Enviar mensagem",
+        enableLabel: "Sim, enviar",
+        disableLabel: "Não enviar",
+      });
+      if (!decision.confirmed || !decision.sendClientMessage) return;
+    }
 
     setIsSending(true);
     try {
@@ -1604,6 +1656,26 @@ export function MonitoramentoPage({
   // Disparo imediato de cobrança ou envio direto de Pix pelo Nexus
   const handleTriggerBilling = async (transactionId?: string | null) => {
     if (!selectedTarget || isTriggeringBilling) return;
+    if (messagingPolicy.confirmBeforeClientMessage) {
+      const txObj = transactionId
+        ? allTransactions.find((t) => t.id === transactionId) ?? openTransactions.find((t) => t.id === transactionId)
+        : null;
+      const decision = await confirmClientMessageDialog({
+        title: transactionId ? "Enviar cobrança Pix no WhatsApp?" : "Enviar chave Pix no WhatsApp?",
+        message: txObj
+          ? `Fatura: ${txObj.description}\nValor: ${formatCents(txObj.amount)}`
+          : "A chave Pix e o código Copia e Cola serão enviados nesta conversa.",
+        recipientName: activeConversation?.clientName ?? null,
+        recipientPhone: activeConversation?.phone ?? null,
+        messageLabel: transactionId ? "Cobrança Pix pelo Nexus" : "Envio direto de chave Pix",
+        actionProceedsWithoutMessage: false,
+        requireExplicitChoice: true,
+        confirmLabel: "Enviar Pix agora",
+        enableLabel: "Sim, enviar mensagem",
+        disableLabel: "Não enviar",
+      });
+      if (!decision.confirmed || !decision.sendClientMessage) return;
+    }
     setIsTriggeringBilling(true);
     try {
       const res = await API.post(`/whatsapp/monitoring/conversations/${selectedTarget}/send-pix`, {
@@ -1626,14 +1698,46 @@ export function MonitoramentoPage({
   // Baixa manual e quitação da fatura diretamente pelo Chat/Drawer
   const handleMarkPaid = async (transactionId: string) => {
     if (!selectedTarget || isMarkingPaid) return;
+    const txObj = allTransactions.find((t) => t.id === transactionId) ?? openTransactions.find((t) => t.id === transactionId);
+    const clientDisabledReason = !messagingPolicy.receiptEnabled
+      ? "Confirmações de pagamento estão desativadas em Configurações → WhatsApp."
+      : selectedClient && selectedClient.status && selectedClient.status !== "active"
+        ? "Cliente inativo — nenhuma mensagem será enviada."
+        : activeConversation && !activeConversation.optIn
+          ? "Cliente sem autorização (opt-in) de WhatsApp cadastrada."
+          : null;
+
+    const decision = await confirmClientMessageDialog({
+      title: "Confirmar Baixa da Fatura",
+      message: txObj
+        ? `Dar baixa na fatura "${txObj.description}" no valor de ${formatCents(txObj.amount)}?`
+        : "Confirmar a quitação desta fatura e atualizar o saldo bancário?",
+      recipientName: activeConversation?.clientName ?? null,
+      recipientPhone: activeConversation?.phone ?? null,
+      messageLabel: "Recibo de confirmação de pagamento no WhatsApp",
+      actionProceedsWithoutMessage: true,
+      requireExplicitChoice: messagingPolicy.confirmBeforeClientMessage,
+      defaultSend: messagingPolicy.receiptEnabled,
+      disabledReason: clientDisabledReason,
+      confirmLabel: "Confirmar Baixa",
+      enableLabel: "Sim, enviar recibo",
+      disableLabel: "Não enviar mensagem",
+    });
+    if (!decision.confirmed) return;
+
     setIsMarkingPaid(transactionId);
     try {
       const res = await API.post(`/whatsapp/monitoring/conversations/${selectedTarget}/mark-paid`, {
         transactionId,
-        sendReceipt: true,
+        sendReceipt: decision.sendClientMessage,
+        sendClientMessage: decision.sendClientMessage,
       });
       if (res?.ok) {
-        toast.success("Fatura liquidada! Recibo de quitação disparado via WhatsApp.");
+        toast.success(
+          decision.sendClientMessage && res?.clientMessageQueued
+            ? "Fatura liquidada! Recibo de quitação enviado via WhatsApp."
+            : "Fatura liquidada sem enviar mensagem ao cliente.",
+        );
         await fetchMessages(selectedTarget, true);
         await fetchConversations(false);
         await fetchStats();
@@ -2119,24 +2223,26 @@ export function MonitoramentoPage({
             <div
               style={{
                 paddingTop: pushStatus?.isIOS && !pushStatus?.isStandalone ? 10 : "calc(env(safe-area-inset-top, 0px) + 10px)",
-                paddingLeft: 14,
-                paddingRight: 14,
+                paddingLeft: "calc(12px + var(--sal))",
+                paddingRight: "calc(12px + var(--sar))",
                 paddingBottom: 10,
                 background: "linear-gradient(180deg, #16161c 0%, #121217 100%)",
                 display: "flex",
                 flexDirection: "column",
                 gap: 10,
+                width: "100%",
+                boxSizing: "border-box",
               }}
             >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, minWidth: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
                   {onOpenMobileMenu && (
                     <button
                       onClick={onOpenMobileMenu}
                       title="Abrir menu"
                       style={{
-                        width: 38,
-                        height: 38,
+                        width: 40,
+                        height: 40,
                         borderRadius: 11,
                         background: "rgba(255,255,255,0.05)",
                         border: "1px solid rgba(255,255,255,0.09)",
@@ -2153,20 +2259,23 @@ export function MonitoramentoPage({
                   )}
 
                   {/* Clean 2-row title + status stack so NEXUS and Online NEVER collide on narrow screens */}
-                  <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0, flex: 1 }}>
                     <span
                       style={{
-                        fontSize: 18,
+                        fontSize: 17,
                         fontWeight: 800,
                         letterSpacing: "-0.03em",
                         color: "#fafafa",
                         lineHeight: 1.1,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
                       }}
                     >
                       Conversas
                     </span>
 
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "nowrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap", minWidth: 0 }}>
                       <span
                         style={{
                           fontSize: 9.5,
@@ -2241,7 +2350,7 @@ export function MonitoramentoPage({
                 </div>
 
                 {/* Right Action Icons (WhatsApp Mobile top-right bar) */}
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                   <button
                     type="button"
                     aria-label="Resumo e Indicadores"
@@ -2327,10 +2436,11 @@ export function MonitoramentoPage({
                     <div
                       style={{
                         display: "grid",
-                        gridTemplateColumns: "1fr 1fr",
+                        gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
                         gap: 8,
                         paddingTop: 4,
                         paddingBottom: 6,
+                        width: "100%",
                       }}
                     >
                       <div
@@ -2339,6 +2449,7 @@ export function MonitoramentoPage({
                           background: "#1c1c24",
                           border: "1px solid #2b2b36",
                           borderRadius: 12,
+                          minWidth: 0,
                         }}
                       >
                         <div style={{ fontSize: 10, color: "#8a8a93", fontWeight: 700, textTransform: "uppercase" }}>
@@ -2384,6 +2495,9 @@ export function MonitoramentoPage({
                           display: "flex",
                           alignItems: "center",
                           justifyContent: "space-between",
+                          flexWrap: "wrap",
+                          gap: 8,
+                          minWidth: 0,
                           cursor: "pointer",
                         }}
                       >
@@ -2434,12 +2548,14 @@ export function MonitoramentoPage({
           {/* Search & Filter Bar (WhatsApp Mobile Pill Style on Mobile) */}
           <div
             style={{
-              padding: isMobile ? "4px 14px 10px" : "14px 16px",
+              padding: isMobile ? "4px calc(12px + var(--sar)) 10px calc(12px + var(--sal))" : "14px 16px",
               background: isMobile ? "#141419" : undefined,
               borderBottom: "1px solid #222228",
               display: "flex",
               flexDirection: "column",
               gap: 10,
+              width: "100%",
+              boxSizing: "border-box",
             }}
           >
             <div
@@ -2524,7 +2640,7 @@ export function MonitoramentoPage({
                     style={{
                       position: "relative",
                       padding: isMobile ? "8px 13px" : "5px 11px",
-                      minHeight: isMobile ? 36 : undefined,
+                      minHeight: isMobile ? 40 : undefined,
                       borderRadius: 18,
                       fontSize: isMobile ? 12 : 11,
                       fontWeight: active ? 700 : 500,
@@ -2564,7 +2680,7 @@ export function MonitoramentoPage({
           </div>
 
           {/* Conversations List Scroll Area */}
-          <div className="ios-scroll-y" style={{ flex: 1, minHeight: 0, paddingBottom: isMobile ? 20 : 0 }}>
+          <div className="ios-scroll-y" style={{ flex: 1, minHeight: 0, paddingBottom: isMobile ? 36 : 0 }}>
             {isLoadingConversations ? (
               <div style={{ padding: 12 }}>
                 <ListItemSkeleton rows={7} withAvatar compact />
@@ -2957,8 +3073,9 @@ export function MonitoramentoPage({
                   right: 0,
                   top: mobileViewport?.keyboardOpen ? `${mobileViewport.offsetTop}px` : 0,
                   bottom: mobileViewport?.keyboardOpen ? undefined : 0,
-                  height: mobileViewport?.keyboardOpen ? `${mobileViewport.height}px` : "100%",
+                  height: mobileViewport?.keyboardOpen ? `${mobileViewport.height}px` : undefined,
                   width: "100%",
+                  maxWidth: "100vw",
                   background: "#0d0d11",
                   zIndex: 10000,
                   overflow: "hidden",
@@ -3027,10 +3144,10 @@ export function MonitoramentoPage({
                         display: "flex",
                         alignItems: "center",
                         justifyContent: "center",
-                        width: 40,
-                        height: 40,
-                        marginLeft: -6,
-                        borderRadius: 20,
+                        width: 44,
+                        height: 44,
+                        marginLeft: -8,
+                        borderRadius: 22,
                         flexShrink: 0,
                       }}
                     >
@@ -3184,17 +3301,19 @@ export function MonitoramentoPage({
                         disabled={isTriggeringBilling}
                         title="Selecione qual fatura disparar para o cliente"
                         style={{
-                          display: "flex",
+                          display: "inline-flex",
                           alignItems: "center",
                           gap: 4,
-                          padding: isMobile ? "8px 12px" : "8px 12px",
-                          minHeight: isMobile ? 38 : undefined,
+                          padding: isMobile ? "6px 10px" : "8px 12px",
+                          minHeight: isMobile ? 40 : undefined,
                           borderRadius: isMobile ? 19 : 8,
                           background: "linear-gradient(135deg, hsl(265 85% 62%), hsl(265 85% 52%))",
                           border: "none",
                           color: "#fff",
-                          fontSize: isMobile ? 12 : 12,
+                          fontSize: isMobile ? 11.5 : 12,
                           fontWeight: 700,
+                          whiteSpace: "nowrap",
+                          flexShrink: 0,
                           cursor: isTriggeringBilling ? "not-allowed" : "pointer",
                           boxShadow: "0 0 14px hsl(265 85% 62% / 0.35)",
                         }}
@@ -3913,18 +4032,21 @@ export function MonitoramentoPage({
 
                 {isMobile ? (
                   /* ─── WhatsApp Mobile Pill Input Row + Circular Floating Send Button ─── */
-                  <div style={{ display: "flex", alignItems: "flex-end", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "flex-end", gap: 8, width: "100%", maxWidth: "100%", minWidth: 0 }}>
                     <div
                       style={{
                         flex: 1,
+                        minWidth: 0,
+                        maxWidth: "100%",
                         display: "flex",
                         alignItems: "flex-end",
-                        gap: 6,
+                        gap: 4,
                         background: "#1e1e26",
                         border: "1px solid #2e2e3c",
                         borderRadius: 24,
-                        padding: "6px 10px",
+                        padding: "5px 6px",
                         minHeight: 44,
+                        boxSizing: "border-box",
                       }}
                     >
                       <button
@@ -3968,6 +4090,8 @@ export function MonitoramentoPage({
                         }}
                         style={{
                           flex: 1,
+                          minWidth: 0,
+                          width: "100%",
                           background: "transparent",
                           border: "none",
                           outline: "none",
@@ -3976,8 +4100,9 @@ export function MonitoramentoPage({
                           resize: "none",
                           lineHeight: 1.35,
                           maxHeight: 100,
-                          padding: "4px 2px",
+                          padding: "6px 2px",
                           margin: 0,
+                          boxSizing: "border-box",
                         }}
                       />
 
@@ -4152,6 +4277,9 @@ export function MonitoramentoPage({
                   borderTopLeftRadius: 20,
                   borderTopRightRadius: 20,
                   padding: "16px 16px calc(env(safe-area-inset-bottom, 0px) + 20px)",
+                  width: "100%",
+                  maxWidth: "100vw",
+                  boxSizing: "border-box",
                   maxHeight: "75dvh",
                   display: "flex",
                   flexDirection: "column",
@@ -4170,7 +4298,7 @@ export function MonitoramentoPage({
                     type="button"
                     aria-label="Fechar seletor de faturas"
                     onClick={() => setShowInvoiceSelector(false)}
-                    style={{ background: "rgba(255,255,255,0.06)", border: "none", borderRadius: 8, color: "#a1a1aa", width: 40, height: 40, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer", flexShrink: 0 }}
+                    style={{ background: "rgba(255,255,255,0.06)", border: "none", borderRadius: 8, color: "#a1a1aa", width: 44, height: 44, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer", flexShrink: 0 }}
                   >
                     <X size={20} />
                   </button>
@@ -4234,13 +4362,16 @@ export function MonitoramentoPage({
                 isMobile
                   ? {
                       position: "fixed",
-                      inset: 0,
+                      top: 0,
+                      right: 0,
+                      bottom: 0,
+                      left: 0,
                       zIndex: 10020,
                       background: "#111116",
                       display: "flex",
                       flexDirection: "column",
-                      height: "100dvh",
-                      width: "100vw",
+                      width: "100%",
+                      maxWidth: "100vw",
                       overflow: "hidden",
                       willChange: "transform, opacity",
                     }
@@ -4498,13 +4629,14 @@ export function MonitoramentoPage({
                         </div>
                       </div>
 
-                      <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid #272734", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid #272734", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                         <span style={{ fontSize: 12, color: "#9ca3af" }}>Consentimento WhatsApp (Opt-in)</span>
                         <button
                           onClick={handleToggleOptIn}
                           disabled={isTogglingOptIn}
                           style={{
-                            padding: "4px 10px",
+                            minHeight: isMobile ? 38 : undefined,
+                            padding: isMobile ? "6px 12px" : "4px 10px",
                             borderRadius: 8,
                             background: activeConversation?.optIn ? "hsl(152 65% 45% / 0.2)" : "#2a2a36",
                             border: activeConversation?.optIn ? "1px solid hsl(152 65% 45% / 0.4)" : "1px solid #3a3a48",
@@ -4515,6 +4647,8 @@ export function MonitoramentoPage({
                             display: "inline-flex",
                             alignItems: "center",
                             gap: 4,
+                            whiteSpace: "nowrap",
+                            flexShrink: 0,
                           }}
                         >
                           {activeConversation?.optIn && <Check size={12} />}
@@ -4524,16 +4658,16 @@ export function MonitoramentoPage({
                     </div>
 
                     {/* Financial Summary */}
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                      <div style={{ padding: 12, background: "#1c1c24", borderRadius: 10, border: "1px solid #2b2b38" }}>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8 }}>
+                      <div style={{ padding: 12, background: "#1c1c24", borderRadius: 10, border: "1px solid #2b2b38", minWidth: 0 }}>
                         <div style={{ fontSize: 10, color: "#888", textTransform: "uppercase", fontWeight: 700 }}>Total Aberto</div>
-                        <div style={{ fontSize: 15, fontWeight: 700, color: "#c4a3ff", marginTop: 2 }}>
+                        <div className="tabular-nums" style={{ fontSize: 15, fontWeight: 700, color: "#c4a3ff", marginTop: 2, whiteSpace: "nowrap" }}>
                           {formatCents(allTransactions.filter((t) => t.status === "pending").reduce((a, b) => a + b.amount, 0))}
                         </div>
                       </div>
-                      <div style={{ padding: 12, background: "#1c1c24", borderRadius: 10, border: "1px solid #2b2b38" }}>
+                      <div style={{ padding: 12, background: "#1c1c24", borderRadius: 10, border: "1px solid #2b2b38", minWidth: 0 }}>
                         <div style={{ fontSize: 10, color: "#888", textTransform: "uppercase", fontWeight: 700 }}>Em Atraso</div>
-                        <div style={{ fontSize: 15, fontWeight: 700, color: "hsl(0 70% 65%)", marginTop: 2 }}>
+                        <div className="tabular-nums" style={{ fontSize: 15, fontWeight: 700, color: "hsl(0 70% 65%)", marginTop: 2, whiteSpace: "nowrap" }}>
                           {formatCents(allTransactions.filter((t) => t.status === "pending" && new Date(t.dueDate) < new Date()).reduce((a, b) => a + b.amount, 0))}
                         </div>
                       </div>

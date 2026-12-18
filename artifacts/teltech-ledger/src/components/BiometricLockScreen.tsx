@@ -59,7 +59,6 @@ export function BiometricLockScreen({
       style={{
         position: "fixed",
         inset: 0,
-        height: "100dvh",
         zIndex: "var(--z-lock)" as any,
         background: "radial-gradient(circle at 50% 20%, #1e1533 0%, #0d0d0f 70%)",
         display: "flex",

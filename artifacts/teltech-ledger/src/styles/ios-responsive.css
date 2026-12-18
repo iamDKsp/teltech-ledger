@@ -31,9 +31,9 @@
   --z-lock: 20000;
 }
 
-/* ── Prevenção REAL de auto-zoom no Safari iOS (retrato <=768px E paisagem touch) ── */
-@media (max-width: 768px), (pointer: coarse) {
-  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+/* ── Prevenção REAL de auto-zoom no Safari iOS (mobile < 768px) ───────────── */
+@media (max-width: 767px) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not(.allow-large-input),
   select,
   textarea {
     font-size: 16px !important;
@@ -64,13 +64,16 @@ label {
   opacity: 0.88;
 }
 
-/* ── Área clicável mínima Apple HIG (44x44px) no mobile/touch ────────────── */
-@media (max-width: 768px), (pointer: coarse) {
+/* ── Área clicável mínima Apple HIG (44x44px) no mobile ──────────────────── */
+@media (max-width: 767px) {
   .ios-touch-target {
     min-width: var(--ios-touch-min);
     min-height: var(--ios-touch-min);
   }
   .ios-touch-h {
+    min-height: var(--ios-touch-min);
+  }
+  .rs-footer button {
     min-height: var(--ios-touch-min);
   }
 }
@@ -85,15 +88,19 @@ label {
   flex: 1 1 0%;
   min-height: 0;
   min-width: 0;
+  width: 100%;
+  max-width: 100%;
   overflow-y: auto;
-  overflow-x: clip;
+  overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
 }
 
-/* Filhos diretos de coluna rolável não encolhem via Flexbox §4.5 */
+/* Filhos diretos de coluna rolável não encolhem via Flexbox §4.5 e nunca vazam horizontalmente */
 .ios-scroll-y > * {
   flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
 }
 
 /* ── Trilha horizontal fluida com snap e sem scrollbar visível ────────────── */
@@ -151,18 +158,18 @@ label {
 .ios-page-pad {
   padding: 24px 28px;
 }
-@media (max-width: 768px) {
+@media (max-width: 767px) {
   .ios-page-pad {
-    padding: 14px calc(14px + var(--sar)) 24px calc(14px + var(--sal));
+    padding: 14px calc(14px + var(--sar)) 32px calc(14px + var(--sal));
   }
 }
 
-/* ── Suporte a Bottom Sheet (vaul) com estética Teltech Dark ──────────────── */
-[vaul-drawer] {
+/* ── Suporte a Bottom Sheet (vaul v1) com estética Teltech Dark ──────────── */
+[data-vaul-drawer] {
   touch-action: none;
   will-change: transform;
 }
-[vaul-drawer-overlay] {
+[data-vaul-overlay] {
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
 }
@@ -171,7 +178,7 @@ label {
 [data-sonner-toaster] {
   z-index: var(--z-toast) !important;
 }
-@media (max-width: 768px), (pointer: coarse) {
+@media (max-width: 767px) {
   [data-sonner-toaster][data-y-position="top"] {
     top: calc(var(--sat) + 12px) !important;
   }

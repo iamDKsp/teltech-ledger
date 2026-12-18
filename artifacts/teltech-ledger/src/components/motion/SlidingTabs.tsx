@@ -187,12 +187,12 @@ export function TabTransition({ activeKey, children, className, style }: TabTran
     <AnimatePresence mode="wait" initial={false}>
       <motion.div
         key={activeKey}
-        initial={{ opacity: 0, y: 5 }}
-        animate={{ opacity: 1, y: 0 }}
-        exit={{ opacity: 0, y: -3, pointerEvents: "none" as const }}
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
+        exit={{ opacity: 0, pointerEvents: "none" as const }}
         transition={{ duration: 0.16, ease: MOTION_EASE.iosSheet }}
         className={className}
-        style={{ willChange: "transform, opacity", ...style }}
+        style={{ minWidth: 0, maxWidth: "100%", ...style }}
       >
         {children}
       </motion.div>

@@ -43,7 +43,7 @@ function AppInner() {
           initial={{ opacity: 1 }}
           exit={{ opacity: 0, scale: 1.015 }}
           transition={{ duration: 0.24, ease: MOTION_EASE.iosSheet }}
-          style={{ position: "fixed", inset: 0, width: "100%", height: "100dvh", background: "#0d0d0d", zIndex: "var(--z-lock)" as any }}
+          style={{ position: "fixed", inset: 0, width: "100%", background: "#0d0d0d", zIndex: "var(--z-lock)" as any }}
         >
           <Loader isReady={!isLoading} onFinish={() => setLoaderFinished(true)} />
         </motion.div>
@@ -54,7 +54,7 @@ function AppInner() {
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.22, ease: MOTION_EASE.iosSheet }}
-          style={{ width: "100%", height: "100dvh", minHeight: "100dvh", overflow: "hidden" }}
+          style={{ width: "100%", height: "100%", minHeight: "100%", overflow: "hidden" }}
         >
           <LoginPage onFaceIdSuccess={() => setIsBiometricLocked(false)} />
         </motion.div>
@@ -65,7 +65,7 @@ function AppInner() {
           animate={{ opacity: 1 }}
           exit={{ opacity: 0, scale: 0.985 }}
           transition={{ duration: 0.22, ease: MOTION_EASE.iosSheet }}
-          style={{ position: "fixed", inset: 0, width: "100%", height: "100dvh", zIndex: "var(--z-lock)" as any }}
+          style={{ position: "fixed", inset: 0, width: "100%", zIndex: "var(--z-lock)" as any }}
         >
           <BiometricLockScreen
             userName={user?.name}

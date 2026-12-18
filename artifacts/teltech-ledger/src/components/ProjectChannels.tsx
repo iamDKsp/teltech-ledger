@@ -170,7 +170,7 @@ export function ProjectChannels({ projectId }: { projectId: string }) {
 
       <div style={{
         flexShrink: 0,
-        padding: isMobile ? "10px calc(12px + var(--sar)) calc(10px + var(--sab)) calc(12px + var(--sal))" : 20,
+        padding: isMobile ? "10px calc(12px + var(--sar)) 10px calc(12px + var(--sal))" : 20,
         borderTop: "1px solid #242424",
         background: "#111111",
       }}>
@@ -218,6 +218,7 @@ export function ProjectChannels({ projectId }: { projectId: string }) {
             }}
           />
           <MotionButton
+            onPointerDown={(e) => { if (isMobile) e.preventDefault(); }}
             onClick={handleSend}
             disabled={!body.trim()}
             status={sending ? "loading" : "idle"}
@@ -227,8 +228,8 @@ export function ProjectChannels({ projectId }: { projectId: string }) {
               background: body.trim() ? "#7C5AC2" : "#313136",
               border: "none",
               borderRadius: "50%",
-              width: isMobile ? 42 : 36,
-              height: isMobile ? 42 : 36,
+              width: isMobile ? 44 : 36,
+              height: isMobile ? 44 : 36,
               flexShrink: 0,
               cursor: body.trim() ? "pointer" : "not-allowed",
               color: body.trim() ? "#fff" : "#a1a1aa",

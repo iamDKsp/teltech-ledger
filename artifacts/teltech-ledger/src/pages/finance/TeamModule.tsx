@@ -389,8 +389,8 @@ export function TeamModule({
         isLoading={loading && performance.length === 0}
         skeleton={
           <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            <KpiCardSkeleton count={4} />
-            <TableRowSkeleton rows={4} columns={5} withAvatar />
+            <KpiCardSkeleton count={4} isMobile={isMobile} />
+            <TableRowSkeleton rows={4} columns={5} withAvatar isMobile={isMobile} />
           </div>
         }
       >
@@ -403,16 +403,16 @@ export function TeamModule({
           <p style={{ margin: 0, fontSize: 13, color: "#a1a1aa", maxWidth: 540 }}>
             Você ainda não cadastrou colaboradores. Podemos iniciar com o modelo padrão da Teltech: 1 Pós-Venda (salário mínimo), Vendedores/Closers e Hunters (1ª parcela + carreira de bônus por 4 clientes) e Personnalité (25%).
           </p>
-          <div style={{ display: "flex", gap: 10, marginTop: 6 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 10, marginTop: 6, width: "100%" }}>
             <button
               onClick={handleSeedDefaultTeam}
-              style={{ display: "inline-flex", alignItems: "center", gap: 8, padding: "10px 18px", borderRadius: 9, background: "#8B5CF6", border: "none", color: "#fff", fontSize: 13, fontWeight: 700, cursor: "pointer" }}
+              style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 8, minHeight: isMobile ? 44 : undefined, padding: "10px 18px", borderRadius: 9, background: "#8B5CF6", border: "none", color: "#fff", fontSize: 13, fontWeight: 700, cursor: "pointer" }}
             >
               <Zap size={14} /> Criar Equipe Padrão Teltech
             </button>
             <button
               onClick={() => { setEditingMember(null); setMemberModalOpen(true); }}
-              style={{ padding: "10px 18px", borderRadius: 9, background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.12)", color: "#fff", fontSize: 13, fontWeight: 600, cursor: "pointer" }}
+              style={{ minHeight: isMobile ? 44 : undefined, padding: "10px 18px", borderRadius: 9, background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.12)", color: "#fff", fontSize: 13, fontWeight: 600, cursor: "pointer" }}
             >
               Cadastrar Manualmente
             </button>
@@ -469,7 +469,7 @@ export function TeamModule({
             />
 
             {/* Cabeçalho */}
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
               <span style={{ fontSize: 11, fontWeight: 700, color: "#a1a1aa", textTransform: "uppercase", letterSpacing: "0.4px" }}>
                 Provisão Máxima vs. Caixa
               </span>
@@ -500,19 +500,19 @@ export function TeamModule({
               </span>
             </div>
 
-            {/* Comparativo lado a lado: Provisão Máxima vs Caixa Atual */}
-            <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr) minmax(0,1fr)", gap: 10, alignItems: "flex-end" }}>
-              <div style={{ minWidth: 0 }}>
+            {/* Comparativo lado a lado (Desktop) / empilhado limpo (Mobile) */}
+            <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "minmax(0,1fr) minmax(0,1fr)", gap: isMobile ? 8 : 10, alignItems: "flex-end" }}>
+              <div style={{ minWidth: 0, display: isMobile ? "flex" : "block", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
                 <div style={{ fontSize: 10, fontWeight: 600, color: "#a1a1aa", textTransform: "uppercase" }}>
                   Provisão Máxima
                 </div>
-                <div className="tabular-nums" style={{ fontSize: isMobile ? 17 : 20, fontWeight: 800, color: "#FBBF24", lineHeight: 1.2, marginTop: 2 }}>
+                <div className="tabular-nums" style={{ fontSize: isMobile ? 16 : 20, fontWeight: 800, color: "#FBBF24", lineHeight: 1.2, marginTop: isMobile ? 0 : 2, whiteSpace: "nowrap" }}>
                   {brl(summary.totalMaxProjectedPayroll)}
                 </div>
               </div>
 
-              <div style={{ borderLeft: "1px solid rgba(255,255,255,0.08)", paddingLeft: 10, minWidth: 0 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+              <div style={{ borderLeft: isMobile ? "none" : "1px solid rgba(255,255,255,0.08)", borderTop: isMobile ? "1px solid rgba(255,255,255,0.08)" : "none", paddingLeft: isMobile ? 0 : 10, paddingTop: isMobile ? 8 : 0, minWidth: 0, display: isMobile ? "flex" : "block", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                   <span style={{ fontSize: 10, fontWeight: 600, color: "#a1a1aa", textTransform: "uppercase" }}>
                     Caixa Atual
                   </span>
@@ -531,6 +531,7 @@ export function TeamModule({
                         fontSize: isMobile ? 10.5 : 9,
                         fontWeight: 700,
                         cursor: "pointer",
+                        whiteSpace: "nowrap",
                       }}
                       title="Ver contas bancárias"
                     >
@@ -538,7 +539,7 @@ export function TeamModule({
                     </button>
                   )}
                 </div>
-                <div className="tabular-nums" style={{ fontSize: isMobile ? 17 : 20, fontWeight: 800, color: isCashHealthy ? "#10B981" : "#EF4444", lineHeight: 1.2, marginTop: 2 }}>
+                <div className="tabular-nums" style={{ fontSize: isMobile ? 16 : 20, fontWeight: 800, color: isCashHealthy ? "#10B981" : "#EF4444", lineHeight: 1.2, marginTop: isMobile ? 0 : 2, whiteSpace: "nowrap" }}>
                   {brl(effectiveCash)}
                 </div>
               </div>
@@ -694,7 +695,7 @@ export function TeamModule({
               >
                 {/* Linha Superior: Perfil + Nível + Status da Meta */}
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 12 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0, flex: "1 1 200px" }}>
                     {/* Avatar com Gradiente */}
                     <div
                       style={{
@@ -709,12 +710,13 @@ export function TeamModule({
                         fontWeight: 800,
                         color: "#fff",
                         border: "2px solid rgba(255,255,255,0.1)",
+                        flexShrink: 0,
                       }}
                     >
                       {m.name.slice(0, 2).toUpperCase()}
                     </div>
 
-                    <div>
+                    <div style={{ minWidth: 0, flex: 1 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         <h4 style={{ margin: 0, fontSize: 16, fontWeight: 800, color: "#fff" }}>
                           {m.name}
@@ -1236,10 +1238,10 @@ export function TeamModule({
               Comparativo consolidado entre o saldo disponível nas contas ativas e o teto máximo de custos da equipe se todos baterem suas metas.
             </p>
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-              <div style={{ background: "rgba(245,158,11,0.08)", border: "1px solid rgba(245,158,11,0.25)", borderRadius: 10, padding: "12px 14px" }}>
+            <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "repeat(2, minmax(0, 1fr))", gap: 10 }}>
+              <div style={{ background: "rgba(245,158,11,0.08)", border: "1px solid rgba(245,158,11,0.25)", borderRadius: 10, padding: "12px 14px", minWidth: 0 }}>
                 <span style={{ fontSize: 11, fontWeight: 700, color: "#F59E0B", textTransform: "uppercase" }}>Teto da Folha</span>
-                <div style={{ fontSize: 18, fontWeight: 800, color: "#FBBF24", marginTop: 4 }}>
+                <div className="tabular-nums" style={{ fontSize: 18, fontWeight: 800, color: "#FBBF24", marginTop: 4, whiteSpace: "nowrap" }}>
                   {brl(summary?.totalMaxProjectedPayroll)}
                 </div>
                 <span style={{ fontSize: 10, color: "#a1a1aa", marginTop: 2, display: "block" }}>
@@ -1247,9 +1249,9 @@ export function TeamModule({
                 </span>
               </div>
 
-              <div style={{ background: isCashHealthy ? "rgba(16,185,129,0.08)" : "rgba(239,68,68,0.08)", border: `1px solid ${isCashHealthy ? "rgba(16,185,129,0.25)" : "rgba(239,68,68,0.25)"}`, borderRadius: 10, padding: "12px 14px" }}>
+              <div style={{ background: isCashHealthy ? "rgba(16,185,129,0.08)" : "rgba(239,68,68,0.08)", border: `1px solid ${isCashHealthy ? "rgba(16,185,129,0.25)" : "rgba(239,68,68,0.25)"}`, borderRadius: 10, padding: "12px 14px", minWidth: 0 }}>
                 <span style={{ fontSize: 11, fontWeight: 700, color: isCashHealthy ? "#10B981" : "#EF4444", textTransform: "uppercase" }}>Caixa Consolidado</span>
-                <div style={{ fontSize: 18, fontWeight: 800, color: isCashHealthy ? "#10B981" : "#EF4444", marginTop: 4 }}>
+                <div className="tabular-nums" style={{ fontSize: 18, fontWeight: 800, color: isCashHealthy ? "#10B981" : "#EF4444", marginTop: 4, whiteSpace: "nowrap" }}>
                   {brl(effectiveCash)}
                 </div>
                 <span style={{ fontSize: 10, color: "#a1a1aa", marginTop: 2, display: "block" }}>
@@ -1275,25 +1277,28 @@ export function TeamModule({
                         display: "flex",
                         justifyContent: "space-between",
                         alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 8,
                       }}
                     >
-                      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: "1 1 160px" }}>
                         <div
                           style={{
                             width: 10,
                             height: 10,
                             borderRadius: "50%",
                             background: acc.color || "#7C5AC2",
+                            flexShrink: 0,
                           }}
                         />
-                        <div>
+                        <div style={{ minWidth: 0 }}>
                           <strong style={{ fontSize: 13, color: "#fff" }}>{acc.name}</strong>
                           <span style={{ fontSize: 10, color: "#71717a", marginLeft: 6, textTransform: "uppercase" }}>
                             {acc.type === "checking" ? "Conta Corrente" : acc.type === "investment" ? "Investimento" : acc.type === "cash" ? "Caixa Físico" : acc.type}
                           </span>
                         </div>
                       </div>
-                      <span style={{ fontSize: 13, fontWeight: 700, color: acc.currentBalance >= 0 ? "#fff" : "#EF4444" }}>
+                      <span className="tabular-nums" style={{ fontSize: 13, fontWeight: 700, color: acc.currentBalance >= 0 ? "#fff" : "#EF4444", whiteSpace: "nowrap", flexShrink: 0 }}>
                         {brl(acc.currentBalance)}
                       </span>
                     </div>

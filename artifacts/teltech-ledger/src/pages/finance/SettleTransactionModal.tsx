@@ -1,9 +1,11 @@
-import { useState, useRef } from "react";
+import { useState, useRef, useEffect } from "react";
 import { CheckCircle2, RotateCcw, Upload, FileText, AlertTriangle, ExternalLink, X } from "lucide-react";
 import { toast } from "sonner";
 import { API } from "../../lib/api";
 import { Drawer, Select, DateInput, drawerBtn } from "../../components/finance-ui";
 import { useViewport } from "../../hooks/use-mobile";
+import { ClientMessageToggleCard } from "../../components/ClientMessageToggleCard";
+import { useClientMessagingPolicy } from "../../hooks/use-client-messaging-policy";
 
 export interface SettleableTransaction {
   id: string;
@@ -17,9 +19,18 @@ export interface SettleableTransaction {
   accountName?: string;
   paymentMethod?: string;
   receiptUrl?: string;
+  clientId?: string | null;
   clientName?: string;
   supplierName?: string | null;
   originalAmount?: number | null;
+}
+
+export interface SettleClientInfo {
+  id?: string;
+  name?: string | null;
+  phone?: string | null;
+  status?: string | null;
+  whatsappOptIn?: boolean | null;
 }
 
 export interface SettleAccountOption {
@@ -57,15 +68,18 @@ export const PAYMENT_METHOD_OPTIONS = [
 export function SettleTransactionModal({
   tx,
   accounts,
+  clientInfo,
   onClose,
   onSettled,
 }: {
   tx: SettleableTransaction;
   accounts: SettleAccountOption[];
+  clientInfo?: SettleClientInfo | null;
   onClose: () => void;
   onSettled: () => void;
 }) {
   const { isMobile } = useViewport();
+  const policy = useClientMessagingPolicy();
   const defaultAccount = accounts.find((a) => a.isDefault) ?? accounts[0];
   const [paidAt, setPaidAt] = useState(todayISO());
   const [amountInput, setAmountInput] = useState((tx.amount / 100).toFixed(2).replace(".", ","));
@@ -76,6 +90,34 @@ export function SettleTransactionModal({
   const [uploading, setUploading] = useState(false);
   const [saving, setSaving] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
+
+  const isClientInflow = tx.type === "inflow" && Boolean(tx.clientId || tx.clientName || clientInfo);
+  const clientMsgDisabledReason = !isClientInflow
+    ? null
+    : !policy.receiptEnabled
+      ? "Confirmações de pagamento ao cliente estão desativadas em Configurações → WhatsApp."
+      : clientInfo && clientInfo.status && clientInfo.status !== "active"
+        ? "Cliente inativo — nenhuma mensagem será enviada."
+        : clientInfo && clientInfo.whatsappOptIn === false
+          ? "Cliente sem autorização (opt-in) de WhatsApp cadastrada."
+          : clientInfo && !clientInfo.phone?.replace(/\D/g, "")
+            ? "Cliente sem número de WhatsApp cadastrado."
+            : null;
+
+  const clientMsgEligible = isClientInflow && !clientMsgDisabledReason;
+  const [sendClientMessage, setSendClientMessage] = useState<boolean | null>(() =>
+    !clientMsgEligible ? false : policy.confirmBeforeClientMessage ? null : policy.receiptEnabled,
+  );
+  const [showMsgChoiceError, setShowMsgChoiceError] = useState(false);
+
+  useEffect(() => {
+    if (!policy.loaded) return;
+    setSendClientMessage((prev) => {
+      if (!clientMsgEligible) return false;
+      if (prev !== null) return prev;
+      return policy.confirmBeforeClientMessage ? null : policy.receiptEnabled;
+    });
+  }, [policy.loaded, policy.confirmBeforeClientMessage, policy.receiptEnabled, clientMsgEligible]);
 
   const receivedCents = parseBRL(amountInput);
   const isPartial = receivedCents > 0 && receivedCents < tx.amount;
@@ -114,6 +156,12 @@ export function SettleTransactionModal({
       toast.error("Informe a data do pagamento.");
       return;
     }
+    if (clientMsgEligible && policy.confirmBeforeClientMessage && sendClientMessage === null) {
+      setShowMsgChoiceError(true);
+      toast.error("Escolha se deseja enviar ou não o recibo no WhatsApp ao cliente.");
+      return;
+    }
+    const finalSendClientMessage = clientMsgEligible ? Boolean(sendClientMessage) : false;
     try {
       setSaving(true);
       const res = await API.post(`/finance/transactions/${tx.id}/settle`, {
@@ -123,9 +171,20 @@ export function SettleTransactionModal({
         paymentMethod: paymentMethod || null,
         receiptUrl: receiptUrl || null,
         paymentNotes: paymentNotes.trim() || null,
+        sendClientMessage: finalSendClientMessage,
       });
       if (res?.partial) {
-        toast.success(`Baixa parcial registrada! Saldo restante de ${formatBRL(remainderCents)} criado em aberto.`);
+        toast.success(
+          finalSendClientMessage && res?.clientMessageQueued
+            ? `Baixa parcial registrada e recibo enfileirado no WhatsApp! Saldo restante de ${formatBRL(remainderCents)} criado em aberto.`
+            : `Baixa parcial registrada sem envio de mensagem ao cliente! Saldo restante de ${formatBRL(remainderCents)} criado em aberto.`,
+        );
+      } else if (isClientInflow) {
+        toast.success(
+          finalSendClientMessage && res?.clientMessageQueued
+            ? "Baixa confirmada! Recibo enviado ao cliente no WhatsApp."
+            : "Baixa confirmada sem enviar mensagem ao cliente.",
+        );
       } else {
         toast.success("Baixa confirmada e saldo bancário atualizado.");
       }
@@ -341,6 +400,25 @@ export function SettleTransactionModal({
           )}
         </div>
 
+        {/* Client WhatsApp Receipt Enable/Disable */}
+        {isClientInflow && (
+          <ClientMessageToggleCard
+            value={sendClientMessage}
+            onChange={(next) => {
+              setSendClientMessage(next);
+              setShowMsgChoiceError(false);
+            }}
+            requireExplicitChoice={policy.confirmBeforeClientMessage}
+            showValidationError={showMsgChoiceError}
+            recipientName={clientInfo?.name ?? tx.clientName ?? null}
+            recipientPhone={clientInfo?.phone ?? null}
+            messageLabel="Recibo de confirmação de pagamento no WhatsApp"
+            disabledReason={clientMsgDisabledReason}
+            enableLabel="Sim, enviar recibo"
+            disableLabel="Não enviar mensagem"
+          />
+        )}
+
         {/* Notes */}
         <div>
           <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: "#a1a1aa", marginBottom: 4 }}>Observação da Baixa</label>
@@ -435,9 +513,9 @@ export function RevertSettlementModal({
           }}
         >
           <div style={{ fontSize: 14, fontWeight: 700, color: "#fafafa" }}>{tx.description}</div>
-          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "#a1a1aa" }}>
-            <span>Conta: {tx.accountName || "Conta Geral (sem conta)"}</span>
-            <strong style={{ color: "#F59E0B" }}>{formatBRL(tx.amount)}</strong>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, fontSize: 12, color: "#a1a1aa" }}>
+            <span style={{ minWidth: 0 }}>Conta: {tx.accountName || "Conta Geral (sem conta)"}</span>
+            <strong className="tabular-nums" style={{ color: "#F59E0B", whiteSpace: "nowrap", flexShrink: 0 }}>{formatBRL(tx.amount)}</strong>
           </div>
           {tx.originalAmount && tx.originalAmount > tx.amount && (
             <div style={{ fontSize: 11, color: "#fcd34d", marginTop: 4 }}>

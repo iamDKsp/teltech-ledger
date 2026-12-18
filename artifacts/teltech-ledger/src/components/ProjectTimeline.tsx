@@ -672,31 +672,34 @@ export function ProjectTimeline() {
             </div>
           </div>
 
-          {/* Mobile: Botão Filtros (Prioridade + Agrupamento em Bottom Sheet) */}
-          {isMobile && viewMode === "timeline" ? (
-            <button
-              type="button"
-              className="ios-tap"
-              onClick={() => setShowFiltersSheet(true)}
-              style={{
-                minHeight: 38,
-                padding: "6px 12px",
-                borderRadius: 8,
-                background: activeFiltersCount > 0 ? "rgba(124,90,194,0.16)" : "#1C1C20",
-                border: `1px solid ${activeFiltersCount > 0 ? "rgba(124,90,194,0.4)" : "rgba(255,255,255,0.08)"}`,
-                color: activeFiltersCount > 0 ? "#c4b5fd" : "#d4d4d8",
-                fontSize: 12,
-                fontWeight: 600,
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 6,
-                cursor: "pointer",
-                flexShrink: 0,
-              }}
-            >
-              <SlidersHorizontal size={13} />
-              Filtros{activeFiltersCount > 0 ? ` (${activeFiltersCount})` : ""}
-            </button>
+          {/* Mobile: Botão Filtros (Prioridade + Agrupamento em Bottom Sheet) apenas na Linha do Tempo */}
+          {isMobile ? (
+            viewMode === "timeline" ? (
+              <button
+                type="button"
+                className="ios-tap"
+                onClick={() => setShowFiltersSheet(true)}
+                style={{
+                  minHeight: 44,
+                  padding: "6px 12px",
+                  borderRadius: 8,
+                  background: activeFiltersCount > 0 ? "rgba(124,90,194,0.16)" : "#1C1C20",
+                  border: `1px solid ${activeFiltersCount > 0 ? "rgba(124,90,194,0.4)" : "rgba(255,255,255,0.08)"}`,
+                  color: activeFiltersCount > 0 ? "#c4b5fd" : "#d4d4d8",
+                  fontSize: 12,
+                  fontWeight: 600,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  cursor: "pointer",
+                  flexShrink: 0,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                <SlidersHorizontal size={13} />
+                Filtros{activeFiltersCount > 0 ? ` (${activeFiltersCount})` : ""}
+              </button>
+            ) : null
           ) : (
             /* Filtro por Prioridade (Desktop) */
             <div className="ios-select-wrap" style={{ flexShrink: 0 }}>
@@ -749,7 +752,7 @@ export function ProjectTimeline() {
                   display: "inline-flex",
                   alignItems: "center",
                   gap: 4,
-                  minHeight: isMobile ? 38 : 30,
+                  minHeight: isMobile ? 44 : 30,
                   padding: isMobile ? "6px 12px" : "5px 9px",
                   borderRadius: 8,
                   background: "rgba(124,90,194,0.12)",
@@ -758,7 +761,8 @@ export function ProjectTimeline() {
                   fontSize: 12,
                   fontWeight: 600,
                   cursor: "pointer",
-                  flexShrink: 0
+                  flexShrink: 0,
+                  whiteSpace: "nowrap",
                 }}
                 title="Rolar para o dia de hoje"
               >
@@ -864,7 +868,7 @@ export function ProjectTimeline() {
                 timelineScrollRef.current.scrollTop = e.currentTarget.scrollTop;
                 requestAnimationFrame(() => { syncingScrollRef.current = null; });
               }}
-              style={{ flex: 1, minHeight: 0, overflowY: "auto", overflowX: "hidden", WebkitOverflowScrolling: "touch" }}
+              style={{ flex: 1, minHeight: 0, overflowY: "auto", overflowX: "hidden", WebkitOverflowScrolling: "touch", paddingBottom: isMobile ? 36 : 0 }}
             >
               {groupedTasks.map((group) => {
                 const isCollapsed = !!collapsedGroups[group.id];
@@ -993,6 +997,7 @@ export function ProjectTimeline() {
                 overflowY: "auto",
                 position: "relative",
                 background: "#111113",
+                paddingBottom: isMobile ? 36 : 0,
                 WebkitOverflowScrolling: "touch"
               }}
             >
@@ -1103,6 +1108,8 @@ export function ProjectTimeline() {
                     borderRadius: 4,
                     fontSize: 10,
                     fontWeight: 700,
+                    whiteSpace: "nowrap",
+                    width: "max-content",
                     boxShadow: "0 2px 8px rgba(0,0,0,0.5)",
                   }}
                 >
@@ -1340,7 +1347,7 @@ export function ProjectTimeline() {
         /* ══════════════════════════════════════════════════════════════════════
            MODO 2: ROADMAP ESTRATÉGICO DE MARCOS (MILESTONES & SPRINTS)
         ══════════════════════════════════════════════════════════════════════ */
-        <div className="ios-scroll-y" style={{ padding: isMobile ? "14px calc(14px + var(--sar)) 28px calc(14px + var(--sal))" : "24px 32px", boxSizing: "border-box" }}>
+        <div className="ios-scroll-y" style={{ padding: isMobile ? "14px calc(14px + var(--sar)) 36px calc(14px + var(--sal))" : "24px 32px", boxSizing: "border-box" }}>
 
           {/* Top Metric Cards */}
           <div

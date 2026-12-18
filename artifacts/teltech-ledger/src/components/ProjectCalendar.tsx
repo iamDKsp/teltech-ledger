@@ -298,7 +298,7 @@ export function ProjectCalendar() {
       style={{
         display: "flex",
         flexDirection: "column",
-        padding: isMobile ? "14px calc(14px + var(--sar)) 28px calc(14px + var(--sal))" : "24px",
+        padding: isMobile ? "14px calc(14px + var(--sar)) 36px calc(14px + var(--sal))" : "24px",
         color: "#fafafa",
         boxSizing: "border-box",
       }}
@@ -338,7 +338,7 @@ export function ProjectCalendar() {
                 className="ios-tap"
                 onClick={() => setMobileMode("calendar")}
                 style={{
-                  minHeight: 38,
+                  minHeight: 42,
                   padding: "6px 12px",
                   borderRadius: 7,
                   border: "none",
@@ -359,7 +359,7 @@ export function ProjectCalendar() {
                 className="ios-tap"
                 onClick={() => setMobileMode("agenda")}
                 style={{
-                  minHeight: 38,
+                  minHeight: 42,
                   padding: "6px 12px",
                   borderRadius: 7,
                   border: "none",
@@ -386,7 +386,7 @@ export function ProjectCalendar() {
             className="ios-tap"
             onClick={goToToday}
             style={{
-              minHeight: isMobile ? 42 : 38,
+              minHeight: isMobile ? 44 : 38,
               padding: "6px 12px",
               borderRadius: 8,
               background: "rgba(124,90,194,0.12)",
@@ -402,23 +402,24 @@ export function ProjectCalendar() {
           </button>
           <div style={{
             flex: isMobile ? 1 : undefined,
+            minWidth: 0,
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
             backgroundColor: "#1a1a1a",
-            padding: isMobile ? "2px 6px" : "4px 10px",
+            padding: isMobile ? "2px 4px" : "4px 10px",
             borderRadius: 8,
             border: "1px solid #242424",
           }}>
-            <button type="button" className="ios-tap" onClick={prevMonth} aria-label="Mês anterior" style={{ background: "none", border: "none", color: "#ccc", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", width: isMobile ? 40 : 32, height: isMobile ? 40 : 32 }}>
+            <button type="button" className="ios-tap" onClick={prevMonth} aria-label="Mês anterior" style={{ background: "none", border: "none", color: "#ccc", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", width: isMobile ? 44 : 32, height: isMobile ? 44 : 32, flexShrink: 0 }}>
               <ChevronLeft size={20} />
             </button>
 
-            <span className="tabular-nums" style={{ fontSize: isMobile ? 14 : 16, fontWeight: 600, minWidth: isMobile ? 110 : 140, textAlign: "center" }}>
+            <span className="tabular-nums" style={{ fontSize: isMobile ? 13.5 : 16, fontWeight: 600, minWidth: isMobile ? 0 : 140, flex: isMobile ? 1 : undefined, textAlign: "center", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
               {monthNames[currentDate.getMonth()]} {currentDate.getFullYear()}
             </span>
 
-            <button type="button" className="ios-tap" onClick={nextMonth} aria-label="Próximo mês" style={{ background: "none", border: "none", color: "#ccc", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", width: isMobile ? 40 : 32, height: isMobile ? 40 : 32 }}>
+            <button type="button" className="ios-tap" onClick={nextMonth} aria-label="Próximo mês" style={{ background: "none", border: "none", color: "#ccc", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", width: isMobile ? 44 : 32, height: isMobile ? 44 : 32, flexShrink: 0 }}>
               <ChevronRight size={20} />
             </button>
           </div>

@@ -35,6 +35,7 @@ import {
   triggerImmediateWorker,
 } from "../services/whatsapp-automation";
 import { normalizeWhatsAppPhone } from "../services/whatsapp-session";
+import { parseRestClientMessageFlag } from "../services/client-messaging-policy";
 import { syncAllSubscriptions } from "../services/sales-billing";
 import { listMcpAuditLogs } from "../mcp/audit";
 import { buildFullMcpDocsPayload } from "../mcp/docs";
@@ -2103,6 +2104,7 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
       }
     }
 
+    const sendClientMessage = parseRestClientMessageFlag(req.body);
     const normalizedCostType = normalizeCostTypeToDb(costType, type);
     const normalizedPaymentMethod = normalizePaymentMethodToDb(paymentMethod);
     const parsedDueDate =
@@ -2130,6 +2132,7 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
       const perInstallment = isPerInstallment ? amount : Math.floor(amount / n);
       const remainder = isPerInstallment ? 0 : amount - perInstallment * n;
 
+      let batchClientMessageQueued = false;
       const createdList = await db.transaction(async (tx) => {
         const effectiveAccountId = accountId || (await resolveDefaultAccountId(tx, workspaceId));
         const list = [];
@@ -2198,7 +2201,10 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
             }
           } else if (txRecord.type === "inflow") {
             if (txRecord.status === "paid" && txRecord.clientId) {
-              await enqueuePaymentReceipt(tx, workspaceId, txRecord);
+              const queued = await enqueuePaymentReceipt(tx, workspaceId, txRecord, {
+                sendClientReceipt: sendClientMessage,
+              });
+              if (queued) batchClientMessageQueued = true;
             } else if (i === 1 || txRecord.status === "paid") {
               await enqueueMovementAlert(tx, workspaceId, txRecord, userInfo?.userId ?? null, txRecord.status === "paid" ? "paid" : "registered");
             }
@@ -2208,7 +2214,7 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
       });
 
       triggerImmediateWorker();
-      res.status(201).json({ transactions: createdList });
+      res.status(201).json({ transactions: createdList, clientMessageQueued: batchClientMessageQueued });
       return;
     }
 
@@ -2218,6 +2224,7 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
     const effectiveStatus = requiresApproval ? "pending" : (status ?? "pending");
     const isPaid = effectiveStatus === "paid";
 
+    let singleClientMessageQueued = false;
     const transaction = await db.transaction(async (tx) => {
       const effectiveAccountId = accountId || (await resolveDefaultAccountId(tx, workspaceId));
       const [record] = await tx
@@ -2275,7 +2282,9 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
       } else if (record.type === "inflow") {
         if (record.status === "paid" && record.clientId) {
           await processReferralOnPaymentInTx(tx, { workspaceId, transaction: record, isPartial: false, actor });
-          await enqueuePaymentReceipt(tx, workspaceId, record);
+          singleClientMessageQueued = await enqueuePaymentReceipt(tx, workspaceId, record, {
+            sendClientReceipt: sendClientMessage,
+          });
         } else if (record.status === "pending" && record.clientId && (record.isRecurring || record.revenueType === "recurring")) {
           await applyPendingReferralCreditsForClientInTx(tx, { workspaceId, referrerClientId: record.clientId, actor });
           await enqueueMovementAlert(tx, workspaceId, record, userInfo?.userId ?? null, "registered");
@@ -2287,7 +2296,10 @@ router.post("/transactions", requireAuth, async (req: Request, res: Response) =>
     });
 
     triggerImmediateWorker();
-    res.status(201).json({ transaction: { ...transaction, computedStatus: computeStatus(transaction) } });
+    res.status(201).json({
+      transaction: { ...transaction, computedStatus: computeStatus(transaction) },
+      clientMessageQueued: singleClientMessageQueued,
+    });
   } catch (err: any) {
     sendDomainError(res, err);
   }
@@ -2377,8 +2389,10 @@ router.put("/transactions/:id", requireAuth, async (req: Request, res: Response)
     if (installmentsTotal !== undefined) updateData.installmentsTotal = installmentsTotal;
     if (pauseBilling !== undefined) updateData.pauseBilling = Boolean(pauseBilling);
 
+    const sendClientMessage = parseRestClientMessageFlag(req.body);
     const actor = buildUiActor(req, userInfo, "PUT /finance/transactions/:id");
 
+    let putClientMessageQueued = false;
     const updated = await db.transaction(async (tx) => {
       const [transaction] = await tx
         .update(financialTransactionsTable)
@@ -2437,7 +2451,9 @@ router.put("/transactions/:id", requireAuth, async (req: Request, res: Response)
         } else if (transaction.type === "inflow") {
           if (transaction.clientId) {
             await processReferralOnPaymentInTx(tx, { workspaceId, transaction, isPartial: false, actor });
-            await enqueuePaymentReceipt(tx, workspaceId, transaction);
+            putClientMessageQueued = await enqueuePaymentReceipt(tx, workspaceId, transaction, {
+              sendClientReceipt: sendClientMessage,
+            });
           } else {
             await enqueueMovementAlert(tx, workspaceId, transaction, userInfo?.userId ?? null, "paid");
           }
@@ -2458,7 +2474,10 @@ router.put("/transactions/:id", requireAuth, async (req: Request, res: Response)
       triggerImmediateWorker();
     }
 
-    res.json({ transaction: { ...updated, computedStatus: computeStatus(updated) } });
+    res.json({
+      transaction: { ...updated, computedStatus: computeStatus(updated) },
+      clientMessageQueued: putClientMessageQueued,
+    });
   } catch (err: any) {
     sendDomainError(res, err);
   }
@@ -2473,6 +2492,7 @@ router.post("/transactions/:id/settle", requireAuth, async (req: Request, res: R
     const id = req.params.id as string;
 
     const { paidAt, receivedAmount, accountId, paymentMethod, receiptUrl, paymentNotes } = req.body ?? {};
+    const sendClientMessage = parseRestClientMessageFlag(req.body);
     const result = await settleTransaction({
       workspaceId,
       transactionId: id,
@@ -2482,12 +2502,14 @@ router.post("/transactions/:id/settle", requireAuth, async (req: Request, res: R
       paymentMethod: paymentMethod ?? undefined,
       receiptUrl: receiptUrl ?? undefined,
       paymentNotes: paymentNotes ?? undefined,
+      sendClientReceipt: sendClientMessage,
       actor: buildUiActor(req, userInfo, "POST /finance/transactions/:id/settle"),
     });
 
     res.json({
       ok: true,
       partial: result.partial,
+      clientMessageQueued: result.clientReceiptQueued,
       transaction: { ...result.transaction, computedStatus: computeStatus(result.transaction) },
       remainderTransaction: result.remainderTransaction
         ? { ...result.remainderTransaction, computedStatus: computeStatus(result.remainderTransaction) }

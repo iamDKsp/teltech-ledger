@@ -63,7 +63,7 @@ export function ScrollableTabs({
   }, [activeKey, updateFades]);
 
   return (
-    <div style={{ position: "relative", minWidth: 0, width: "100%", ...style }} className={className}>
+    <div style={{ position: "relative", minWidth: 0, width: "100%", maxWidth: "100%", ...style }} className={className}>
       <div
         ref={scrollerRef}
         role={ariaLabel ? "tablist" : undefined}

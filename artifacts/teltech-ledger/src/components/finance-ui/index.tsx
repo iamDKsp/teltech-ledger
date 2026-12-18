@@ -2,10 +2,11 @@ import * as React from "react";
 import { createPortal } from "react-dom";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 import { AnimatePresence, motion } from "framer-motion";
-import { X, ChevronDown, Check, ChevronLeft, ChevronRight, CalendarDays, Search, Lock } from "lucide-react";
+import { X, ChevronDown, Check, ChevronLeft, ChevronRight, CalendarDays, Search, Lock, MessageCircle } from "lucide-react";
 import { backdropFade, modalPop, sheetSlideLeft } from "../../lib/motion";
 import { useIsMobile } from "../../hooks/use-mobile";
 import { ResponsiveSheet } from "../mobile/ResponsiveSheet";
+import { ClientMessageToggleCard } from "../ClientMessageToggleCard";
 import "./finance-ui.css";
 
 /**
@@ -285,7 +286,7 @@ export function Select({ value, onChange, children, options, placeholder, disabl
           onClose={() => setOpen(false)}
           title={title || placeholder || "Selecionar opção"}
           mobileVariant="sheet"
-          layer="nested"
+          layer="picker"
         >
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             {showSearch && (
@@ -635,7 +636,7 @@ export function DateInput({ value, onChange, withTime = false, min, max, disable
           onClose={() => setOpen(false)}
           title={title || "Selecionar data"}
           mobileVariant="sheet"
-          layer="nested"
+          layer="picker"
         >
           {calendarBody}
         </ResponsiveSheet>
@@ -1110,12 +1111,299 @@ function ConfirmHost() {
 }
 
 /** Monta o tooltip global e o host de confirmação; use uma vez ao redor do módulo. */
+export interface ClientMessageConfirmOptions {
+  title: string;
+  message: string;
+  recipientName?: string | null;
+  recipientPhone?: string | null;
+  messageLabel: string;
+  /**
+   * true = a ação principal (ex.: Dar Baixa) pode prosseguir tanto com envio ATIVO quanto DESATIVADO.
+   * false = a ação É o próprio envio (ex.: Cobrança Pix, Reenviar); desativar/cancelar aborta o envio.
+   */
+  actionProceedsWithoutMessage?: boolean;
+  /** true = começa sem opção pré-selecionada e exige clicar Sim/Não antes de confirmar. */
+  requireExplicitChoice?: boolean;
+  /** Valor inicial quando requireExplicitChoice=false. */
+  defaultSend?: boolean;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  enableLabel?: string;
+  disableLabel?: string;
+  warningNote?: string | null;
+  disabledReason?: string | null;
+}
+
+export type ClientMessageConfirmResult =
+  | { confirmed: false; sendClientMessage: false }
+  | { confirmed: true; sendClientMessage: boolean };
+
+type ClientMessageConfirmRequest = ClientMessageConfirmOptions & {
+  resolve: (res: ClientMessageConfirmResult) => void;
+};
+
+let clientMsgConfirmListener: ((req: ClientMessageConfirmRequest) => void) | null = null;
+
+/**
+ * Diálogo global Enable/Disable para qualquer ação que envia mensagem ao cliente.
+ */
+export function confirmClientMessageDialog(
+  options: ClientMessageConfirmOptions,
+): Promise<ClientMessageConfirmResult> {
+  if (!clientMsgConfirmListener) {
+    const ok = window.confirm(`${options.title}\n\n${options.message}`);
+    return Promise.resolve(ok ? { confirmed: true, sendClientMessage: true } : { confirmed: false, sendClientMessage: false });
+  }
+  return new Promise((resolve) => clientMsgConfirmListener!({ ...options, resolve }));
+}
+
+function ClientMessageConfirmHost() {
+  const isMobile = useIsMobile();
+  const [req, setReq] = React.useState<ClientMessageConfirmRequest | null>(null);
+  const [choice, setChoice] = React.useState<boolean | null>(null);
+  const [showError, setShowError] = React.useState(false);
+
+  React.useEffect(() => {
+    clientMsgConfirmListener = setReq;
+    return () => {
+      if (clientMsgConfirmListener === setReq) clientMsgConfirmListener = null;
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (!req) return;
+    setShowError(false);
+    if (req.disabledReason) {
+      setChoice(false);
+    } else if (req.requireExplicitChoice ?? true) {
+      setChoice(null);
+    } else {
+      setChoice(req.defaultSend ?? true);
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeCancelled();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [req]);
+
+  const closeCancelled = () => {
+    req?.resolve({ confirmed: false, sendClientMessage: false });
+    setReq(null);
+  };
+
+  const handleConfirm = () => {
+    if (!req) return;
+    const isBlocked = Boolean(req.disabledReason);
+    if (!isBlocked && choice === null) {
+      setShowError(true);
+      return;
+    }
+    const send = isBlocked ? false : Boolean(choice);
+    if (!req.actionProceedsWithoutMessage && !send) {
+      req.resolve({ confirmed: false, sendClientMessage: false });
+      setReq(null);
+      return;
+    }
+    req.resolve({ confirmed: true, sendClientMessage: send });
+    setReq(null);
+  };
+
+  if (typeof document === "undefined") return null;
+
+  const isPureSend = req ? !req.actionProceedsWithoutMessage : false;
+  const primaryLabel = !req
+    ? "Confirmar"
+    : isPureSend && choice === false
+      ? "Não enviar e fechar"
+      : req.confirmLabel ?? (isPureSend ? "Confirmar envio" : "Confirmar ação");
+
+  const primaryBg =
+    isPureSend && choice === false
+      ? "rgba(245, 158, 11, 0.25)"
+      : choice === true
+        ? "hsl(152 65% 45%)"
+        : "hsl(265 85% 62%)";
+
+  const body = req ? (
+    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <p style={{ margin: 0, fontSize: 13, color: "#a1a1aa", lineHeight: 1.5, whiteSpace: "pre-line" }}>
+        {req.message}
+      </p>
+      <ClientMessageToggleCard
+        value={choice}
+        onChange={(next) => {
+          setChoice(next);
+          setShowError(false);
+        }}
+        requireExplicitChoice={req.requireExplicitChoice ?? true}
+        showValidationError={showError}
+        recipientName={req.recipientName}
+        recipientPhone={req.recipientPhone}
+        messageLabel={req.messageLabel}
+        warningNote={req.warningNote}
+        disabledReason={req.disabledReason}
+        enableLabel={req.enableLabel}
+        disableLabel={req.disableLabel}
+      />
+    </div>
+  ) : null;
+
+  if (isMobile) {
+    return (
+      <ResponsiveSheet
+        open={Boolean(req)}
+        onClose={closeCancelled}
+        title={req?.title ?? "Confirmar envio ao cliente"}
+        icon={<MessageCircle size={16} color="hsl(265 85% 68%)" />}
+        mobileVariant="sheet"
+        layer="confirm"
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn-tactile ios-tap"
+              onClick={closeCancelled}
+              style={{
+                flex: 1,
+                minHeight: 44,
+                padding: "10px 14px",
+                borderRadius: 10,
+                background: "transparent",
+                border: "1px solid rgba(255,255,255,0.15)",
+                color: "#d4d4d8",
+                fontSize: 13,
+                fontWeight: 500,
+                cursor: "pointer",
+              }}
+            >
+              {req?.cancelLabel ?? "Cancelar"}
+            </button>
+            <button
+              type="button"
+              className="btn-tactile ios-tap"
+              onClick={handleConfirm}
+              style={{
+                flex: 1,
+                minHeight: 44,
+                padding: "10px 16px",
+                borderRadius: 10,
+                background: primaryBg,
+                border: isPureSend && choice === false ? "1px solid rgba(245,158,11,0.5)" : "none",
+                color: "#fff",
+                fontSize: 13,
+                fontWeight: 700,
+                cursor: "pointer",
+              }}
+            >
+              {primaryLabel}
+            </button>
+          </>
+        }
+      >
+        {body}
+      </ResponsiveSheet>
+    );
+  }
+
+  return createPortal(
+    <AnimatePresence>
+      {req && (
+        <motion.div
+          key="fui-client-msg-backdrop"
+          variants={backdropFade}
+          initial="hidden"
+          animate="visible"
+          exit="exit"
+          className="fui-confirm-wrap"
+          style={{ animation: "none" }}
+          onMouseDown={(e) => e.target === e.currentTarget && closeCancelled()}
+        >
+          <motion.div
+            key="fui-client-msg-dialog"
+            variants={modalPop}
+            initial="hidden"
+            animate="visible"
+            exit="exit"
+            className="fui-confirm"
+            style={{ animation: "none", width: "min(480px, calc(100vw - 32px))" }}
+            role="alertdialog"
+            aria-modal="true"
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <div
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: 8,
+                  background: "hsl(265 85% 62% / 0.16)",
+                  border: "1px solid hsl(265 85% 62% / 0.35)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  color: "hsl(265 85% 72%)",
+                  flexShrink: 0,
+                }}
+              >
+                <MessageCircle size={16} />
+              </div>
+              <h4 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: "#fafafa" }}>
+                {req.title}
+              </h4>
+            </div>
+
+            {body}
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 6 }}>
+              <button
+                type="button"
+                className="btn-tactile"
+                onClick={closeCancelled}
+                style={{
+                  padding: "8px 14px",
+                  borderRadius: 8,
+                  background: "transparent",
+                  border: "1px solid rgba(255,255,255,0.15)",
+                  color: "#ccc",
+                  fontSize: 12,
+                  cursor: "pointer",
+                }}
+              >
+                {req.cancelLabel ?? "Cancelar"}
+              </button>
+              <button
+                type="button"
+                className="btn-tactile"
+                onClick={handleConfirm}
+                style={{
+                  padding: "8px 16px",
+                  borderRadius: 8,
+                  background: primaryBg,
+                  border: isPureSend && choice === false ? "1px solid rgba(245,158,11,0.5)" : "none",
+                  color: "#fff",
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                }}
+              >
+                {primaryLabel}
+              </button>
+            </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>,
+    document.body,
+  );
+}
+
 export function FinanceUiRoot({ children }: { children: React.ReactNode }) {
   return (
     <>
       {children}
       <TooltipLayer />
       <ConfirmHost />
+      <ClientMessageConfirmHost />
     </>
   );
 }

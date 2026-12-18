@@ -4,12 +4,13 @@ import { Drawer as VaulDrawer } from "vaul";
 import { X } from "lucide-react";
 import { useViewport } from "../../hooks/use-mobile";
 
-export type SheetLayer = "sheet" | "modal" | "nested" | "confirm";
+export type SheetLayer = "sheet" | "modal" | "nested" | "picker" | "confirm";
 
 const LAYER_Z: Record<SheetLayer, { backdrop: number; content: number }> = {
   sheet: { backdrop: 1000, content: 1010 },
   modal: { backdrop: 1100, content: 1110 },
   nested: { backdrop: 10200, content: 10210 },
+  picker: { backdrop: 10300, content: 10310 },
   confirm: { backdrop: 10400, content: 10410 },
 };
 
@@ -74,14 +75,16 @@ export function ResponsiveSheet({
 
   // ── MOBILE: Bottom Sheet nativo iOS (vaul) ────────────────────────────────
   if (isMobile && mobileVariant === "sheet") {
+    const DrawerRoot = layer === "nested" || layer === "picker" || layer === "confirm" ? VaulDrawer.NestedRoot : VaulDrawer.Root;
     return (
-      <VaulDrawer.Root
+      <DrawerRoot
         open={open}
         onOpenChange={(isOpen) => {
           if (!isOpen) onClose();
         }}
         dismissible={closeOnOverlay}
-        repositionInputs={false}
+        noBodyStyles
+        repositionInputs
       >
         <VaulDrawer.Portal>
           <VaulDrawer.Overlay
@@ -101,8 +104,11 @@ export function ResponsiveSheet({
               left: 0,
               right: 0,
               bottom: 0,
+              width: "100%",
+              maxWidth: "100vw",
+              boxSizing: "border-box",
               zIndex: z.content,
-              maxHeight: "92dvh",
+              maxHeight: "90dvh",
               display: "flex",
               flexDirection: "column",
               borderTopLeftRadius: 20,
@@ -235,6 +241,7 @@ export function ResponsiveSheet({
 
               {footer && (
                 <div
+                  className="rs-footer"
                   style={{
                     flexShrink: 0,
                     display: "flex",
@@ -256,11 +263,11 @@ export function ResponsiveSheet({
             </WrapTag>
           </VaulDrawer.Content>
         </VaulDrawer.Portal>
-      </VaulDrawer.Root>
+      </DrawerRoot>
     );
   }
 
-  // ── MOBILE FULLSCREEN SHEET (100dvh + safe areas) ─────────────────────────
+  // ── MOBILE FULLSCREEN SHEET (inset: 0 + safe areas) ───────────────────────
   if (isMobile && mobileVariant === "fullscreen") {
     return createPortal(
       <div
@@ -268,8 +275,12 @@ export function ResponsiveSheet({
         aria-modal="true"
         style={{
           position: "fixed",
-          inset: 0,
-          height: "100dvh",
+          top: 0,
+          right: 0,
+          bottom: 0,
+          left: 0,
+          width: "100%",
+          maxWidth: "100vw",
           zIndex: z.content,
           background: "#111114",
           color: "#fafafa",
@@ -343,18 +354,35 @@ export function ResponsiveSheet({
             </div>
           )}
 
-          <div
-            className="ios-scroll-y"
-            style={{
-              padding: hideHeader ? 0 : "16px calc(16px + var(--sar)) 20px calc(16px + var(--sal))",
-              paddingBottom: footer ? 18 : "calc(20px + var(--sab))",
-            }}
-          >
-            {children}
-          </div>
+          {hideHeader ? (
+            <div
+              style={{
+                flex: 1,
+                minHeight: 0,
+                minWidth: 0,
+                width: "100%",
+                display: "flex",
+                flexDirection: "column",
+                overflow: "hidden",
+              }}
+            >
+              {children}
+            </div>
+          ) : (
+            <div
+              className="ios-scroll-y"
+              style={{
+                padding: "16px calc(16px + var(--sar)) 20px calc(16px + var(--sal))",
+                paddingBottom: footer ? 18 : "calc(20px + var(--sab))",
+              }}
+            >
+              {children}
+            </div>
+          )}
 
           {footer && (
             <div
+              className="rs-footer"
               style={{
                 flexShrink: 0,
                 display: "flex",

@@ -55,7 +55,7 @@ export function readableDate(date: string): string {
   return `${day}/${month}/${year}`;
 }
 
-export function describeInstallment(transaction: Pick<FinancialTransaction, "description" | "installmentNumber" | "installmentsTotal">): string {
+export function describeInstallment(transaction: Pick<FinancialTransaction, "description"> & Partial<Pick<FinancialTransaction, "installmentNumber" | "installmentsTotal">>): string {
   if (!transaction.installmentNumber || !transaction.installmentsTotal) return transaction.description;
   return `${transaction.description} (parcela ${transaction.installmentNumber}/${transaction.installmentsTotal})`;
 }
@@ -227,7 +227,8 @@ export function composeBilling(
 }
 
 export function composeReceipt(
-  transaction: FinancialTransaction,
+  transaction: Pick<FinancialTransaction, "description" | "amount" | "paidAt"> &
+    Partial<Pick<FinancialTransaction, "installmentNumber" | "installmentsTotal">>,
   client: Pick<Client, "name">,
   settings: SettingsLike,
   now = new Date(),

@@ -101,7 +101,7 @@
 .fui-close:hover { background: rgba(255, 255, 255, 0.08); color: #fff; }
 .fui-close:active { transform: scale(0.92); }
 
-@media (max-width: 768px), (pointer: coarse) {
+@media (max-width: 767px) {
   .fui-drawer-header {
     padding: calc(14px + env(safe-area-inset-top, 0px)) 14px 12px;
   }

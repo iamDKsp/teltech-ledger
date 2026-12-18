@@ -94,6 +94,7 @@ void pool.query(`
   ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS disconnect_reason TEXT;
   ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS disconnect_code TEXT;
   ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMP;
+  ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS confirm_before_client_message BOOLEAN NOT NULL DEFAULT true;
   CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_media_type ON whatsapp_messages (media_type);
 `).catch((err) => logger.warn({ err: err?.message }, "WhatsApp media columns migration check warning"));
 const ADMIN_ROLES = ["owner", "admin", "ceo", "cto", "cmo", "member"];
@@ -118,6 +119,7 @@ const settingsInput = z.object({
   clientMessagePushEnabled: z.boolean().optional(),
   paymentAlertsEnabled: z.boolean().optional(),
   receiptEnabled: z.boolean().optional(),
+  confirmBeforeClientMessage: z.boolean().optional(),
   optOutHintEnabled: z.boolean().optional(),
   dailyMessageLimit: z.number().int().min(1).max(500).optional(),
   assistantName: z.string().trim().min(1).max(30).optional(),
@@ -145,6 +147,7 @@ const defaultSettings = {
   clientMessagePushEnabled: true,
   paymentAlertsEnabled: false,
   receiptEnabled: true,
+  confirmBeforeClientMessage: true,
   optOutHintEnabled: true,
   dailyMessageLimit: 100,
   assistantName: "Nexus",
@@ -173,6 +176,7 @@ function publicSettings(row?: SettingsRow) {
     clientMessagePushEnabled: row?.clientMessagePushEnabled ?? defaultSettings.clientMessagePushEnabled,
     paymentAlertsEnabled: row?.paymentAlertsEnabled ?? defaultSettings.paymentAlertsEnabled,
     receiptEnabled: row?.receiptEnabled ?? defaultSettings.receiptEnabled,
+    confirmBeforeClientMessage: row?.confirmBeforeClientMessage ?? defaultSettings.confirmBeforeClientMessage,
     optOutHintEnabled: row?.optOutHintEnabled ?? defaultSettings.optOutHintEnabled,
     dailyMessageLimit: row?.dailyMessageLimit ?? defaultSettings.dailyMessageLimit,
     assistantName: row?.assistantName ?? defaultSettings.assistantName,
@@ -320,6 +324,7 @@ router.put("/settings", async (req, res) => {
       clientMessagePushEnabled: patch.clientMessagePushEnabled ?? current.clientMessagePushEnabled,
       paymentAlertsEnabled: patch.paymentAlertsEnabled ?? current.paymentAlertsEnabled,
       receiptEnabled: patch.receiptEnabled ?? current.receiptEnabled,
+      confirmBeforeClientMessage: patch.confirmBeforeClientMessage ?? current.confirmBeforeClientMessage,
       optOutHintEnabled: patch.optOutHintEnabled ?? current.optOutHintEnabled,
       dailyMessageLimit: patch.dailyMessageLimit ?? current.dailyMessageLimit,
       assistantName: patch.assistantName ?? current.assistantName,
@@ -1971,7 +1976,8 @@ router.post("/monitoring/conversations/:target/mark-paid", async (req, res) => {
   const wsId = workspaceId(req);
   const parsed = z.object({
     transactionId: z.string().uuid(),
-    sendReceipt: z.boolean().optional().default(true),
+    sendReceipt: z.boolean().optional(),
+    sendClientMessage: z.boolean().optional(),
   }).safeParse(req.body);
 
   if (!parsed.success) {
@@ -1980,7 +1986,8 @@ router.post("/monitoring/conversations/:target/mark-paid", async (req, res) => {
   }
 
   try {
-    const { transactionId, sendReceipt } = parsed.data;
+    const { transactionId, sendReceipt, sendClientMessage } = parsed.data;
+    const effectiveSendReceipt = sendClientMessage ?? sendReceipt ?? true;
     const [tx] = await db.select().from(financialTransactionsTable)
       .where(and(eq(financialTransactionsTable.id, transactionId), eq(financialTransactionsTable.workspaceId, wsId))).limit(1);
 
@@ -1994,6 +2001,7 @@ router.post("/monitoring/conversations/:target/mark-paid", async (req, res) => {
       return;
     }
 
+    let clientMessageQueued = false;
     const updatedTx = await db.transaction(async (trx) => {
       const [paidRow] = await trx.update(financialTransactionsTable)
         .set({
@@ -2021,19 +2029,21 @@ router.post("/monitoring/conversations/:target/mark-paid", async (req, res) => {
       }
 
       if (paidRow.clientId) {
-        await enqueuePaymentReceipt(trx, wsId, paidRow, { sendClientReceipt: sendReceipt });
+        clientMessageQueued = await enqueuePaymentReceipt(trx, wsId, paidRow, {
+          sendClientReceipt: effectiveSendReceipt,
+        });
       }
 
       return paidRow;
     });
 
     if (!updatedTx) {
-      res.json({ ok: true, alreadyPaid: true, transaction: tx });
+      res.json({ ok: true, alreadyPaid: true, transaction: tx, clientMessageQueued: false });
       return;
     }
 
     triggerImmediateWorker();
-    res.json({ ok: true, transaction: updatedTx });
+    res.json({ ok: true, transaction: updatedTx, clientMessageQueued });
   } catch (error) {
     logger.error({ err: error, workspaceId: wsId }, "Failed to mark transaction as paid from monitoring");
     res.status(500).json({ error: "Falha ao registrar quitação da fatura" });

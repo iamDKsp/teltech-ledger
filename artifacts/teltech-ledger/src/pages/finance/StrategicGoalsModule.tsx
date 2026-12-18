@@ -503,11 +503,11 @@ export function StrategicGoalsModule({
           }}
         >
           <div style={{ position: "absolute", top: -20, right: -20, width: 80, height: 80, background: "rgba(59,130,246,0.12)", filter: "blur(30px)", borderRadius: "50%" }} />
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
             <span style={{ fontSize: 11, fontWeight: 700, color: "#93c5fd", textTransform: "uppercase", letterSpacing: 0.5 }}>
               Caixa Imediato Projetado (6M)
             </span>
-            <span style={{ padding: "2px 8px", borderRadius: 6, background: "rgba(59,130,246,0.15)", color: "#60a5fa", fontSize: 11, fontWeight: 700 }}>
+            <span style={{ padding: "2px 8px", borderRadius: 6, background: "rgba(59,130,246,0.15)", color: "#60a5fa", fontSize: 11, fontWeight: 700, whiteSpace: "nowrap" }}>
               Entradas & Setups
             </span>
           </div>
@@ -535,11 +535,11 @@ export function StrategicGoalsModule({
           }}
         >
           <div style={{ position: "absolute", top: -20, right: -20, width: 80, height: 80, background: "rgba(139,92,246,0.18)", filter: "blur(30px)", borderRadius: "50%" }} />
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
             <span style={{ fontSize: 11, fontWeight: 700, color: "#c4b5fd", textTransform: "uppercase", letterSpacing: 0.5 }}>
               MRR Consolidado no Mês 7
             </span>
-            <span style={{ padding: "2px 8px", borderRadius: 6, background: "rgba(139,92,246,0.2)", color: "#a78bfa", fontSize: 11, fontWeight: 700 }}>
+            <span style={{ padding: "2px 8px", borderRadius: 6, background: "rgba(139,92,246,0.2)", color: "#a78bfa", fontSize: 11, fontWeight: 700, whiteSpace: "nowrap" }}>
               Patrimônio Recorrente
             </span>
           </div>
@@ -575,11 +575,11 @@ export function StrategicGoalsModule({
           }}
         >
           <div style={{ position: "absolute", top: -20, right: -20, width: 80, height: 80, background: "rgba(16,185,129,0.12)", filter: "blur(30px)", borderRadius: "50%" }} />
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
             <span style={{ fontSize: 11, fontWeight: 700, color: "#6ee7b7", textTransform: "uppercase", letterSpacing: 0.5 }}>
               Faturamento Total do Ciclo
             </span>
-            <span style={{ padding: "2px 8px", borderRadius: 6, background: "rgba(16,185,129,0.15)", color: "#34d399", fontSize: 11, fontWeight: 700 }}>
+            <span style={{ padding: "2px 8px", borderRadius: 6, background: "rgba(16,185,129,0.15)", color: "#34d399", fontSize: 11, fontWeight: 700, whiteSpace: "nowrap" }}>
               6 Meses Somados
             </span>
           </div>
@@ -883,15 +883,15 @@ export function StrategicGoalsModule({
                     { field: "sharkPersonnaliteCount" as const, label: "Personnalité", value: r.sharkPersonnaliteCount, color: "#fbbf24", bg: "rgba(245,158,11,0.1)", border: "rgba(245,158,11,0.3)" },
                     { field: "pdvMultiCount" as const, label: "PDV Multi", value: r.pdvMultiCount, color: "#2dd4bf", bg: "rgba(20,184,166,0.1)", border: "rgba(20,184,166,0.3)" },
                   ]).map((ctrl) => (
-                    <div key={ctrl.field} style={{ background: ctrl.bg, border: `1px solid ${ctrl.border}`, borderRadius: 10, padding: "8px 8px 6px", display: "flex", flexDirection: "column", gap: 6 }}>
-                      <span style={{ fontSize: 11, fontWeight: 700, color: ctrl.color, textAlign: "center" }}>{ctrl.label}</span>
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                    <div key={ctrl.field} style={{ background: ctrl.bg, border: `1px solid ${ctrl.border}`, borderRadius: 10, padding: "8px 6px 6px", display: "flex", flexDirection: "column", gap: 6, minWidth: 0, overflow: "hidden" }}>
+                      <span style={{ fontSize: 11, fontWeight: 700, color: ctrl.color, textAlign: "center", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{ctrl.label}</span>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 2, minWidth: 0, width: "100%" }}>
                         <button
                           type="button"
                           className="ios-tap"
                           aria-label={`Diminuir ${ctrl.label}`}
                           onClick={() => handleUpdateMonthCount(r.monthIndex, ctrl.field, -1)}
-                          style={{ width: 38, height: 38, borderRadius: 8, border: "none", background: "rgba(255,255,255,0.12)", color: "#fff", fontSize: 18, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}
+                          style={{ width: 34, height: 38, borderRadius: 8, border: "none", background: "rgba(255,255,255,0.12)", color: "#fff", fontSize: 18, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}
                         >
                           −
                         </button>
@@ -902,14 +902,14 @@ export function StrategicGoalsModule({
                           value={ctrl.value}
                           onChange={(e) => handleSetMonthCountDirect(r.monthIndex, ctrl.field, Number(e.target.value) || 0)}
                           className="tabular-nums"
-                          style={{ width: 42, textAlign: "center", background: "transparent", border: "none", color: "#fff", fontWeight: 800, fontSize: 16, outline: "none" }}
+                          style={{ flex: 1, minWidth: 0, width: "100%", textAlign: "center", background: "transparent", border: "none", color: "#fff", fontWeight: 800, fontSize: 16, outline: "none", padding: 0 }}
                         />
                         <button
                           type="button"
                           className="ios-tap"
                           aria-label={`Aumentar ${ctrl.label}`}
                           onClick={() => handleUpdateMonthCount(r.monthIndex, ctrl.field, 1)}
-                          style={{ width: 38, height: 38, borderRadius: 8, border: "none", background: "rgba(255,255,255,0.12)", color: "#fff", fontSize: 18, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}
+                          style={{ width: 34, height: 38, borderRadius: 8, border: "none", background: "rgba(255,255,255,0.12)", color: "#fff", fontSize: 18, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}
                         >
                           +
                         </button>
@@ -920,21 +920,21 @@ export function StrategicGoalsModule({
 
                 {/* Projeções Financeiras do Mês */}
                 <div className="tabular-nums" style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8, paddingTop: 10, borderTop: "1px solid rgba(255,255,255,0.06)" }}>
-                  <div>
+                  <div style={{ minWidth: 0 }}>
                     <div style={{ fontSize: 10, color: "#93c5fd", textTransform: "uppercase", fontWeight: 700 }}>Caixa Imediato</div>
-                    <div style={{ fontSize: 14, fontWeight: 800, color: "#60a5fa", marginTop: 2 }}>{formatBRL(r.immediateCash)}</div>
+                    <div style={{ fontSize: 13.5, fontWeight: 800, color: "#60a5fa", marginTop: 2, whiteSpace: "nowrap" }}>{formatBRL(r.immediateCash)}</div>
                   </div>
-                  <div>
+                  <div style={{ minWidth: 0 }}>
                     <div style={{ fontSize: 10, color: "#6ee7b7", textTransform: "uppercase", fontWeight: 700 }}>Novo MRR</div>
-                    <div style={{ fontSize: 14, fontWeight: 800, color: "#34d399", marginTop: 2 }}>+{formatBRL(r.newMrr)}</div>
+                    <div style={{ fontSize: 13.5, fontWeight: 800, color: "#34d399", marginTop: 2, whiteSpace: "nowrap" }}>+{formatBRL(r.newMrr)}</div>
                   </div>
-                  <div>
+                  <div style={{ minWidth: 0 }}>
                     <div style={{ fontSize: 10, color: "#c4b5fd", textTransform: "uppercase", fontWeight: 700 }}>MRR Acumulado</div>
-                    <div style={{ fontSize: 14, fontWeight: 800, color: "#c4b5fd", marginTop: 2 }}>{formatBRL(r.accumulatedMrr)}/m</div>
+                    <div style={{ fontSize: 13.5, fontWeight: 800, color: "#c4b5fd", marginTop: 2, whiteSpace: "nowrap" }}>{formatBRL(r.accumulatedMrr)}/m</div>
                   </div>
-                  <div>
+                  <div style={{ minWidth: 0 }}>
                     <div style={{ fontSize: 10, color: "#d4d4d8", textTransform: "uppercase", fontWeight: 700 }}>Faturamento Total</div>
-                    <div style={{ fontSize: 15, fontWeight: 800, color: "#fff", marginTop: 2 }}>{formatBRL(r.totalMonthRevenue)}</div>
+                    <div style={{ fontSize: 14, fontWeight: 800, color: "#fff", marginTop: 2, whiteSpace: "nowrap" }}>{formatBRL(r.totalMonthRevenue)}</div>
                   </div>
                 </div>
               </div>

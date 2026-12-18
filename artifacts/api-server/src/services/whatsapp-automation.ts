@@ -280,12 +280,12 @@ export async function enqueuePaymentReceipt(
   workspaceId: string,
   transaction: FinancialTransaction,
   options: { sendClientReceipt?: boolean } = {},
-): Promise<void> {
-  if (transaction.type !== "inflow" || transaction.status !== "paid" || !transaction.clientId) return;
+): Promise<boolean> {
+  if (transaction.type !== "inflow" || transaction.status !== "paid" || !transaction.clientId) return false;
   const [client] = await tx.select().from(clientsTable)
     .where(and(eq(clientsTable.id, transaction.clientId), eq(clientsTable.workspaceId, workspaceId)))
     .limit(1);
-  if (!client) return;
+  if (!client) return false;
   const settings = await loadSettings(tx, workspaceId);
 
   if (settings?.paymentAlertsEnabled) {
@@ -314,12 +314,12 @@ export async function enqueuePaymentReceipt(
     }
   }
 
-  if (options.sendClientReceipt === false) return;
-  if (settings?.receiptEnabled === false) return;
-  if (client.status !== "active" || !client.whatsappOptIn) return;
+  if (options.sendClientReceipt === false) return false;
+  if (settings?.receiptEnabled === false) return false;
+  if (client.status !== "active" || !client.whatsappOptIn) return false;
   const recipientRaw = normalizeWhatsAppPhone(client.phone);
   const recipient = recipientRaw ? (canonicalBrazilianPhone(recipientRaw) || recipientRaw) : null;
-  if (!recipient) return;
+  if (!recipient) return false;
   await tx.insert(whatsappMessagesTable).values({
     workspaceId,
     transactionId: transaction.id,
@@ -329,6 +329,7 @@ export async function enqueuePaymentReceipt(
     recipient,
     body: composeReceipt(transaction, client, settings).text,
   }).onConflictDoNothing();
+  return true;
 }
 
 /**

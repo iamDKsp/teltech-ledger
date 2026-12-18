@@ -24,6 +24,7 @@ import { motion } from "framer-motion";
 import { MOTION_SPRING } from "../lib/motion";
 import { confirmDialog } from "./finance-ui";
 import { ScrollableTabs } from "./mobile/ScrollableTabs";
+import { notifyClientMessagingPolicyUpdated } from "../hooks/use-client-messaging-policy";
 
 type TabKey = "test" | "billing" | "messages" | "partners" | "history";
 
@@ -91,6 +92,11 @@ export function WhatsAppSettingsPanel() {
       setConnection(statusResult);
       setSaved(normalized);
       setDraft(normalized);
+      notifyClientMessagingPolicyUpdated({
+        confirmBeforeClientMessage: normalized.confirmBeforeClientMessage,
+        receiptEnabled: normalized.receiptEnabled,
+        autoBillingEnabled: normalized.autoBillingEnabled,
+      });
       setMessages(Array.isArray(messagesResult.messages) ? messagesResult.messages : []);
       // Dados auxiliares: se falharem, o restante do painel continua funcionando.
       const [contactsResult, membersResult, templatesResult] = await Promise.allSettled([
@@ -224,6 +230,11 @@ export function WhatsAppSettingsPanel() {
       const normalized = normalizeSettings(result.settings);
       setSaved(normalized);
       setDraft(normalized);
+      notifyClientMessagingPolicyUpdated({
+        confirmBeforeClientMessage: normalized.confirmBeforeClientMessage,
+        receiptEnabled: normalized.receiptEnabled,
+        autoBillingEnabled: normalized.autoBillingEnabled,
+      });
       toast.success("Configurações do WhatsApp salvas.");
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : "Não foi possível salvar as configurações.";

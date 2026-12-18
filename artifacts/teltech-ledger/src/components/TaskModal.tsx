@@ -1,4 +1,5 @@
 import { useState, useEffect, useContext, useRef } from "react";
+import { createPortal } from "react-dom";
 import { AppContext, FaceAvatar, TAG_STYLES, Task, TagColor } from "../TeltechLedger";
 import { useAuth } from "../lib/auth-context";
 import { useViewport } from "../hooks/use-mobile";
@@ -519,7 +520,7 @@ export function TaskModal({ task: initialTask, colId: initialColId, projectId: p
     }
   };
 
-  return (
+  return createPortal(
     <motion.div
       variants={backdropVariants}
       initial="hidden"
@@ -528,11 +529,14 @@ export function TaskModal({ task: initialTask, colId: initialColId, projectId: p
       onClick={e => { if (e.target === e.currentTarget) onClose(); }}
       style={{
         position: "fixed",
-        inset: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+        left: 0,
         background: "rgba(0,0,0,0.65)",
         zIndex: 1110,
         display: "flex",
-        alignItems: isMobile ? "flex-end" : "center",
+        alignItems: isMobile ? "stretch" : "center",
         justifyContent: "center",
         padding: isMobile ? 0 : 16,
       }}
@@ -541,9 +545,9 @@ export function TaskModal({ task: initialTask, colId: initialColId, projectId: p
         variants={isMobile ? bottomSheetVariants : modalVariants}
         style={{
           width: isMobile ? "100%" : "min(900px, calc(100vw - 32px))",
-          maxWidth: "100%",
-          height: isMobile ? "100dvh" : undefined,
-          maxHeight: isMobile ? "100dvh" : "88dvh",
+          maxWidth: "100vw",
+          height: isMobile ? "100%" : undefined,
+          maxHeight: isMobile ? "100%" : "88dvh",
           background: "#1a1a1f",
           borderRadius: isMobile ? 0 : 16,
           border: isMobile ? "none" : "1px solid rgba(255,255,255,0.07)",
@@ -582,8 +586,8 @@ export function TaskModal({ task: initialTask, colId: initialColId, projectId: p
               onClick={() => setShowDeleteConfirm(true)}
               aria-label="Excluir tarefa"
               style={{
-                width: isMobile ? 40 : 28,
-                height: isMobile ? 40 : 28,
+                width: isMobile ? 44 : 28,
+                height: isMobile ? 44 : 28,
                 borderRadius: isMobile ? 10 : 7,
                 background: isMobile ? "rgba(239,68,68,0.08)" : "transparent",
                 border: `1px solid ${isMobile ? "rgba(239,68,68,0.2)" : "rgba(255,255,255,0.06)"}`,
@@ -606,8 +610,8 @@ export function TaskModal({ task: initialTask, colId: initialColId, projectId: p
               onClick={onClose}
               aria-label="Fechar janela"
               style={{
-                width: isMobile ? 40 : 28,
-                height: isMobile ? 40 : 28,
+                width: isMobile ? 44 : 28,
+                height: isMobile ? 44 : 28,
                 borderRadius: isMobile ? 10 : 7,
                 background: hoverClose ? "rgba(239,68,68,0.15)" : isMobile ? "rgba(255,255,255,0.06)" : "transparent",
                 border: "1px solid rgba(255,255,255,0.08)",
@@ -653,6 +657,7 @@ export function TaskModal({ task: initialTask, colId: initialColId, projectId: p
             }}>
               {/* Title Input */}
               <input
+                className="allow-large-input"
                 value={title} onChange={e=>setTitle(e.target.value)}
                 placeholder="Título da tarefa..."
                 style={{ width: "100%", background: "transparent", border: "none", outline: "none", fontSize: isMobile ? 19 : 24, fontWeight: 700, color: "#f0f0f0", marginBottom: 14, fontFamily: "inherit" }}
@@ -1307,6 +1312,7 @@ export function TaskModal({ task: initialTask, colId: initialColId, projectId: p
           </div>
         </ResponsiveSheet>
       </motion.div>
-    </motion.div>
+    </motion.div>,
+    document.body,
   );
 }

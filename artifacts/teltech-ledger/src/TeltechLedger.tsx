@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useCallback, createContext, useContext } from "react";
+import { createPortal } from "react-dom";
 import { useLocation } from "wouter";
 import { useAuth } from "./lib/auth-context";
 import { FinanceiroPage } from "./pages/FinanceiroPage";
@@ -458,6 +459,7 @@ export function AddStatusBadge() {
 // ─── Timer ────────────────────────────────────────────────────────────────────
 
 export function TimerButton({ taskId, state: initialState, value: initialValue, timerSeconds: initialTimerSeconds = 0, onTimerChange }: { taskId: string, state:TimerState; value:string, timerSeconds?: number, onTimerChange?: (state: TimerState, value: string) => void }) {
+  const isMobile = useIsMobile();
   const [state, setState] = useState(initialState);
   const [seconds, setSeconds] = useState(initialTimerSeconds);
 
@@ -507,28 +509,37 @@ export function TimerButton({ taskId, state: initialState, value: initialValue, 
     }
   };
 
+  const btnSize = isMobile ? 34 : 20;
+  const innerCircleSize = isMobile ? 22 : 20;
+
   if (state==="running") return (
-    <div style={{ display:"flex", alignItems:"center", gap:5, marginLeft:"auto" }}>
-      <button onClick={handleToggle} style={{ width:20, height:20, borderRadius:"50%", background:"#7C5AC2", border:"none", display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer", flexShrink:0, padding:0 }}>
-        <div style={{ display:"flex", gap:2 }}><div style={{ width:2, height:7, background:"#fff", borderRadius:1 }}/><div style={{ width:2, height:7, background:"#fff", borderRadius:1 }}/></div>
+    <div style={{ display:"flex", alignItems:"center", gap: isMobile ? 2 : 5, marginLeft:"auto", flexShrink: 0 }}>
+      <button type="button" onClick={handleToggle} aria-label="Pausar cronômetro" style={{ width:btnSize, height:btnSize, borderRadius:"50%", background: isMobile ? "transparent" : "#7C5AC2", border:"none", display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer", flexShrink:0, padding:0 }}>
+        <span style={{ width:innerCircleSize, height:innerCircleSize, borderRadius:"50%", background:"#7C5AC2", display:"flex", alignItems:"center", justifyContent:"center" }}>
+          <div style={{ display:"flex", gap:2 }}><div style={{ width:2, height:7, background:"#fff", borderRadius:1 }}/><div style={{ width:2, height:7, background:"#fff", borderRadius:1 }}/></div>
+        </span>
       </button>
-      <span style={{ fontSize:11, color:"#7C5AC2", fontWeight:600, whiteSpace:"nowrap" }}>{displayValue}</span>
+      <span className="tabular-nums" style={{ fontSize:11, color:"#7C5AC2", fontWeight:600, whiteSpace:"nowrap" }}>{displayValue}</span>
     </div>
   );
   if (state==="overtime") return (
-    <div style={{ display:"flex", alignItems:"center", gap:5, marginLeft:"auto" }}>
-      <button onClick={handleToggle} style={{ width:20, height:20, borderRadius:"50%", background:"transparent", border:"1.5px solid #ef4444", display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer", padding:0 }}>
-        <div style={{ width:0, height:0, borderTop:"3.5px solid transparent", borderBottom:"3.5px solid transparent", borderLeft:"5.5px solid #ef4444", marginLeft:1 }}/>
+    <div style={{ display:"flex", alignItems:"center", gap: isMobile ? 2 : 5, marginLeft:"auto", flexShrink: 0 }}>
+      <button type="button" onClick={handleToggle} aria-label="Iniciar cronômetro" style={{ width:btnSize, height:btnSize, borderRadius:"50%", background:"transparent", border: isMobile ? "none" : "1.5px solid #ef4444", display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer", flexShrink:0, padding:0 }}>
+        <span style={{ width:innerCircleSize, height:innerCircleSize, borderRadius:"50%", border: isMobile ? "1.5px solid #ef4444" : "none", display:"flex", alignItems:"center", justifyContent:"center" }}>
+          <div style={{ width:0, height:0, borderTop:"3.5px solid transparent", borderBottom:"3.5px solid transparent", borderLeft:"5.5px solid #ef4444", marginLeft:1 }}/>
+        </span>
       </button>
-      <span style={{ fontSize:11, color:"#ef4444", fontWeight:600, whiteSpace:"nowrap" }}>{displayValue}</span>
+      <span className="tabular-nums" style={{ fontSize:11, color:"#ef4444", fontWeight:600, whiteSpace:"nowrap" }}>{displayValue}</span>
     </div>
   );
   return (
-    <div style={{ display:"flex", alignItems:"center", gap:5, marginLeft:"auto" }}>
-      <button onClick={handleToggle} style={{ width:20, height:20, borderRadius:"50%", background:"transparent", border:"1.5px solid #3a3a3a", display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer", padding:0 }}>
-        <div style={{ width:0, height:0, borderTop:"3.5px solid transparent", borderBottom:"3.5px solid transparent", borderLeft:"5px solid #4a4a4a", marginLeft:1 }}/>
+    <div style={{ display:"flex", alignItems:"center", gap: isMobile ? 2 : 5, marginLeft:"auto", flexShrink: 0 }}>
+      <button type="button" onClick={handleToggle} aria-label="Iniciar cronômetro" style={{ width:btnSize, height:btnSize, borderRadius:"50%", background:"transparent", border: isMobile ? "none" : "1.5px solid #3a3a3a", display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer", flexShrink:0, padding:0 }}>
+        <span style={{ width:innerCircleSize, height:innerCircleSize, borderRadius:"50%", border: isMobile ? "1.5px solid #52525b" : "none", display:"flex", alignItems:"center", justifyContent:"center" }}>
+          <div style={{ width:0, height:0, borderTop:"3.5px solid transparent", borderBottom:"3.5px solid transparent", borderLeft:"5px solid #6b7280", marginLeft:1 }}/>
+        </span>
       </button>
-      <span style={{ fontSize:11, color:"#4a4a4a" }}>{displayValue}</span>
+      <span className="tabular-nums" style={{ fontSize:11, color:"#6b7280", whiteSpace:"nowrap" }}>{displayValue}</span>
     </div>
   );
 }
@@ -623,36 +634,37 @@ function TaskCard({ task, ghost=false }: { task:Task; ghost?:boolean }) {
                         border: "1px solid rgba(124,90,194,0.35)",
                         borderRadius: 7,
                         cursor: "pointer",
-                        minHeight: 32,
-                        padding: "4px 9px",
+                        minHeight: 36,
+                        padding: "4px 10px",
                         display: "inline-flex",
                         alignItems: "center",
                         color: "#ddd6fe",
-                        fontSize: 11,
+                        fontSize: 11.5,
                         fontWeight: 600,
+                        whiteSpace: "nowrap",
                       }}
                       title="Mover de etapa"
                     >
                       Mover
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className="ios-tap"
-                    aria-label="Abrir Tarefa"
-                    onMouseDown={e=>e.stopPropagation()}
-                    onClick={e=>{ e.stopPropagation(); onCardClick(task); }}
-                    style={{
-                      background:"transparent", border:"none", cursor:"pointer",
-                      padding: isMobile ? 6 : 2,
-                      minWidth: isMobile ? 32 : undefined,
-                      minHeight: isMobile ? 32 : undefined,
-                      display: "inline-flex", alignItems: "center", justifyContent: "center",
-                    }}
-                    title="Abrir Tarefa"
-                  >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" style={{ opacity: isMobile ? 0.8 : hovered ? 0.7 : 0.2, transition:"opacity 0.15s", color:"#9ca3af" }}><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
-                  </button>
+                  {!isMobile && (
+                    <button
+                      type="button"
+                      className="ios-tap"
+                      aria-label="Abrir Tarefa"
+                      onMouseDown={e=>e.stopPropagation()}
+                      onClick={e=>{ e.stopPropagation(); onCardClick(task); }}
+                      style={{
+                        background:"transparent", border:"none", cursor:"pointer",
+                        padding: 2,
+                        display: "inline-flex", alignItems: "center", justifyContent: "center",
+                      }}
+                      title="Abrir Tarefa"
+                    >
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" style={{ opacity: hovered ? 0.7 : 0.2, transition:"opacity 0.15s", color:"#9ca3af" }}><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="ios-tap"
@@ -662,8 +674,8 @@ function TaskCard({ task, ghost=false }: { task:Task; ghost?:boolean }) {
                     style={{
                       background:"transparent", border:"none", cursor:"pointer",
                       padding: isMobile ? 6 : 2,
-                      minWidth: isMobile ? 32 : undefined,
-                      minHeight: isMobile ? 32 : undefined,
+                      minWidth: isMobile ? 36 : undefined,
+                      minHeight: isMobile ? 36 : undefined,
                       display: "inline-flex", alignItems: "center", justifyContent: "center",
                     }}
                     title="Excluir Tarefa"
@@ -763,7 +775,7 @@ function TaskCard({ task, ghost=false }: { task:Task; ghost?:boolean }) {
 function FloatingCard({ drag, task }: { drag: DragState; task: Task }) {
   const x = drag.mouseX - drag.offsetX;
   const y = drag.mouseY - drag.offsetY;
-  return (
+  return createPortal(
     <div style={{
       position:"fixed", left:0, top:0, width:drag.cardW, zIndex:9999,
       pointerEvents:"none",
@@ -802,7 +814,8 @@ function FloatingCard({ drag, task }: { drag: DragState; task: Task }) {
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -1071,7 +1084,7 @@ function BoardColumn({ col, onTaskCreated, fullWidthMobile = false }: { col: Col
             style={{
               background: "transparent", border: "none", color: "#8e8e93", cursor: "pointer",
               fontSize: 18, lineHeight: 1, transition: "color 0.15s",
-              minWidth: isMobile ? 40 : 28, minHeight: isMobile ? 40 : 28,
+              minWidth: isMobile ? 44 : 28, minHeight: isMobile ? 44 : 28,
               display: "inline-flex", alignItems: "center", justifyContent: "center",
             }}
             title="Criar Nova Tarefa"
@@ -1084,7 +1097,7 @@ function BoardColumn({ col, onTaskCreated, fullWidthMobile = false }: { col: Col
             style={{
               background: "transparent", border: "none", color: "#8e8e93", cursor: "pointer",
               letterSpacing: 1, fontSize: 14, transition: "color 0.15s",
-              minWidth: isMobile ? 40 : 28, minHeight: isMobile ? 40 : 28,
+              minWidth: isMobile ? 44 : 28, minHeight: isMobile ? 44 : 28,
               display: "inline-flex", alignItems: "center", justifyContent: "center",
             }}
             title="Editar Etapa"
@@ -1128,7 +1141,7 @@ function BoardColumn({ col, onTaskCreated, fullWidthMobile = false }: { col: Col
                   className="btn-tactile ios-tap"
                   onMouseDown={e => e.preventDefault()}
                   onClick={() => handleQuickSave()}
-                  style={{ minHeight: isMobile ? 40 : 30, padding: "6px 14px", borderRadius: 8, background: "linear-gradient(135deg,#7C5AC2,#6044a8)", border: "none", color: "#fff", fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}
+                  style={{ minHeight: isMobile ? 44 : 30, padding: "6px 14px", borderRadius: 8, background: "linear-gradient(135deg,#7C5AC2,#6044a8)", border: "none", color: "#fff", fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}
                 >Criar</button>
                 <button
                   type="button"
@@ -1136,7 +1149,7 @@ function BoardColumn({ col, onTaskCreated, fullWidthMobile = false }: { col: Col
                   onMouseDown={e => { e.preventDefault(); quickCanceledRef.current = true; }}
                   onTouchStart={() => { quickCanceledRef.current = true; }}
                   onClick={() => { quickCanceledRef.current = false; setQuickAdd(false); setQuickTitle(""); }}
-                  style={{ minHeight: isMobile ? 40 : 30, padding: "6px 12px", borderRadius: 8, background: "transparent", border: "1px solid rgba(255,255,255,0.12)", color: "#a1a1aa", fontSize: 12, cursor: "pointer", fontFamily: "inherit" }}
+                  style={{ minHeight: isMobile ? 44 : 30, padding: "6px 12px", borderRadius: 8, background: "transparent", border: "1px solid rgba(255,255,255,0.12)", color: "#a1a1aa", fontSize: 12, cursor: "pointer", fontFamily: "inherit" }}
                 >Cancelar</button>
                 {!isMobile && <span style={{ fontSize: 10, color: "#52525b", marginLeft: "auto" }}>Enter para salvar</span>}
               </div>
@@ -1465,7 +1478,7 @@ function Board() {
                     onClick={() => setSelectedMobileColId(pill.id)}
                     style={{
                       position: "relative",
-                      minHeight: 38,
+                      minHeight: 44,
                       padding: "6px 14px",
                       borderRadius: 20,
                       border: "1px solid transparent",
@@ -1506,8 +1519,8 @@ function Board() {
             minHeight: 0,
             overflowX: isMobile && selectedMobileColId !== "all" ? "hidden" : "auto",
             overflowY: "auto",
-            scrollSnapType: isMobile && selectedMobileColId === "all" ? "x mandatory" : undefined,
-            padding: isMobile ? "14px 14px 24px" : "18px 20px",
+            scrollSnapType: isMobile && selectedMobileColId === "all" ? "x proximity" : undefined,
+            padding: isMobile ? "14px calc(14px + var(--sar)) 32px calc(14px + var(--sal))" : "18px 20px",
             display: "flex",
             gap: isMobile ? 12 : 16,
             alignItems: "flex-start",
@@ -2056,52 +2069,110 @@ const STATUS_OPTIONS = [
 ];
 
 function StatusDropdown({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const isMobile = useIsMobile();
   const [open, setOpen] = useState(false);
   const current = STATUS_OPTIONS.find(o => o.value === value) ?? STATUS_OPTIONS[0];
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    if (isMobile) return;
     const handler = (e: Event) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false); };
     document.addEventListener("pointerdown", handler);
     return () => document.removeEventListener("pointerdown", handler);
-  }, []);
+  }, [isMobile]);
 
   return (
-    <div ref={ref} style={{ position: "relative", marginLeft: 10 }}>
-      <div
+    <div ref={ref} style={{ position: "relative", marginLeft: isMobile ? 0 : 10, flexShrink: 0 }}>
+      <button
+        type="button"
+        className="ios-tap"
         onClick={() => setOpen(!open)}
-        style={{ display: "flex", alignItems: "center", gap: 7, padding: "4px 10px 4px 8px", background: current.bg, border: `1px solid ${current.border}`, borderRadius: 20, cursor: "pointer", transition: "all 0.15s", userSelect: "none" }}
+        style={{
+          display: "inline-flex",
+          alignItems: "center",
+          gap: isMobile ? 5 : 7,
+          minHeight: isMobile ? 36 : undefined,
+          padding: isMobile ? "4px 8px 4px 7px" : "4px 10px 4px 8px",
+          background: current.bg,
+          border: `1px solid ${current.border}`,
+          borderRadius: 20,
+          cursor: "pointer",
+          transition: "all 0.15s",
+          userSelect: "none",
+          whiteSpace: "nowrap",
+        }}
       >
         <span style={{ width: 7, height: 7, borderRadius: "50%", background: current.color, flexShrink: 0 }} />
-        <span style={{ fontSize: 12, fontWeight: 600, color: current.color }}>{current.label}</span>
-        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke={current.color} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ transition: "transform 0.2s", transform: open ? "rotate(180deg)" : "" }}><path d="M6 9l6 6 6-6"/></svg>
-      </div>
-      <AnimatePresence>
-        {open && (
-          <motion.div
-            key="status-dropdown-list"
-            variants={dropdownVariants}
-            initial="hidden"
-            animate="visible"
-            exit="exit"
-            style={{ position: "absolute", top: "calc(100% + 8px)", left: 0, background: "rgba(20,20,24,0.97)", backdropFilter: "blur(12px)", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 10, boxShadow: "0 16px 48px rgba(0,0,0,0.7), 0 0 0 1px rgba(255,255,255,0.04)", zIndex: 9999, overflow: "hidden", minWidth: 150 }}
-          >
-            {STATUS_OPTIONS.map(opt => (
-              <div
-                key={opt.value}
-                onClick={() => { onChange(opt.value); setOpen(false); }}
-                style={{ display: "flex", alignItems: "center", gap: 9, padding: "10px 14px", cursor: "pointer", background: opt.value === value ? opt.bg : "transparent", transition: "background 0.12s", borderBottom: "1px solid rgba(255,255,255,0.04)" }}
-                onMouseEnter={e => { if (opt.value !== value) e.currentTarget.style.background = "rgba(255,255,255,0.05)"; }}
-                onMouseLeave={e => { if (opt.value !== value) e.currentTarget.style.background = "transparent"; }}
-              >
-                <span style={{ width: 8, height: 8, borderRadius: "50%", background: opt.color, flexShrink: 0 }} />
-                <span style={{ fontSize: 12, color: opt.value === value ? opt.color : "#d4d4d8", fontWeight: opt.value === value ? 600 : 500 }}>{opt.label}</span>
-                {opt.value === value && <Check size={13} style={{ marginLeft: "auto", color: opt.color }} />}
-              </div>
-            ))}
-          </motion.div>
-        )}
-      </AnimatePresence>
+        <span style={{ fontSize: isMobile ? 11.5 : 12, fontWeight: 600, color: current.color, whiteSpace: "nowrap" }}>{current.label}</span>
+        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke={current.color} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, transition: "transform 0.2s", transform: open ? "rotate(180deg)" : "" }}><path d="M6 9l6 6 6-6"/></svg>
+      </button>
+      {isMobile ? (
+        <ResponsiveSheet
+          open={open}
+          onClose={() => setOpen(false)}
+          title="Status do Projeto"
+          mobileVariant="sheet"
+          layer="sheet"
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {STATUS_OPTIONS.map(opt => {
+              const active = opt.value === value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className="ios-tap"
+                  onClick={() => { onChange(opt.value); setOpen(false); }}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    width: "100%",
+                    minHeight: 48,
+                    padding: "10px 14px",
+                    borderRadius: 12,
+                    cursor: "pointer",
+                    background: active ? opt.bg : "rgba(255,255,255,0.03)",
+                    border: active ? `1px solid ${opt.border}` : "1px solid rgba(255,255,255,0.08)",
+                    textAlign: "left",
+                  }}
+                >
+                  <span style={{ width: 9, height: 9, borderRadius: "50%", background: opt.color, flexShrink: 0 }} />
+                  <span style={{ fontSize: 14, color: active ? opt.color : "#e4e4e7", fontWeight: active ? 600 : 500, flex: 1 }}>{opt.label}</span>
+                  {active && <Check size={16} style={{ color: opt.color, flexShrink: 0 }} />}
+                </button>
+              );
+            })}
+          </div>
+        </ResponsiveSheet>
+      ) : (
+        <AnimatePresence>
+          {open && (
+            <motion.div
+              key="status-dropdown-list"
+              variants={dropdownVariants}
+              initial="hidden"
+              animate="visible"
+              exit="exit"
+              style={{ position: "absolute", top: "calc(100% + 8px)", left: 0, background: "rgba(20,20,24,0.97)", backdropFilter: "blur(12px)", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 10, boxShadow: "0 16px 48px rgba(0,0,0,0.7), 0 0 0 1px rgba(255,255,255,0.04)", zIndex: 9999, overflow: "hidden", minWidth: 150 }}
+            >
+              {STATUS_OPTIONS.map(opt => (
+                <div
+                  key={opt.value}
+                  onClick={() => { onChange(opt.value); setOpen(false); }}
+                  style={{ display: "flex", alignItems: "center", gap: 9, padding: "10px 14px", cursor: "pointer", background: opt.value === value ? opt.bg : "transparent", transition: "background 0.12s", borderBottom: "1px solid rgba(255,255,255,0.04)" }}
+                  onMouseEnter={e => { if (opt.value !== value) e.currentTarget.style.background = "rgba(255,255,255,0.05)"; }}
+                  onMouseLeave={e => { if (opt.value !== value) e.currentTarget.style.background = "transparent"; }}
+                >
+                  <span style={{ width: 8, height: 8, borderRadius: "50%", background: opt.color, flexShrink: 0 }} />
+                  <span style={{ fontSize: 12, color: opt.value === value ? opt.color : "#d4d4d8", fontWeight: opt.value === value ? 600 : 500 }}>{opt.label}</span>
+                  {opt.value === value && <Check size={13} style={{ marginLeft: "auto", color: opt.color }} />}
+                </div>
+              ))}
+            </motion.div>
+          )}
+        </AnimatePresence>
+      )}
     </div>
   );
 }
@@ -2178,8 +2249,8 @@ function MobileBottomNav({
               justifyContent: "center",
               gap: 3,
               minHeight: 48,
-              minWidth: 44,
-              padding: "4px 6px",
+              minWidth: 0,
+              padding: "4px 2px",
               cursor: "pointer",
               color: isActive ? "#A78BFA" : "#8e8e93",
               flex: 1,
@@ -2211,10 +2282,14 @@ function MobileBottomNav({
             </div>
             <span
               style={{
-                fontSize: 10.5,
+                fontSize: 10,
                 fontWeight: isActive ? 600 : 500,
                 letterSpacing: "-0.2px",
                 lineHeight: 1.1,
+                whiteSpace: "nowrap",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                maxWidth: "100%",
               }}
             >
               {tab.label}
@@ -2586,7 +2661,19 @@ function Header() {
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [otherMembers, setOtherMembers] = useState<any[]>([]);
+  const profileMenuRef = useRef<HTMLDivElement>(null);
   const isProjectView = sidebarModule === "project" && activeProject;
+
+  useEffect(() => {
+    if (!profileMenuOpen) return;
+    const handleOutside = (e: PointerEvent) => {
+      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target as Node)) {
+        setProfileMenuOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", handleOutside);
+    return () => document.removeEventListener("pointerdown", handleOutside);
+  }, [profileMenuOpen]);
 
   useEffect(() => {
     if (!token || !user) return;
@@ -2624,8 +2711,8 @@ function Header() {
                 background: "rgba(255,255,255,0.06)",
                 border: "1px solid rgba(255,255,255,0.1)",
                 borderRadius: 10,
-                width: 40,
-                height: 40,
+                width: 44,
+                height: 44,
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
@@ -2642,9 +2729,9 @@ function Header() {
 
           {isProjectView ? (
             <>
-              <div style={{ width: isMobile ? 30 : 36, height: isMobile ? 30 : 36, borderRadius:8, background: activeProject.icon ? `url(${activeProject.icon}) center/cover` : activeProject.color, display:"flex", alignItems:"center", justifyContent:"center", fontSize: isMobile ? 13 : 15, fontWeight:700, color:"#fff", flexShrink:0 }}>{!activeProject.icon && activeProject.name[0]}</div>
-              <div style={{ display:"flex", alignItems:"center", gap:5, cursor:"pointer", position:"relative", minWidth: 0 }} onClick={() => setShowDropdown(!showDropdown)}>
-                <span style={{ fontSize: isMobile ? 14 : 16, fontWeight:700, color:"#f0f0f0", maxWidth: isMobile ? 120 : "none", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{activeProject.name}</span>
+              <div style={{ width: isMobile ? 28 : 36, height: isMobile ? 28 : 36, borderRadius:8, background: activeProject.icon ? `url(${activeProject.icon}) center/cover` : activeProject.color, display:"flex", alignItems:"center", justifyContent:"center", fontSize: isMobile ? 12 : 15, fontWeight:700, color:"#fff", flexShrink:0 }}>{!activeProject.icon && activeProject.name[0]}</div>
+              <div style={{ display:"flex", alignItems:"center", gap:4, cursor:"pointer", position:"relative", minWidth: 0, flex: isMobile ? "1 1 auto" : undefined, minHeight: isMobile ? 44 : undefined }} onClick={() => setShowDropdown(!showDropdown)}>
+                <span style={{ fontSize: isMobile ? 14 : 16, fontWeight:700, color:"#f0f0f0", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>{activeProject.name}</span>
                 <svg width="13" height="13" viewBox="0 0 13 13" fill="none" style={{ flexShrink: 0 }}><path d="M3 5l3.5 3.5L10 5" stroke="#777" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/></svg>
                 {!isMobile && (
                   <AnimatePresence>
@@ -2761,7 +2848,7 @@ function Header() {
             <AvatarCluster assignees={otherMembers} size={28} />
           )}
           {user && (
-            <div style={{ position: "relative" }}>
+            <div ref={profileMenuRef} style={{ position: "relative" }}>
               <button
                 type="button"
                 className="ios-tap"
@@ -2772,8 +2859,8 @@ function Header() {
                   gap: isMobile ? 0 : 8,
                   background:"rgba(255,255,255,0.04)", border:"1px solid rgba(255,255,255,0.08)",
                   borderRadius:22,
-                  minWidth: isMobile ? 40 : undefined,
-                  minHeight: isMobile ? 40 : undefined,
+                  minWidth: isMobile ? 44 : undefined,
+                  minHeight: isMobile ? 44 : undefined,
                   padding: isMobile ? "4px" : "5px 12px 5px 6px",
                   cursor: "pointer", transition: "all 0.15s",
                 }}
@@ -2787,14 +2874,14 @@ function Header() {
               <AnimatePresence>
                 {profileMenuOpen && (
                   <>
-                    <div style={{ position: "fixed", top:0, left:0, right:0, bottom:0, zIndex: 90 }} onClick={() => setProfileMenuOpen(false)} />
+                    {!isMobile && <div style={{ position: "fixed", top:0, left:0, right:0, bottom:0, zIndex: 90 }} onClick={() => setProfileMenuOpen(false)} />}
                     <motion.div
                       key="profile-menu-dropdown"
                       variants={dropdownVariants}
                       initial="hidden"
                       animate="visible"
                       exit="exit"
-                      style={{ position: "absolute", top: "calc(100% + 8px)", right: 0, background: "rgba(18,18,22,0.97)", backdropFilter: "blur(16px)", WebkitBackdropFilter: "blur(16px)", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 14, boxShadow: "0 16px 48px rgba(0,0,0,0.8)", zIndex: 100, minWidth: 220, overflow:"hidden" }}
+                      style={{ position: "absolute", top: "calc(100% + 8px)", right: 0, background: "rgba(18,18,22,0.97)", backdropFilter: "blur(16px)", WebkitBackdropFilter: "blur(16px)", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 14, boxShadow: "0 16px 48px rgba(0,0,0,0.8)", zIndex: 100, minWidth: 220, maxWidth: "calc(100vw - 24px)", overflow:"hidden" }}
                     >
                       {/* Profile Header */}
                       {(() => {
@@ -2816,7 +2903,7 @@ function Header() {
                       <div style={{ padding:"6px" }}>
                         <div 
                           onClick={() => { setProfileMenuOpen(false); setProfileModalOpen(true); }}
-                          style={{ padding: "9px 12px", borderRadius: 7, cursor: "pointer", fontSize: 13, color: "#ccc", transition: "all 0.1s", display:"flex", alignItems:"center", gap:8 }}
+                          style={{ padding: "9px 12px", minHeight: isMobile ? 44 : undefined, borderRadius: 7, cursor: "pointer", fontSize: 13, color: "#ccc", transition: "all 0.1s", display:"flex", alignItems:"center", gap:8 }}
                           onMouseEnter={e => e.currentTarget.style.background="rgba(255,255,255,0.05)"} onMouseLeave={e => e.currentTarget.style.background="transparent"}
                         >
                           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
@@ -2824,7 +2911,7 @@ function Header() {
                         </div>
                         <div 
                           onClick={logout}
-                          style={{ padding: "9px 12px", borderRadius: 7, cursor: "pointer", fontSize: 13, color: "#ef4444", transition: "all 0.1s", display:"flex", alignItems:"center", gap:8 }}
+                          style={{ padding: "9px 12px", minHeight: isMobile ? 44 : undefined, borderRadius: 7, cursor: "pointer", fontSize: 13, color: "#ef4444", transition: "all 0.1s", display:"flex", alignItems:"center", gap:8 }}
                           onMouseEnter={e => e.currentTarget.style.background="rgba(239,68,68,0.08)"} onMouseLeave={e => e.currentTarget.style.background="transparent"}
                         >
                           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
@@ -2865,7 +2952,7 @@ function Header() {
                 }}
                 style={{
                   position: "relative",
-                  minHeight: isMobile ? 42 : 36,
+                  minHeight: isMobile ? 44 : 36,
                   padding: isMobile ? "8px 12px" : "8px 14px",
                   background: "transparent",
                   border: "none",
@@ -2942,9 +3029,9 @@ const STYLES = `
   input[type=number] {
     -moz-appearance: textfield;
   }
-  @media (max-width: 768px) {
+  @media (max-width: 767px) {
     .responsive-page-pad {
-      padding: 14px calc(14px + var(--sar, 0px)) 24px calc(14px + var(--sal, 0px));
+      padding: 14px calc(14px + var(--sar, 0px)) 32px calc(14px + var(--sal, 0px));
     }
   }
 `;
@@ -2998,9 +3085,9 @@ function MainContent() {
   return (
     <motion.div
       key={contentKey}
-      initial={isMonitoramento ? { opacity: 0 } : { opacity: 0, y: 6 }}
-      animate={isMonitoramento ? { opacity: 1 } : { opacity: 1, y: 0 }}
-      transition={{ duration: isMonitoramento ? 0.15 : 0.2, ease: MOTION_EASE.iosSheet }}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={{ duration: isMonitoramento ? 0.14 : 0.18, ease: MOTION_EASE.iosSheet }}
       style={{
         flex: 1,
         display: "flex",
@@ -3010,7 +3097,6 @@ function MainContent() {
         width: "100%",
         height: "100%",
         overflow: "hidden",
-        willChange: "transform, opacity",
       }}
     >
       {renderModule()}
@@ -3121,10 +3207,12 @@ export function TeltechLedger() {
       <style>{STYLES}</style>
       <div style={isMobile ? {
         position: "fixed",
-        inset: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+        left: 0,
         width: "100%",
         maxWidth: "100vw",
-        height: "100%",
         display: "flex",
         flexDirection: "column",
         background: "#111113",
@@ -3167,26 +3255,17 @@ export function TeltechLedger() {
           </div>
         </div>
 
-        {/* Mobile Bottom Navigation com transição suave (sem corte ao entrar/sair do chat) */}
-        <AnimatePresence initial={false}>
-          {isMobile && !hideMobileNav && (
-            <motion.div
-              key="mobile-bottom-nav-wrap"
-              initial={{ opacity: 0, y: 56 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 56, pointerEvents: "none" as const }}
-              transition={{ duration: 0.22, ease: MOTION_EASE.iosSheet }}
-              style={{ width: "100%", flexShrink: 0, willChange: "transform, opacity" }}
-            >
-              <MobileBottomNav
-                activeModule={sidebarModule}
-                onOpenDrawer={() => setMobileDrawerOpen(true)}
-                activeProject={activeProject}
-                projects={projects}
-              />
-            </motion.div>
-          )}
-        </AnimatePresence>
+        {/* Mobile Bottom Navigation ancorada na base sem espaço fantasma */}
+        {isMobile && !hideMobileNav && (
+          <div style={{ width: "100%", flexShrink: 0 }}>
+            <MobileBottomNav
+              activeModule={sidebarModule}
+              onOpenDrawer={() => setMobileDrawerOpen(true)}
+              activeProject={activeProject}
+              projects={projects}
+            />
+          </div>
+        )}
       </div>
 
       {/* Mobile-Only Bottom Sheet Menu (substitui Drawer lateral no iOS) */}

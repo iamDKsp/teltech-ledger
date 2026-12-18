@@ -77,6 +77,8 @@ export interface SettleTransactionInput {
   paymentMethod?: string | null;
   receiptUrl?: string | null;
   paymentNotes?: string | null;
+  /** Explicit toggle: true sends WhatsApp receipt to client (if eligible), false suppresses it. */
+  sendClientReceipt?: boolean;
   actor: AuditActor;
 }
 
@@ -86,6 +88,7 @@ export interface SettleTransactionResult {
   partial: boolean;
   accountIdUsed: string | null;
   referralOutcome: ReferralPaymentOutcome | null;
+  clientReceiptQueued: boolean;
 }
 
 export async function settleTransactionInTx(
@@ -264,6 +267,7 @@ export async function settleTransactionInTx(
       accountId: targetAccountId,
       paymentMethod: paymentMethodDb,
       paymentNotes: input.paymentNotes ?? null,
+      sendClientReceipt: input.sendClientReceipt ?? null,
     },
     beforeJson: existing as unknown as Record<string, unknown>,
     afterJson: {
@@ -281,6 +285,7 @@ export async function settleTransactionInTx(
   });
 
   // Trigger WhatsApp notifications inside the same transaction
+  let clientReceiptQueued = false;
   if (updated.type === "outflow") {
     if (updated.costType === "partner_withdrawal") {
       await enqueueWithdrawalAlert(tx, input.workspaceId, updated, input.actor.userId ?? null);
@@ -289,7 +294,9 @@ export async function settleTransactionInTx(
     }
   } else if (updated.type === "inflow") {
     if (updated.clientId) {
-      await enqueuePaymentReceipt(tx, input.workspaceId, updated);
+      clientReceiptQueued = await enqueuePaymentReceipt(tx, input.workspaceId, updated, {
+        sendClientReceipt: input.sendClientReceipt,
+      });
     } else {
       await enqueueMovementAlert(tx, input.workspaceId, updated, input.actor.userId ?? null, "paid");
     }
@@ -301,6 +308,7 @@ export async function settleTransactionInTx(
     partial: isPartial,
     accountIdUsed: targetAccountId,
     referralOutcome,
+    clientReceiptQueued,
   };
 }
 

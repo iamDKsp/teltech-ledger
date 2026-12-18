@@ -18,7 +18,15 @@ import {
   parsePagination,
 } from "../services/finance-format";
 import { settleTransaction } from "../services/finance-domain";
-import { requeueMessage } from "../services/whatsapp-automation";
+import { INTERNAL_PARTNER_ALERT_KINDS, requeueMessage } from "../services/whatsapp-automation";
+import {
+  assertClientMessageDecisionConfirmed,
+  evaluateClientReceiptEligibility,
+  loadClientMessagingSettings,
+  parseOptionalClientMessageArg,
+  resolveClientMessageDecision,
+} from "../services/client-messaging-policy";
+import { composeReceipt } from "../services/whatsapp-compose";
 import {
   canonicalBrazilianPhone,
   checkWhatsAppNumber,
@@ -203,6 +211,8 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
               chave_pix_configurada: Boolean(settings[0].pixKey),
               nome_assistente: settings[0].assistantName,
               limite_diario: settings[0].dailyMessageLimit,
+              recibo_automatico_ativo: settings[0].receiptEnabled,
+              perguntar_antes_enviar_cliente: settings[0].confirmBeforeClientMessage,
             }
           : null,
       };
@@ -394,6 +404,7 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
         midia_base64: { type: "string", description: "Conteúdo base64 opcional da mídia (até 10 MB)." },
         nome_arquivo: { type: "string" },
         mime_type: { type: "string" },
+        enviar_mensagem_cliente: { type: "boolean", description: "true envia ao cliente; false cancela o envio. Obrigatório se perguntar_antes_enviar_cliente estiver ativo." },
         ...CONFIRM_PROPS,
       },
     },
@@ -418,6 +429,18 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
       const hasMedia = Boolean((typeof args.midia_url === "string" && args.midia_url.trim()) || (typeof args.midia_base64 === "string" && args.midia_base64.trim()));
       if (!texto && !hasMedia) throw new FinanceDomainError("validacao", "Informe 'texto' ou uma mídia ('midia_url' / 'midia_base64').");
 
+      const explicitSend = parseOptionalClientMessageArg(args.enviar_mensagem_cliente);
+      const policySettings = await loadClientMessagingSettings(wsId);
+      const decision = resolveClientMessageDecision({
+        explicitSend,
+        wouldSendClientMessage: true,
+        confirmBeforeClientMessage: policySettings.confirmBeforeClientMessage,
+        recipientName: clientName,
+        recipientPhone: normalized,
+        messageKindLabel: hasMedia ? "mensagem com mídia" : "mensagem de texto",
+        previewText: texto || (args.nome_arquivo ? `[Mídia: ${String(args.nome_arquivo)}]` : "[Mídia]"),
+      });
+
       if (!ctx.confirmed) {
         return buildDryRunResponse(
           "whatsapp_enviar_mensagem",
@@ -428,8 +451,22 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
             texto: texto || null,
             tem_midia: hasMedia,
             nome_arquivo: args.nome_arquivo ?? null,
+            mensagem_cliente: decision.mcpPreview,
           },
+          decision.dryRunAviso ? [decision.dryRunAviso] : [],
         );
+      }
+
+      assertClientMessageDecisionConfirmed(decision, "whatsapp_enviar_mensagem");
+      if (!decision.shouldSend) {
+        return {
+          ok: true,
+          dry_run: false,
+          confirmado: true,
+          mensagem_enviada: false,
+          enviar_mensagem_cliente: false,
+          motivo: "Envio ao cliente desativado (enviar_mensagem_cliente=false).",
+        };
       }
 
       if (hasMedia) {
@@ -487,6 +524,7 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
         valor: { type: ["number", "string"], description: "Valor em reais (ex.: 300.00)." },
         descricao: { type: "string", description: "Descrição exibida junto ao Pix." },
         lancamento_id: { type: "string", description: "UUID opcional do lançamento financeiro associado." },
+        enviar_mensagem_cliente: { type: "boolean", description: "true envia o Pix ao cliente; false cancela o envio. Obrigatório se perguntar_antes_enviar_cliente estiver ativo." },
         ...CONFIRM_PROPS,
       },
       required: ["valor"],
@@ -522,13 +560,43 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
       });
       const text = `Segue o Pix referente a *${descricao}* no valor de *${formatBRL(amountCents)}*:\n\n🔑 Chave Pix: ${settings.pixKey}\n\n📋 Pix Copia e Cola:\n${payload}`;
 
+      const explicitSend = parseOptionalClientMessageArg(args.enviar_mensagem_cliente);
+      const decision = resolveClientMessageDecision({
+        explicitSend,
+        wouldSendClientMessage: true,
+        confirmBeforeClientMessage: settings.confirmBeforeClientMessage ?? true,
+        recipientName: clientName,
+        recipientPhone: normalized,
+        messageKindLabel: "cobrança Pix",
+        previewText: text,
+      });
+
       if (!ctx.confirmed) {
-        return buildDryRunResponse("whatsapp_enviar_pix", `Enviar cobrança Pix de ${formatBRL(amountCents)} para ${clientName ?? normalized}`, {
-          telefone: normalized,
-          valor: moneyFields(amountCents),
-          descricao,
-          previa_mensagem: text,
-        });
+        return buildDryRunResponse(
+          "whatsapp_enviar_pix",
+          `Enviar cobrança Pix de ${formatBRL(amountCents)} para ${clientName ?? normalized}`,
+          {
+            telefone: normalized,
+            valor: moneyFields(amountCents),
+            descricao,
+            previa_mensagem: text,
+            mensagem_cliente: decision.mcpPreview,
+          },
+          decision.dryRunAviso ? [decision.dryRunAviso] : [],
+        );
+      }
+
+      assertClientMessageDecisionConfirmed(decision, "whatsapp_enviar_pix");
+      if (!decision.shouldSend) {
+        return {
+          ok: true,
+          dry_run: false,
+          confirmado: true,
+          mensagem_enviada: false,
+          enviar_mensagem_cliente: false,
+          motivo: "Envio ao cliente desativado (enviar_mensagem_cliente=false).",
+          payload_pix: payload,
+        };
       }
 
       const sent = await sendManualTextMessage(wsId, normalized, text, {
@@ -557,6 +625,7 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
         cliente_id: { type: "string", description: "UUID do cliente (para alternar_opt_in)." },
         opt_in: { type: "boolean", description: "Novo valor de opt-in WhatsApp do cliente." },
         lancamento_id: { type: "string", description: "UUID do lançamento (para marcar_pago)." },
+        enviar_mensagem_cliente: { type: "boolean", description: "true envia mensagem/recibo ao cliente; false executa sem enviar (ou cancela reenvio)." },
         ...CONFIRM_PROPS,
       },
       required: ["acao"],
@@ -567,14 +636,53 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
 
       if (acao === "reenviar_falha") {
         if (!isUuid(args.mensagem_id)) throw new FinanceDomainError("validacao", "mensagem_id inválido.");
+        const [msg] = await db
+          .select()
+          .from(whatsappMessagesTable)
+          .where(and(eq(whatsappMessagesTable.id, args.mensagem_id), eq(whatsappMessagesTable.workspaceId, wsId)))
+          .limit(1);
+        if (!msg) throw new FinanceDomainError("nao_encontrado", "Mensagem não encontrada.");
+        const isClientMsg = !(INTERNAL_PARTNER_ALERT_KINDS as readonly string[]).includes(msg.kind);
+        const policySettings = await loadClientMessagingSettings(wsId);
+        const explicitSend = parseOptionalClientMessageArg(args.enviar_mensagem_cliente);
+        const decision = resolveClientMessageDecision({
+          explicitSend,
+          wouldSendClientMessage: isClientMsg,
+          confirmBeforeClientMessage: policySettings.confirmBeforeClientMessage,
+          recipientName: msg.senderName ?? null,
+          recipientPhone: msg.recipient,
+          messageKindLabel: "reenvio de mensagem WhatsApp",
+          previewText: msg.body,
+          notEligibleReason: isClientMsg ? null : "Alerta interno para sócio (não é mensagem ao cliente)",
+        });
         if (!ctx.confirmed) {
-          return buildDryRunResponse("whatsapp_conversa_agir", `Reenfileirar mensagem WhatsApp ${args.mensagem_id} para reenvio`, {
+          return buildDryRunResponse(
+            "whatsapp_conversa_agir",
+            `Reenfileirar mensagem WhatsApp ${args.mensagem_id} para reenvio`,
+            {
+              mensagem_id: args.mensagem_id,
+              destinatario: msg.recipient,
+              tipo: msg.kind,
+              mensagem_cliente: decision.mcpPreview,
+            },
+            decision.dryRunAviso ? [decision.dryRunAviso] : [],
+          );
+        }
+        assertClientMessageDecisionConfirmed(decision, "whatsapp_conversa_agir");
+        if (isClientMsg && !decision.shouldSend) {
+          return {
+            ok: true,
+            dry_run: false,
+            confirmado: true,
+            mensagem_enviada: false,
+            enviar_mensagem_cliente: false,
             mensagem_id: args.mensagem_id,
-          });
+            motivo: "Reenvio ao cliente cancelado (enviar_mensagem_cliente=false).",
+          };
         }
         const res = await requeueMessage(wsId, args.mensagem_id);
         if (!res.ok) throw new FinanceDomainError("conflito_estado", res.reason || "Não foi possível reenfileirar a mensagem.");
-        return { ok: true, dry_run: false, confirmado: true, mensagem_id: args.mensagem_id };
+        return { ok: true, dry_run: false, confirmado: true, mensagem_id: args.mensagem_id, enviar_mensagem_cliente: isClientMsg ? true : undefined };
       }
 
       if (acao === "alternar_opt_in") {
@@ -603,19 +711,66 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
           .where(and(eq(financialTransactionsTable.id, args.lancamento_id), eq(financialTransactionsTable.workspaceId, wsId), isNull(financialTransactionsTable.deletedAt)))
           .limit(1);
         if (!tx) throw new FinanceDomainError("nao_encontrado", "Lançamento não encontrado.");
+        const [client] = tx.clientId
+          ? await db.select().from(clientsTable).where(and(eq(clientsTable.id, tx.clientId), eq(clientsTable.workspaceId, wsId))).limit(1)
+          : [];
+        const policySettings = await loadClientMessagingSettings(wsId);
+        const eligibility = tx.type === "inflow" && client
+          ? evaluateClientReceiptEligibility(client, policySettings)
+          : { eligible: false, reason: "Lançamento sem recibo para cliente", recipientPhone: null };
+        const receiptPreview = eligibility.eligible && client
+          ? composeReceipt(
+              {
+                description: tx.description,
+                amount: tx.amount,
+                paidAt: new Date(),
+                installmentNumber: tx.installmentNumber,
+                installmentsTotal: tx.installmentsTotal,
+              },
+              client,
+              policySettings,
+            ).text
+          : null;
+        const explicitSend = parseOptionalClientMessageArg(args.enviar_mensagem_cliente);
+        const decision = resolveClientMessageDecision({
+          explicitSend,
+          wouldSendClientMessage: eligibility.eligible,
+          confirmBeforeClientMessage: policySettings.confirmBeforeClientMessage,
+          defaultWhenUnconfirmed: policySettings.receiptEnabled,
+          recipientName: client?.name ?? null,
+          recipientPhone: eligibility.recipientPhone,
+          messageKindLabel: "recibo de pagamento",
+          previewText: receiptPreview,
+          notEligibleReason: eligibility.reason,
+        });
         if (!ctx.confirmed) {
-          return buildDryRunResponse("whatsapp_conversa_agir", `Baixar lançamento "${tx.description}" (${formatBRL(tx.amount)})`, {
-            lancamento_id: tx.id,
-            descricao: tx.description,
-            valor: moneyFields(tx.amount),
-          });
+          return buildDryRunResponse(
+            "whatsapp_conversa_agir",
+            `Baixar lançamento "${tx.description}" (${formatBRL(tx.amount)})`,
+            {
+              lancamento_id: tx.id,
+              descricao: tx.description,
+              valor: moneyFields(tx.amount),
+              mensagem_cliente: decision.mcpPreview,
+            },
+            decision.dryRunAviso ? [decision.dryRunAviso] : [],
+          );
         }
+        assertClientMessageDecisionConfirmed(decision, "whatsapp_conversa_agir");
         const settled = await settleTransaction({
           workspaceId: wsId,
           transactionId: tx.id,
+          sendClientReceipt: decision.shouldSend,
           actor: ctx.actor,
         });
-        return { ok: true, dry_run: false, confirmado: true, baixa: settled };
+        return {
+          ok: true,
+          dry_run: false,
+          confirmado: true,
+          enviar_mensagem_cliente: decision.shouldSend,
+          mensagem_cliente_enviada: settled.clientReceiptQueued,
+          baixa: settled,
+        };
       }
 
       throw new FinanceDomainError("validacao", `Ação inválida: ${acao}`);
@@ -843,6 +998,7 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
         nome_empresa: { type: "string" },
         limite_diario: { type: "number" },
         recibo_automatico: { type: "boolean" },
+        perguntar_antes_enviar_cliente: { type: "boolean", description: "Global enable/disable: true exige enviar_mensagem_cliente=true|false antes de enviar mensagem ao cliente." },
         alertas_despesas: { type: "boolean" },
         alertas_retiradas: { type: "boolean" },
         alertas_movimentacoes: { type: "boolean" },
@@ -891,6 +1047,7 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
         if (args.nome_empresa !== undefined) updates.companyName = String(args.nome_empresa).trim();
         if (args.limite_diario !== undefined) updates.dailyMessageLimit = Math.max(1, Math.round(Number(args.limite_diario)));
         if (args.recibo_automatico !== undefined) updates.receiptEnabled = Boolean(args.recibo_automatico);
+        if (args.perguntar_antes_enviar_cliente !== undefined) updates.confirmBeforeClientMessage = Boolean(args.perguntar_antes_enviar_cliente);
         if (args.alertas_despesas !== undefined) updates.expenseAlertsEnabled = Boolean(args.alertas_despesas);
         if (args.alertas_retiradas !== undefined) updates.withdrawalAlertsEnabled = Boolean(args.alertas_retiradas);
         if (args.alertas_movimentacoes !== undefined) updates.movementAlertsEnabled = Boolean(args.alertas_movimentacoes);

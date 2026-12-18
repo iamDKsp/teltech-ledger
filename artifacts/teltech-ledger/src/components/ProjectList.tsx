@@ -173,19 +173,21 @@ function TaskRow({ task, colId, columns, isMobile, isTouch, onTaskClick, onDelet
           cursor: "pointer",
         }}
       >
-        {/* Row 1: Stage + Title + Delete */}
-        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          <StageDropdown currentColumnId={colId} columns={columns} onMove={(targetId) => onMoveTask(task.id, targetId)} isMobile />
+        {/* Row 1: Title + Delete */}
+        <div style={{ display: "flex", alignItems: "flex-start", gap: 8, minWidth: 0 }}>
           <span
             style={{
-              fontSize: 14,
+              fontSize: 14.5,
               fontWeight: 600,
               color: "#ececef",
               flex: 1,
               minWidth: 0,
+              lineHeight: 1.35,
+              overflowWrap: "anywhere",
+              display: "-webkit-box",
+              WebkitLineClamp: 2,
+              WebkitBoxOrient: "vertical",
               overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
             }}
           >
             {task.title || <span style={{ color: "#555", fontStyle: "italic" }}>(Sem Título)</span>}
@@ -200,8 +202,8 @@ function TaskRow({ task, colId, columns, isMobile, isTouch, onTaskClick, onDelet
               border: "1px solid rgba(239,68,68,0.18)",
               borderRadius: 8,
               cursor: "pointer",
-              width: 38,
-              height: 38,
+              width: 44,
+              height: 44,
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
@@ -216,12 +218,11 @@ function TaskRow({ task, colId, columns, isMobile, isTouch, onTaskClick, onDelet
           </button>
         </div>
 
-        {/* Row 2: Tags */}
-        {task.tags && task.tags.length > 0 && (
-          <div style={{ display: "flex", gap: 4, flexWrap: "wrap", paddingLeft: 2 }}>
-            {task.tags.map(t => <TagBadge key={t.label} tag={t} />)}
-          </div>
-        )}
+        {/* Row 2: Stage + Tags */}
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <StageDropdown currentColumnId={colId} columns={columns} onMove={(targetId) => onMoveTask(task.id, targetId)} isMobile />
+          {task.tags && task.tags.map(t => <TagBadge key={t.label} tag={t} />)}
+        </div>
 
         {/* Row 3: Meta & Timer */}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, fontSize: 11, color: "#888", marginTop: 2 }}>

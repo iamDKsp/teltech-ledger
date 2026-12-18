@@ -521,13 +521,13 @@ export function SalesWizardModal({
                         disabled={milestones.length <= 1}
                         onClick={() => setMilestones(milestones.filter((_, j) => j !== i))}
                         aria-label="Remover marco"
-                        style={{ background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.2)", borderRadius: 8, color: milestones.length <= 1 ? "#555" : "#f87171", cursor: milestones.length <= 1 ? "not-allowed" : "pointer", width: 40, height: 40, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}
+                        style={{ background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.2)", borderRadius: 8, color: milestones.length <= 1 ? "#555" : "#f87171", cursor: milestones.length <= 1 ? "not-allowed" : "pointer", width: 44, height: 44, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}
                         title="Remover marco"
                       >
                         <Trash2 size={15} />
                       </button>
                     </div>
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr", gap: 8 }}>
                       <div>
                         <label style={labelStyle}>Valor (R$)</label>
                         <input type="text" inputMode="decimal" value={m.amount} placeholder="0,00" onChange={(e) => setMilestones(milestones.map((x, j) => (j === i ? { ...x, amount: e.target.value } : x)))} style={inputStyle} />
@@ -568,7 +568,7 @@ export function SalesWizardModal({
                 type="button"
                 className="ios-tap"
                 onClick={() => setMilestones([...milestones, { label: "", amount: "", dueDate: "" }])}
-                style={{ alignSelf: "flex-start", minHeight: isMobile ? 40 : 32, display: "inline-flex", alignItems: "center", gap: 5, padding: "6px 12px", borderRadius: 8, background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.1)", color: "#ccc", fontSize: 12, cursor: "pointer" }}
+                style={{ alignSelf: "flex-start", minHeight: isMobile ? 44 : 32, display: "inline-flex", alignItems: "center", gap: 5, padding: "6px 12px", borderRadius: 8, background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.1)", color: "#ccc", fontSize: 12, cursor: "pointer" }}
               >
                 <Plus size={12} /> Adicionar marco
               </button>
@@ -596,7 +596,7 @@ export function SalesWizardModal({
             {startOpt && <div style={{ fontSize: 11, color: "#777", marginTop: 4 }}>{startOpt.help}</div>}
           </div>
 
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 12 }}>
+          <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "repeat(auto-fit, minmax(150px, 1fr))", gap: 12 }}>
             {(startMode === "with_entry" || startMode === "after_entry" || startMode === "after_delivery") && (
               <div>
                 <label style={labelStyle}>Dia de vencimento (1–28)</label>

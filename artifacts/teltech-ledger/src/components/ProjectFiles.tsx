@@ -51,7 +51,7 @@ export function ProjectFiles({ projectId }: { projectId: string }) {
     return <File size={24} color="#7C5AC2" />;
   };
 
-  if (loading) return <FileGridSkeleton viewMode={viewMode} />;
+  if (loading) return <FileGridSkeleton viewMode={viewMode} isMobile={isMobile} />;
   if (error) {
     return (
       <div className="ios-scroll-y" style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 24, gap: 12, textAlign: "center" }}>
@@ -67,7 +67,7 @@ export function ProjectFiles({ projectId }: { projectId: string }) {
     <div
       className="ios-scroll-y"
       style={{
-        padding: isMobile ? "14px calc(14px + var(--sar)) 28px calc(14px + var(--sal))" : 24,
+        padding: isMobile ? "14px calc(14px + var(--sar)) 36px calc(14px + var(--sal))" : 24,
         display: "flex",
         flexDirection: "column",
         gap: isMobile ? 16 : 24,
@@ -91,7 +91,7 @@ export function ProjectFiles({ projectId }: { projectId: string }) {
             alignItems: "center",
             background: "#232326",
             padding: "6px 10px",
-            minHeight: isMobile ? 42 : 36,
+            minHeight: isMobile ? 44 : 36,
             borderRadius: 10,
             border: "1px solid #313136",
             boxSizing: "border-box",
@@ -150,7 +150,7 @@ export function ProjectFiles({ projectId }: { projectId: string }) {
         <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: "40px 16px", color: "#a1a1aa", textAlign: "center", background: "#161619", borderRadius: 12, border: "1px dashed rgba(255,255,255,0.08)" }}>
           <Search size={32} style={{ marginBottom: 10, opacity: 0.5 }} />
           <p style={{ fontSize: 14, margin: "0 0 8px", color: "#e4e4e7" }}>Nenhum arquivo encontrado para "{searchTerm}"</p>
-          <button type="button" className="ios-tap" onClick={() => setSearchTerm("")} style={{ minHeight: 40, padding: "6px 14px", borderRadius: 8, background: "rgba(124,90,194,0.15)", border: "1px solid rgba(124,90,194,0.3)", color: "#c4b5fd", fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+          <button type="button" className="ios-tap" onClick={() => setSearchTerm("")} style={{ minHeight: 44, padding: "6px 14px", borderRadius: 8, background: "rgba(124,90,194,0.15)", border: "1px solid rgba(124,90,194,0.3)", color: "#c4b5fd", fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
             Limpar busca
           </button>
         </div>

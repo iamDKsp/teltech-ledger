@@ -11,6 +11,12 @@ import {
   renderLeadCadenceBody,
 } from "../services/lead-cadence";
 import { triggerImmediateWorker } from "../services/whatsapp-automation";
+import {
+  assertClientMessageDecisionConfirmed,
+  loadClientMessagingSettings,
+  parseOptionalClientMessageArg,
+  resolveClientMessageDecision,
+} from "../services/client-messaging-policy";
 import { assertScope, buildDryRunResponse, isUuid } from "./helpers";
 import type { McpToolDefinition } from "./types";
 
@@ -196,6 +202,7 @@ export const LEADS_TOOLS: McpToolDefinition[] = [
         nome: { type: "string" },
         telefone: { type: "string" },
         email: { type: "string" },
+        enviar_mensagem_cliente: { type: "boolean", description: "Em enviar_agora/simular: true envia/inicia cadência WhatsApp; false cancela envio ou cria lead pausado." },
         ...CONFIRM_PROPS,
       },
       required: ["acao"],
@@ -258,15 +265,45 @@ export const LEADS_TOOLS: McpToolDefinition[] = [
           { assistantName: "Nexus", companyName: "Teltech" },
         );
 
+        const policySettings = await loadClientMessagingSettings(wsId);
+        const explicitSend = parseOptionalClientMessageArg(args.enviar_mensagem_cliente);
+        const decision = resolveClientMessageDecision({
+          explicitSend,
+          wouldSendClientMessage: true,
+          confirmBeforeClientMessage: policySettings.confirmBeforeClientMessage,
+          recipientName: lead.name,
+          recipientPhone: lead.phone,
+          messageKindLabel: `passo ${step.stepOrder} ("${step.title}") da cadência`,
+          previewText: renderedBody,
+        });
+
         if (!ctx.confirmed) {
-          return buildDryRunResponse("lead_demo_agir", `Disparar passo ${step.stepOrder} ("${step.title}") no WhatsApp para o lead "${lead.name}" (${lead.phone})`, {
-            lead_id: lead.id,
-            nome: lead.name,
-            telefone: lead.phone,
-            passo: step.stepOrder,
-            titulo_passo: step.title,
-            previa_mensagem: renderedBody,
-          });
+          return buildDryRunResponse(
+            "lead_demo_agir",
+            `Disparar passo ${step.stepOrder} ("${step.title}") no WhatsApp para o lead "${lead.name}" (${lead.phone})`,
+            {
+              lead_id: lead.id,
+              nome: lead.name,
+              telefone: lead.phone,
+              passo: step.stepOrder,
+              titulo_passo: step.title,
+              previa_mensagem: renderedBody,
+              mensagem_cliente: decision.mcpPreview,
+            },
+            decision.dryRunAviso ? [decision.dryRunAviso] : [],
+          );
+        }
+
+        assertClientMessageDecisionConfirmed(decision, "lead_demo_agir");
+        if (!decision.shouldSend) {
+          return {
+            ok: true,
+            dry_run: false,
+            confirmado: true,
+            mensagem_enviada: false,
+            enviar_mensagem_cliente: false,
+            motivo: "Disparo ao lead desativado (enviar_mensagem_cliente=false).",
+          };
         }
 
         const canonical = canonicalLeadPhone(lead.phone) || lead.phone;
@@ -292,6 +329,8 @@ export const LEADS_TOOLS: McpToolDefinition[] = [
           ok: true,
           dry_run: false,
           confirmado: true,
+          enviar_mensagem_cliente: true,
+          mensagem_enviada: true,
           mensagem_enfileirada: { id: queued.id, lead: lead.name, telefone: canonical, passo: step.stepOrder, status: queued.status },
         };
       }
@@ -305,17 +344,37 @@ export const LEADS_TOOLS: McpToolDefinition[] = [
         const source = typeof args.origem === "string" && args.origem.trim() ? args.origem.trim() : "pdv_lojista";
         const sourceLabel = typeof args.origem_label === "string" && args.origem_label.trim() ? args.origem_label.trim() : "PDV Lojista";
 
+        const policySettings = await loadClientMessagingSettings(wsId);
+        const explicitSend = parseOptionalClientMessageArg(args.enviar_mensagem_cliente);
+        const decision = resolveClientMessageDecision({
+          explicitSend,
+          wouldSendClientMessage: true,
+          confirmBeforeClientMessage: policySettings.confirmBeforeClientMessage,
+          recipientName: nome,
+          recipientPhone: normalized,
+          messageKindLabel: `cadência automática WhatsApp (${sourceLabel})`,
+        });
+
         if (!ctx.confirmed) {
-          return buildDryRunResponse("lead_demo_agir", `Simular entrada do lead "${nome}" (${normalized}) na origem "${source}"`, {
-            nome,
-            telefone: normalized,
-            email: args.email ?? null,
-            origem: source,
-            origem_label: sourceLabel,
-          });
+          return buildDryRunResponse(
+            "lead_demo_agir",
+            `Simular entrada do lead "${nome}" (${normalized}) na origem "${source}"`,
+            {
+              nome,
+              telefone: normalized,
+              email: args.email ?? null,
+              origem: source,
+              origem_label: sourceLabel,
+              mensagem_cliente: decision.mcpPreview,
+            },
+            decision.dryRunAviso ? [decision.dryRunAviso] : [],
+          );
         }
 
+        assertClientMessageDecisionConfirmed(decision, "lead_demo_agir");
+
         await ensureCadenceStepsForSource(db, wsId, source, sourceLabel);
+        const startCadence = decision.shouldSend;
         const [created] = await db
           .insert(demoLeadsTable)
           .values({
@@ -326,15 +385,23 @@ export const LEADS_TOOLS: McpToolDefinition[] = [
             name: nome,
             phone: normalized,
             email: typeof args.email === "string" ? args.email.trim() || null : null,
-            status: "active_cadence",
+            status: startCadence ? "active_cadence" : "paused",
+            pauseReason: startCadence ? null : "Envio automático desativado (enviar_mensagem_cliente=false)",
             currentStep: 0,
             nextStepOrder: 1,
-            nextStepAt: new Date(Date.now() + 2 * 60_000),
+            nextStepAt: startCadence ? new Date(Date.now() + 2 * 60_000) : null,
             notes: typeof args.notas === "string" ? args.notas : "Simulado via MCP",
           })
           .returning();
 
-        return { ok: true, dry_run: false, confirmado: true, lead: { id: created.id, nome: created.name, telefone: created.phone, origem: created.source } };
+        return {
+          ok: true,
+          dry_run: false,
+          confirmado: true,
+          enviar_mensagem_cliente: startCadence,
+          cadencia_iniciada: startCadence,
+          lead: { id: created.id, nome: created.name, telefone: created.phone, origem: created.source, status: created.status },
+        };
       }
 
       throw new FinanceDomainError("validacao", `Ação inválida: ${acao}`);
