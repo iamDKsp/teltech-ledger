@@ -535,8 +535,8 @@ export const READ_TOOLS: McpToolDefinition[] = [
         external_id: { type: "string", description: "Filtra por ID externo/legado exato" },
         natureza_lancamento: {
           type: "string",
-          enum: ["operacional", "ajuste_conciliacao", "transferencia_reserva", "todos"],
-          description: "Filtra por natureza contábil (operacional, ajuste_conciliacao ou transferencia_reserva).",
+          enum: ["operacional", "pro_labore", "ajuste_conciliacao", "transferencia_reserva", "todos"],
+          description: "Filtra por natureza contábil (operacional, pro_labore, ajuste_conciliacao ou transferencia_reserva).",
         },
         busca: { type: "string" },
         incluir_excluidos: { type: "boolean", default: false },
@@ -1519,6 +1519,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
         marketing: moneyFields(dre.marketingExpenses),
         impostos_pagos: moneyFields(dre.taxPaidExpenses),
         investimentos: moneyFields(dre.investments),
+        despesas_operacionais_totais: moneyFields(dre.totalOperatingExpenses),
         pro_labore_dividendos: moneyFields(dre.partnerWithdrawals),
         lucro_liquido: moneyFields(dre.netProfit),
         margem_bruta_percentual: dre.grossMarginPercent,
@@ -1744,7 +1745,7 @@ export const READ_TOOLS: McpToolDefinition[] = [
       return {
         socios: partners.map((p) => {
           const pTxs = txs.filter((t) => t.partnerId === p.id);
-          const retiradasPagas = pTxs.filter((t) => t.costType === "partner_withdrawal" && t.status === "paid").reduce((s, t) => s + t.amount, 0);
+          const retiradasPagas = pTxs.filter((t) => (t.costType === "partner_withdrawal" || t.entryKind === "prolabore") && t.status === "paid").reduce((s, t) => s + t.amount, 0);
           const reembolsosPendentes = pTxs.filter((t) => t.isReimbursement && t.status === "pending").reduce((s, t) => s + t.amount, 0);
           const reembolsosPagos = pTxs.filter((t) => t.isReimbursement && t.status === "paid").reduce((s, t) => s + t.amount, 0);
           return {

@@ -14,7 +14,10 @@ import {
 } from "@workspace/db";
 import { and, eq, gte, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import { logger } from "../lib/logger";
-import { isNonBillableClientType } from "./finance-format";
+import {
+  formatTimestampSaoPaulo,
+  isNonBillableClientType,
+} from "./finance-format";
 import {
   canonicalBrazilianPhone,
   classifyWhatsAppProviderError,
@@ -654,7 +657,6 @@ async function revalidate(message: typeof whatsappMessagesTable.$inferSelect): P
   const settings = await loadSettings(db, message.workspaceId);
   if (message.kind !== "manual_billing") {
     if (!settings?.autoBillingEnabled) return { skip: "Cobrança automática desativada" };
-    if (!settings.pixKey?.trim()) return { skip: "Chave Pix não configurada" };
     if (!message.dedupeKey.endsWith(`:${dueDay(transaction.dueDate)}`)) {
       return { skip: "Vencimento alterado após enfileiramento" };
     }
@@ -664,8 +666,6 @@ async function revalidate(message: typeof whatsappMessagesTable.$inferSelect): P
       (message.kind === "billing_overdue" && (settings.daysAfterDue <= 0 || delta !== -settings.daysAfterDue))) {
       return { skip: "Vencimento alterado ou janela de envio encerrada" };
     }
-  } else if (!settings?.pixKey?.trim()) {
-    return { skip: "Chave Pix não configurada" };
   }
   const composed = composeBilling(message.kind as BillingKind, transaction, client, settings);
   return { recipient, body: storedBody(composed), message: composed };
@@ -796,12 +796,91 @@ let schedulerTimer: ReturnType<typeof setInterval> | null = null;
 let workerTimer: ReturnType<typeof setInterval> | null = null;
 let sessionWatchdogTimer: ReturnType<typeof setInterval> | null = null;
 let schedulerBusy = false;
+
+interface SchedulerRuntimeState {
+  startedAt: Date | null;
+  lastTickAt: Date | null;
+  lastTickOk: boolean | null;
+  lastError: string | null;
+  totalTicks: number;
+  lastEnqueuedBilling: number;
+  lastEnqueuedLeads: number;
+  lastLoggedDaySP: string | null;
+}
+
+const schedulerState: SchedulerRuntimeState = {
+  startedAt: null,
+  lastTickAt: null,
+  lastTickOk: null,
+  lastError: null,
+  totalTicks: 0,
+  lastEnqueuedBilling: 0,
+  lastEnqueuedLeads: 0,
+  lastLoggedDaySP: null,
+};
+
+export function getBillingSchedulerTelemetry() {
+  return {
+    ativo: Boolean(schedulerTimer),
+    worker_ativo: Boolean(workerTimer),
+    intervalo_ms: 60_000,
+    iniciado_em: formatTimestampSaoPaulo(schedulerState.startedAt),
+    ultimo_ciclo_em: formatTimestampSaoPaulo(schedulerState.lastTickAt),
+    ultimo_ciclo_ok: schedulerState.lastTickOk,
+    ultimo_erro: schedulerState.lastError,
+    total_ciclos: schedulerState.totalTicks,
+    ultimo_enfileirados_cobranca: schedulerState.lastEnqueuedBilling,
+    ultimo_enfileirados_leads: schedulerState.lastEnqueuedLeads,
+  };
+}
+
 async function scheduleTick(): Promise<void> {
   if (schedulerBusy) return;
   schedulerBusy = true;
+  const tickNow = new Date();
+  const spDay = saoPauloNow(tickNow).date;
+  let enqueuedBilling = 0;
+  let enqueuedLeads = 0;
   try {
-    const enqueuedBilling = await enqueueDailyBilling();
-    const enqueuedLeads = await enqueueDueLeadCadenceMessages();
+    try {
+      enqueuedBilling = await enqueueDailyBilling();
+    } catch (billingErr: any) {
+      schedulerState.lastTickAt = tickNow;
+      schedulerState.lastTickOk = false;
+      schedulerState.lastError = billingErr?.message ?? String(billingErr);
+      schedulerState.totalTicks += 1;
+      logger.error({ err: billingErr }, "WhatsApp daily billing scheduler tick failed");
+    }
+
+    try {
+      enqueuedLeads = await enqueueDueLeadCadenceMessages();
+    } catch (leadsErr: any) {
+      logger.error({ err: leadsErr }, "WhatsApp lead cadence scheduler tick failed");
+    }
+
+    schedulerState.lastTickAt = tickNow;
+    if (schedulerState.lastError === null || enqueuedBilling >= 0) {
+      schedulerState.lastTickOk = true;
+      schedulerState.lastError = null;
+    }
+    schedulerState.totalTicks += 1;
+    schedulerState.lastEnqueuedBilling = enqueuedBilling;
+    schedulerState.lastEnqueuedLeads = enqueuedLeads;
+
+    if (enqueuedBilling > 0 || enqueuedLeads > 0 || schedulerState.lastLoggedDaySP !== spDay) {
+      schedulerState.lastLoggedDaySP = spDay;
+      logger.info(
+        {
+          dateSP: spDay,
+          hourSP: saoPauloNow(tickNow).hour,
+          enqueuedBilling,
+          enqueuedLeads,
+          totalTicks: schedulerState.totalTicks,
+        },
+        "WhatsApp billing scheduler tick completed",
+      );
+    }
+
     if (enqueuedBilling > 0 || enqueuedLeads > 0) {
       triggerImmediateWorker();
     }
@@ -839,6 +918,7 @@ export async function startWhatsAppAutomation(): Promise<void> {
   }, 5_000);
   bootRetry.unref?.();
 
+  schedulerState.startedAt = new Date();
   sessionWatchdogTimer = setInterval(() => {
     void restoreWhatsAppSessions().catch((error) =>
       logger.error({ err: error }, "WhatsApp session watchdog failed")
@@ -853,6 +933,7 @@ export async function startWhatsAppAutomation(): Promise<void> {
   sessionWatchdogTimer.unref?.();
   schedulerTimer.unref?.();
   workerTimer.unref?.();
+  logger.info({ schedulerIntervalMs: 60_000, workerIntervalMs: 5_000 }, "WhatsApp billing scheduler and outbox worker started");
   void scheduleTick().catch((error) => logger.error({ err: error }, "WhatsApp initial scheduler failed"));
   void processNextMessage().catch((error) => logger.error({ err: error }, "WhatsApp initial worker failed"));
 }

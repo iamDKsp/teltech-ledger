@@ -42,6 +42,8 @@ function makeSettings(overrides: Partial<WhatsappSettings> = {}): WhatsappSettin
     sendOnDueDate: true,
     daysAfterDue: 3,
     dailySendHour: 10,
+    sendOnWeekends: true,
+    consolidateSameDayBilling: true,
     pixKey: "14998364338",
     internalAlertPhone: null,
     withdrawalAlertsEnabled: false,

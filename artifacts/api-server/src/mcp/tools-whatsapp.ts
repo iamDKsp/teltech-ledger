@@ -18,7 +18,7 @@ import {
   parsePagination,
 } from "../services/finance-format";
 import { settleTransaction } from "../services/finance-domain";
-import { INTERNAL_PARTNER_ALERT_KINDS, requeueMessage } from "../services/whatsapp-automation";
+import { INTERNAL_PARTNER_ALERT_KINDS, getBillingSchedulerTelemetry, requeueMessage } from "../services/whatsapp-automation";
 import {
   assertClientMessageDecisionConfirmed,
   evaluateClientReceiptEligibility,
@@ -26,7 +26,7 @@ import {
   parseOptionalClientMessageArg,
   resolveClientMessageDecision,
 } from "../services/client-messaging-policy";
-import { composeReceipt } from "../services/whatsapp-compose";
+import { composePreview, composeReceipt, storedBody } from "../services/whatsapp-compose";
 import {
   canonicalBrazilianPhone,
   checkWhatsAppNumber,
@@ -51,8 +51,10 @@ import {
   BILLING_STATUSES_MCP,
   QUEUED_DB_STATUSES,
   createDbBillingMonitorDeps,
+  diagnoseBillingRule,
   getDetailedWhatsAppStatus,
   listBillingMessages,
+  runDailyBillingRule,
   type BillingMonitorDeps,
 } from "../services/whatsapp-billing-monitor";
 import { assertScope, buildDryRunResponse, isUuid, requireReason } from "./helpers";
@@ -177,11 +179,12 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
     inputSchema: { type: "object", properties: {} },
     async execute(_args, ctx) {
       const wsId = ctx.principal.workspaceId;
-      const [status, detailed, msgs, settings] = await Promise.all([
+      const [status, detailed, msgs, settings, diag] = await Promise.all([
         getWhatsAppStatus(wsId),
         getDetailedWhatsAppStatus(wsId),
         db.select().from(whatsappMessagesTable).where(eq(whatsappMessagesTable.workspaceId, wsId)).orderBy(desc(whatsappMessagesTable.createdAt)).limit(500),
         db.select().from(whatsappSettingsTable).where(eq(whatsappSettingsTable.workspaceId, wsId)).limit(1),
+        diagnoseBillingRule(wsId).catch(() => null),
       ]);
 
       const unread = msgs.filter((m) => m.direction === "inbound" && !m.isRead);
@@ -190,6 +193,7 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
       const phones = new Set(
         msgs.map((m) => canonicalBrazilianPhone(m.direction === "inbound" ? m.senderPhone : m.recipient)).filter(Boolean),
       );
+      const cfg = settings[0] ?? null;
 
       return {
         conexao: status,
@@ -201,20 +205,29 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
           mensagens_na_fila: queued.length,
           mensagens_com_falha: failed.length,
         },
-        configuracoes_resumo: settings[0]
-          ? {
-              cobranca_automatica_ativa: settings[0].autoBillingEnabled,
-              dias_antes_vencimento: settings[0].daysBeforeDue,
-              enviar_no_vencimento: settings[0].sendOnDueDate,
-              dias_apos_vencimento: settings[0].daysAfterDue,
-              hora_envio_diario: settings[0].dailySendHour,
-              chave_pix_configurada: Boolean(settings[0].pixKey),
-              nome_assistente: settings[0].assistantName,
-              limite_diario: settings[0].dailyMessageLimit,
-              recibo_automatico_ativo: settings[0].receiptEnabled,
-              perguntar_antes_enviar_cliente: settings[0].confirmBeforeClientMessage,
-            }
-          : null,
+        configuracoes_resumo: {
+          configuracao_salva_no_banco: Boolean(cfg),
+          cobranca_automatica_ativa: cfg?.autoBillingEnabled ?? false,
+          dias_antes_vencimento: cfg?.daysBeforeDue ?? 3,
+          enviar_no_vencimento: cfg?.sendOnDueDate ?? true,
+          dias_apos_vencimento: cfg?.daysAfterDue ?? 3,
+          hora_envio_diario: cfg?.dailySendHour ?? 10,
+          enviar_fins_de_semana: cfg?.sendOnWeekends ?? true,
+          consolidar_cobrancas_mesmo_dia: cfg?.consolidateSameDayBilling ?? true,
+          cobre_lancamentos_avulsos: true,
+          chave_pix_configurada: Boolean(cfg?.pixKey?.trim()),
+          chave_pix: cfg?.pixKey ?? null,
+          tipo_chave_pix: cfg?.pixKeyType ?? "auto",
+          nome_recebedor_pix: cfg?.pixMerchantName ?? null,
+          modo_envio_pix: cfg?.pixDeliveryMode ?? "native",
+          nome_assistente: cfg?.assistantName ?? "Nexus",
+          nome_empresa: cfg?.companyName ?? "Teltech",
+          limite_diario: cfg?.dailyMessageLimit ?? 100,
+          recibo_automatico_ativo: cfg?.receiptEnabled ?? true,
+          perguntar_antes_enviar_cliente: cfg?.confirmBeforeClientMessage ?? true,
+        },
+        agendador_regua: getBillingSchedulerTelemetry(),
+        diagnostico_regua: diag,
       };
     },
   },
@@ -551,14 +564,15 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
 
       const amountCents = parseMoneyToCents({ valor: args.valor as any, fieldName: "valor" });
       const descricao = typeof args.descricao === "string" && args.descricao.trim() ? args.descricao.trim() : "Pagamento Teltech";
+      const merchantName = settings.pixMerchantName?.trim() || settings.companyName?.trim() || "Teltech";
       const payload = generatePixPayload({
         pixKey: settings.pixKey,
         pixKeyType: (settings.pixKeyType as PixKeyType | "auto") ?? "auto",
         amountCents,
-        merchantName: settings.pixMerchantName ?? settings.companyName ?? "TELTECH",
+        merchantName,
         merchantCity: settings.pixMerchantCity ?? "SAO PAULO",
       });
-      const text = `Segue o Pix referente a *${descricao}* no valor de *${formatBRL(amountCents)}*:\n\n🔑 Chave Pix: ${settings.pixKey}\n\n📋 Pix Copia e Cola:\n${payload}`;
+      const text = `Segue o Pix referente a *${descricao}* no valor de *${formatBRL(amountCents)}*:\n\n🔑 *Chave Pix*: ${settings.pixKey}\n👤 *Recebedor*: ${merchantName}\n\n📋 Pix Copia e Cola:\n${payload}`;
 
       const explicitSend = parseOptionalClientMessageArg(args.enviar_mensagem_cliente);
       const decision = resolveClientMessageDecision({
@@ -954,11 +968,15 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
           throw new FinanceDomainError("validacao", `tipo_template inválido: "${kind}".`, { validos: Object.keys(TEMPLATE_META) });
         }
         const body = resolveTemplate(kind, customTemplates);
-        const vars = sampleVariables(kind, {
-          assistente: settings?.assistantName ?? "Nexus",
-          empresa: settings?.companyName ?? "Teltech",
-        });
-        return { tipo: kind, template_ativo: body, previa_renderizada: renderTemplate(body, vars) };
+        const preview = composePreview(kind, settings ?? {});
+        return {
+          tipo: kind,
+          template_ativo: body,
+          chave_pix_configurada: Boolean(settings?.pixKey?.trim()),
+          nome_recebedor_pix: settings?.pixMerchantName?.trim() || null,
+          previa_renderizada: preview.text,
+          texto_completo_salvo: storedBody(preview),
+        };
       }
 
       return {
@@ -986,14 +1004,20 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
-        acao: { type: "string", enum: ["atualizar_configuracoes", "conectar", "reconectar", "desconectar"] },
+        acao: { type: "string", enum: ["atualizar_configuracoes", "executar_regua_agora", "conectar", "reconectar", "desconectar"] },
         cobranca_automatica_ativa: { type: "boolean" },
         dias_antes_vencimento: { type: "number" },
         enviar_no_vencimento: { type: "boolean" },
         dias_apos_vencimento: { type: "number" },
         hora_envio_diario: { type: "number" },
-        chave_pix: { type: "string" },
+        enviar_fins_de_semana: { type: "boolean", description: "true (padrão) dispara cobranças inclusive aos sábados e domingos; false restringe a dias úteis." },
+        consolidar_cobrancas_mesmo_dia: { type: "boolean", description: "true (padrão) consolida 2+ cobranças do mesmo cliente no mesmo dia em uma única mensagem." },
+        ignorar_horario: { type: "boolean", description: "Usado com acao='executar_regua_agora' para disparar antes da hora_envio_diario." },
+        chave_pix: { type: ["string", "null"] },
         tipo_chave_pix: { type: "string", enum: ["auto", "cpf", "cnpj", "phone", "email", "random"] },
+        nome_recebedor_pix: { type: ["string", "null"], description: "Nome do recebedor exibido na cobrança Pix (sem hardcode)." },
+        cidade_recebedor_pix: { type: ["string", "null"] },
+        modo_envio_pix: { type: "string", enum: ["native", "text"] },
         nome_assistente: { type: "string" },
         nome_empresa: { type: "string" },
         limite_diario: { type: "number" },
@@ -1034,6 +1058,42 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
         return { ok: true, dry_run: false, confirmado: true, desconectado: true, motivo };
       }
 
+      if (acao === "executar_regua_agora") {
+        const ignorarHorario = args.ignorar_horario === true;
+        const diag = await diagnoseBillingRule(wsId);
+        if (!ctx.confirmed) {
+          return buildDryRunResponse(
+            "whatsapp_admin_gerenciar",
+            `Executar régua automática de cobrança agora (${diag.data_sp}, ignorar_horario=${ignorarHorario})`,
+            { acao, ignorar_horario: ignorarHorario, diagnostico: diag },
+            diag.alertas,
+          );
+        }
+        const results = await runDailyBillingRule({
+          workspaceId: wsId,
+          ignoreSendHour: ignorarHorario,
+          schedulerMode: false,
+          processImmediately: true,
+        });
+        return {
+          ok: true,
+          dry_run: false,
+          confirmado: true,
+          total_processadas: results.length,
+          enviadas: results.filter((r) => r.ok && !r.queued).length,
+          enfileiradas: results.filter((r) => r.queued).length,
+          bloqueadas: results.filter((r) => r.blocked).length,
+          erros: results.filter((r) => r.providerError).length,
+          resultados: results.map((r) => ({
+            ok: r.ok,
+            bloqueada: Boolean(r.blocked),
+            motivo: r.reasonCode ?? r.reason ?? null,
+            mensagem_id: r.message?.id ?? null,
+            lancamentos_ids: r.message?.relatedTransactionIds ?? (r.message?.transactionId ? [r.message.transactionId] : []),
+          })),
+        };
+      }
+
       if (acao === "atualizar_configuracoes") {
         const updates: Record<string, unknown> = { updatedAt: new Date() };
         if (args.cobranca_automatica_ativa !== undefined) updates.autoBillingEnabled = Boolean(args.cobranca_automatica_ativa);
@@ -1041,8 +1101,13 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
         if (args.enviar_no_vencimento !== undefined) updates.sendOnDueDate = Boolean(args.enviar_no_vencimento);
         if (args.dias_apos_vencimento !== undefined) updates.daysAfterDue = Math.max(0, Math.round(Number(args.dias_apos_vencimento)));
         if (args.hora_envio_diario !== undefined) updates.dailySendHour = Math.min(23, Math.max(0, Math.round(Number(args.hora_envio_diario))));
+        if (args.enviar_fins_de_semana !== undefined) updates.sendOnWeekends = Boolean(args.enviar_fins_de_semana);
+        if (args.consolidar_cobrancas_mesmo_dia !== undefined) updates.consolidateSameDayBilling = Boolean(args.consolidar_cobrancas_mesmo_dia);
         if (args.chave_pix !== undefined) updates.pixKey = args.chave_pix ? String(args.chave_pix).trim() : null;
         if (args.tipo_chave_pix !== undefined) updates.pixKeyType = String(args.tipo_chave_pix);
+        if (args.nome_recebedor_pix !== undefined) updates.pixMerchantName = args.nome_recebedor_pix ? String(args.nome_recebedor_pix).trim().slice(0, 80) : null;
+        if (args.cidade_recebedor_pix !== undefined) updates.pixMerchantCity = args.cidade_recebedor_pix ? String(args.cidade_recebedor_pix).trim().slice(0, 15) : null;
+        if (args.modo_envio_pix !== undefined) updates.pixDeliveryMode = String(args.modo_envio_pix);
         if (args.nome_assistente !== undefined) updates.assistantName = String(args.nome_assistente).trim();
         if (args.nome_empresa !== undefined) updates.companyName = String(args.nome_empresa).trim();
         if (args.limite_diario !== undefined) updates.dailyMessageLimit = Math.max(1, Math.round(Number(args.limite_diario)));

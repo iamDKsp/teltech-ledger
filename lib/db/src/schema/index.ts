@@ -743,8 +743,8 @@ export const financialTransactionsTable = pgTable("financial_transactions", {
   motivoAbono: text("motivo_abono"),
   abonadoEm: timestamp("abonado_em"),
 
-  // Natureza contábil (operacional vs ajuste de conciliação / transferência de reserva fora da DRE)
-  entryKind: text("entry_kind").notNull().default("operational"), // 'operational' | 'reconciliation_adjustment' | 'reserve_transfer'
+  // Natureza contábil (operacional, pró-labore de sócios, ajuste de conciliação ou transferência de reserva)
+  entryKind: text("entry_kind").notNull().default("operational"), // 'operational' | 'prolabore' | 'reconciliation_adjustment' | 'reserve_transfer'
   excludeFromDre: boolean("exclude_from_dre").notNull().default(false),
   actorLabel: text("actor_label"),
 
@@ -969,6 +969,8 @@ export const whatsappSettingsTable = pgTable("whatsapp_settings", {
   sendOnDueDate: boolean("send_on_due_date").notNull().default(true),
   daysAfterDue: integer("days_after_due").notNull().default(3),
   dailySendHour: integer("daily_send_hour").notNull().default(10),
+  sendOnWeekends: boolean("send_on_weekends").notNull().default(true),
+  consolidateSameDayBilling: boolean("consolidate_same_day_billing").notNull().default(true),
   pixKey: text("pix_key"),
   // Legacy comma-separated list. Superseded by whatsapp_contacts; kept so that
   // existing workspaces keep working until their numbers are migrated.
@@ -1104,6 +1106,7 @@ export const whatsappMessagesTable = pgTable("whatsapp_messages", {
   id: uuid("id").primaryKey().defaultRandom(),
   workspaceId: uuid("workspace_id").notNull().references(() => workspacesTable.id, { onDelete: "cascade" }),
   transactionId: uuid("transaction_id").references(() => financialTransactionsTable.id, { onDelete: "set null" }),
+  relatedTransactionIds: jsonb("related_transaction_ids").$type<string[] | null>(),
   clientId: uuid("client_id").references(() => clientsTable.id, { onDelete: "set null" }),
   demoLeadId: uuid("demo_lead_id").references(() => demoLeadsTable.id, { onDelete: "set null" }),
   cadenceStep: integer("cadence_step"),

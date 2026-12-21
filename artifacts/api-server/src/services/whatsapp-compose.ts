@@ -22,6 +22,7 @@ const clock = new Intl.DateTimeFormat("en-US", {
   month: "2-digit",
   day: "2-digit",
   hour: "2-digit",
+  weekday: "short",
   hourCycle: "h23",
 });
 
@@ -35,9 +36,17 @@ export function money(cents: number): string {
   return currency.format(cents / 100);
 }
 
-export function saoPauloNow(now = new Date()): { date: string; hour: number } {
+export function saoPauloNow(now = new Date()): { date: string; hour: number; weekday: string; isWeekend: boolean } {
   const parts = Object.fromEntries(clock.formatToParts(now).map((part) => [part.type, part.value]));
-  return { date: `${parts.year}-${parts.month}-${parts.day}`, hour: Number(parts.hour) };
+  const weekday = parts.weekday ?? "";
+  const isWeekend = weekday === "Sat" || weekday === "Sun";
+  const rawHour = Number(parts.hour);
+  return {
+    date: `${parts.year}-${parts.month}-${parts.day}`,
+    hour: rawHour === 24 ? 0 : rawHour,
+    weekday,
+    isWeekend,
+  };
 }
 
 export function dueDay(dueDate: Date): string {
@@ -146,15 +155,36 @@ function assembleBilling(input: BillingInput): ComposedMessage {
   const setup = pixSetup(settings);
   const footer = settings?.optOutHintEnabled === false ? undefined : OPT_OUT_FOOTER;
   if (!setup) {
-    return { templateKind: input.templateKind, text: renderTemplate(body, { ...input.vars, pix: "" }), footer };
+    return {
+      templateKind: input.templateKind,
+      text: renderTemplate(body, { ...input.vars, pix: "", chave_pix: "", recebedor_pix: "" }),
+      footer,
+    };
   }
   const mode = settings?.pixDeliveryMode !== "text" && setup.valid ? "native" : "text";
   const textVersion = renderTemplate(body, {
     ...input.vars,
-    pix: pixInstructions({ mode: "text", key: setup.keyDisplay, typeLabel: setup.typeLabel }),
+    chave_pix: setup.keyDisplay,
+    recebedor_pix: setup.merchantName,
+    pix: pixInstructions({
+      mode: "text",
+      key: setup.keyDisplay,
+      typeLabel: setup.typeLabel,
+      merchantName: setup.merchantName,
+    }),
   });
   const text = mode === "native"
-    ? renderTemplate(body, { ...input.vars, pix: pixInstructions({ mode: "native", key: setup.keyDisplay, typeLabel: setup.typeLabel }) })
+    ? renderTemplate(body, {
+        ...input.vars,
+        chave_pix: setup.keyDisplay,
+        recebedor_pix: setup.merchantName,
+        pix: pixInstructions({
+          mode: "native",
+          key: setup.keyDisplay,
+          typeLabel: setup.typeLabel,
+          merchantName: setup.merchantName,
+        }),
+      })
     : textVersion;
   return {
     templateKind: input.templateKind,
@@ -223,6 +253,53 @@ export function composeBilling(
     amountCents: transaction.amount,
     reference: transaction.id,
     description,
+  });
+}
+
+/**
+ * Compõe uma cobrança consolidada quando o mesmo cliente tem 2+ lançamentos
+ * vencendo no mesmo dia/regra, usando exatamente o mesmo template da régua e do envio manual
+ * com a soma total e um único Pix Copia e Cola no valor consolidado.
+ */
+export function composeConsolidatedBilling(
+  kind: BillingKind,
+  transactions: readonly FinancialTransaction[],
+  client: Pick<Client, "name">,
+  settings: SettingsLike,
+  now = new Date(),
+): ComposedMessage {
+  if (transactions.length <= 1) {
+    return composeBilling(kind, transactions[0], client, settings, now);
+  }
+  const sorted = [...transactions].sort((a, b) => {
+    const d = dueDay(a.dueDate).localeCompare(dueDay(b.dueDate));
+    if (d !== 0) return d;
+    if (b.amount !== a.amount) return b.amount - a.amount;
+    return a.id.localeCompare(b.id);
+  });
+  const date = dueDay(sorted[0].dueDate);
+  const delta = dayDifference(date, saoPauloNow(now).date);
+  const totalAmountCents = sorted.reduce((sum, t) => sum + t.amount, 0);
+  const itemsLines = sorted.map((t) => `• ${describeInstallment(t)} — ${money(t.amount)}`).join("\n");
+  const description = `Faturas consolidadas (${sorted.length} itens):\n${itemsLines}`;
+  const reference = sorted.map((t) => t.id.replace(/-/g, "").slice(0, 6)).join("").slice(0, 20) || sorted[0].id;
+
+  return assembleBilling({
+    templateKind: billingTemplateKind(kind, delta),
+    vars: {
+      ...baseVariables(settings, now),
+      cliente: client.name,
+      nome: firstName(client.name),
+      descricao: description,
+      valor: money(totalAmountCents),
+      vencimento: readableDate(date),
+      prazo: deadlinePhrase(delta),
+      atraso: overduePhrase(delta),
+    },
+    settings,
+    amountCents: totalAmountCents,
+    reference,
+    description: `${sorted.length} faturas (${client.name})`,
   });
 }
 

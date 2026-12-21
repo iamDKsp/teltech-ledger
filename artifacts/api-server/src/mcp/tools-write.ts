@@ -102,6 +102,11 @@ import {
 } from "../services/client-messaging-policy";
 import { canonicalBrazilianPhone, normalizeWhatsAppPhone } from "../services/whatsapp-session";
 import {
+  createDbTransactionUpdateDeps,
+  planPendingTransactionUpdate,
+  type TransactionUpdateDeps,
+} from "../services/transaction-update-domain";
+import {
   buildDryRunResponse,
   formatAccountMcp,
   formatTransactionMcp,
@@ -516,7 +521,143 @@ export function createCobrancaEnviarWhatsAppTool(options?: {
   };
 }
 
+export function createLancamentoAtualizarTool(deps?: TransactionUpdateDeps): McpToolDefinition {
+  const resolveDeps = () => deps ?? createDbTransactionUpdateDeps();
+
+  return {
+    name: "lancamento_atualizar",
+    module: "financeiro",
+    description:
+      "Atualiza campos de um lançamento pendente preservando ID, cliente, contrato e histórico (auditoria com ator e antes/depois). Bloqueia liquidado/abonado/cancelado, bloqueia valor e vencimento se já houver cobrança WhatsApp enviada (descrição/observação continuam permitidas), não mexe em saldo/caixa nem DRE realizado, e cancela mensagens enfileiradas obsoletas sem duplicar. Requer confirmado=true.",
+    requiredScope: "financeiro:escrever",
+    isWrite: true,
+    requiresConfirmation: true,
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...WRITE_BASE_PROPS,
+        id: { type: "string", description: "UUID obrigatório do lançamento pendente a atualizar." },
+        descricao: { type: "string" },
+        valor: { type: ["number", "string"], description: "Valor em reais (ex.: 150.50)." },
+        valor_centavos: { type: "integer", minimum: 1, description: "Alternativa exata em centavos." },
+        vencimento: { type: "string", description: "Nova data de vencimento YYYY-MM-DD." },
+        conta_id: {
+          type: "string",
+          description: "UUID da conta, 'conta_geral'/'sem_conta' ou null.",
+        },
+        projeto: { type: "string", description: "UUID, nome ou slug do projeto/produto." },
+        produto: { type: "string", description: "Alias de 'projeto'." },
+        socio_id: { type: "string", description: "Sócio (somente saídas)." },
+        fornecedor: { type: "string", description: "Fornecedor (somente saídas)." },
+        categoria_id: { type: "string" },
+        competencia: { type: "string", description: "Mês de competência YYYY-MM." },
+        natureza_receita: { type: "string", enum: ["recorrente", "pontual"] },
+        tipo_custo_dre: {
+          type: "string",
+          enum: ["operacional_fixa", "cpv", "investimento", "pro_labore_dividendos", "marketing", "impostos_taxas"],
+        },
+        forma_pagamento: {
+          type: "string",
+          enum: ["pix", "boleto", "cartao", "transferencia", "dinheiro"],
+        },
+        comprovante_url: { type: "string" },
+        observacao: { type: "string" },
+        observacao_baixa: { type: "string" },
+        pausar_regua_whatsapp: { type: "boolean" },
+        external_id: { type: "string" },
+        parcela_atual: { type: "integer", minimum: 1 },
+        parcela_total: { type: "integer", minimum: 1 },
+      },
+      required: ["id"],
+    },
+    async execute(args, ctx) {
+      const wsId = ctx.principal.workspaceId;
+      const activeDeps = resolveDeps();
+      const plan = await planPendingTransactionUpdate(wsId, args, activeDeps);
+      const actorDisplay = formatAuditActorDisplay(ctx.actor);
+      const existing = plan.existingMeta.transaction;
+
+      if (!ctx.confirmed) {
+        const avisos: string[] = [];
+        if (plan.queuedMessagesToCancel.length > 0) {
+          avisos.push(
+            `${plan.queuedMessagesToCancel.length} mensagem(ns) de cobrança na fila (não enviada(s)) será(ão) cancelada(s) para evitar disparo com dados antigos ou duplicação.`,
+          );
+        }
+        if (plan.changes.length === 0) {
+          avisos.push("Os valores informados são iguais aos valores atuais; nenhuma alteração efetiva será gravada.");
+        }
+        return buildDryRunResponse(
+          "lancamento_atualizar",
+          `Atualizar lançamento pendente "${existing.description}" (ID ${existing.id}) — ${plan.changes.length} campo(s) alterado(s), sem mexer em saldo/caixa nem DRE realizado.`,
+          {
+            id: existing.id,
+            status_atual: "pendente",
+            cliente_id_preservado: existing.clientId ?? null,
+            contrato_id_preservado: existing.saleId ?? null,
+            ator: actorDisplay,
+            mudancas: plan.changes,
+            alteracoes: plan.diffMap,
+            mensagens_fila_a_cancelar: plan.queuedMessagesToCancel.map((m) => m.id),
+            impacta_saldo_caixa: false,
+            impacta_dre_realizado: false,
+          },
+          avisos,
+        );
+      }
+
+      if (plan.changes.length === 0) {
+        return {
+          dry_run: false,
+          confirmado: true,
+          ator: actorDisplay,
+          lancamento: formatTransactionMcp(plan.existingMeta, todaySaoPauloISO(activeDeps.now())),
+          mudancas: [],
+          alteracoes: {},
+          mensagens_fila_canceladas: [],
+          impacta_saldo_caixa: false,
+          impacta_dre_realizado: false,
+        };
+      }
+
+      const { updated, cancelledMessageIds } = await activeDeps.applyUpdateAndAudit({
+        workspaceId: wsId,
+        existing,
+        patch: plan.patch,
+        changes: plan.changes,
+        cancelQueuedMessageIds: plan.queuedMessagesToCancel.map((m) => m.id),
+        cancelReason: plan.cancelReason,
+        actor: ctx.actor,
+        paramsJson: args,
+      });
+
+      return {
+        dry_run: false,
+        confirmado: true,
+        ator: actorDisplay,
+        lancamento: formatTransactionMcp(
+          {
+            transaction: updated,
+            categoryName: plan.existingMeta.categoryName,
+            clientName: plan.existingMeta.clientName,
+            projectName: plan.resolvedProjectName,
+            accountName: plan.resolvedAccountName,
+            partnerName: plan.resolvedPartnerName,
+          },
+          todaySaoPauloISO(activeDeps.now()),
+        ),
+        mudancas: plan.changes,
+        alteracoes: plan.diffMap,
+        mensagens_fila_canceladas: cancelledMessageIds,
+        impacta_saldo_caixa: false,
+        impacta_dre_realizado: false,
+      };
+    },
+  };
+}
+
 export const WRITE_TOOLS: McpToolDefinition[] = [
+  createLancamentoAtualizarTool(),
   // 1. lancamento_criar
   {
     name: "lancamento_criar",

@@ -247,6 +247,7 @@ export function ensureFinanceAndMcpSchema(): Promise<void> {
         WHERE indicacao_id IS NOT NULL;
 
       ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS billing_dedupe_key TEXT;
+      ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS related_transaction_ids JSONB;
       ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS template_model TEXT;
       ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'whatsapp';
       ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS origin TEXT;
@@ -309,6 +310,9 @@ export function ensureFinanceAndMcpSchema(): Promise<void> {
       );
       CREATE INDEX IF NOT EXISTS idx_emergency_reserve_movements_ws_date
         ON emergency_reserve_movements (workspace_id, movement_date DESC, created_at DESC);
+
+      ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS send_on_weekends BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS consolidate_same_day_billing BOOLEAN NOT NULL DEFAULT TRUE;
 
       ALTER TABLE financial_transactions ADD COLUMN IF NOT EXISTS entry_kind TEXT NOT NULL DEFAULT 'operational';
       ALTER TABLE financial_transactions ADD COLUMN IF NOT EXISTS exclude_from_dre BOOLEAN NOT NULL DEFAULT FALSE;

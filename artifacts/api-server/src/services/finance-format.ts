@@ -588,15 +588,26 @@ export function paginateList<T>(
 
 export const TRANSACTION_ENTRY_KINDS = [
   "operational",
+  "prolabore",
   "reconciliation_adjustment",
   "reserve_transfer",
 ] as const;
 export type TransactionEntryKind = (typeof TRANSACTION_ENTRY_KINDS)[number];
 
-export function entryKindToMcp(entryKind?: string | null): "operacional" | "ajuste_conciliacao" | "transferencia_reserva" {
+export function entryKindToMcp(
+  entryKind?: string | null,
+): "operacional" | "pro_labore" | "ajuste_conciliacao" | "transferencia_reserva" {
+  if (entryKind === "prolabore") return "pro_labore";
   if (entryKind === "reconciliation_adjustment") return "ajuste_conciliacao";
   if (entryKind === "reserve_transfer") return "transferencia_reserva";
   return "operacional";
+}
+
+export function isProLaboreTransaction(
+  tx: { type?: string | null; entryKind?: string | null; costType?: string | null } | null | undefined,
+): boolean {
+  if (!tx) return false;
+  return tx.type === "outflow" && (tx.entryKind === "prolabore" || tx.costType === "partner_withdrawal");
 }
 
 /**
@@ -778,19 +789,19 @@ export function calculateMonthlyDre(input: {
   const grossProfit = netRevenue - totalCOGS;
 
   const fixedExpenses = outflowTxs
-    .filter((t) => !t.costType || t.costType === "fixed_operating")
+    .filter((t) => t.entryKind !== "prolabore" && (!t.costType || t.costType === "fixed_operating"))
     .reduce((s, t) => s + t.amount, 0);
   const marketingExpenses = outflowTxs
-    .filter((t) => t.costType === "marketing")
+    .filter((t) => t.entryKind !== "prolabore" && t.costType === "marketing")
     .reduce((s, t) => s + t.amount, 0);
   const taxPaidExpenses = outflowTxs
-    .filter((t) => t.costType === "tax")
+    .filter((t) => t.entryKind !== "prolabore" && t.costType === "tax")
     .reduce((s, t) => s + t.amount, 0);
   const investments = outflowTxs
-    .filter((t) => t.costType === "investment")
+    .filter((t) => t.entryKind !== "prolabore" && t.costType === "investment")
     .reduce((s, t) => s + t.amount, 0);
   const partnerWithdrawals = outflowTxs
-    .filter((t) => t.costType === "partner_withdrawal")
+    .filter((t) => t.entryKind === "prolabore" || t.costType === "partner_withdrawal")
     .reduce((s, t) => s + t.amount, 0);
 
   const totalOperatingExpenses = fixedExpenses + marketingExpenses + taxPaidExpenses + investments;

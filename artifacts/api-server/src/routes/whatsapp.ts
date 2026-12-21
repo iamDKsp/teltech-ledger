@@ -23,6 +23,7 @@ import {
   INTERNAL_PARTNER_ALERT_KINDS,
   enqueueManualBilling,
   enqueuePaymentReceipt,
+  getBillingSchedulerTelemetry,
   requeueMessage,
   triggerImmediateWorker,
 } from "../services/whatsapp-automation";
@@ -44,6 +45,7 @@ import {
   waitForWhatsAppConnectInitialState,
 } from "../services/whatsapp-session";
 import {
+  diagnoseBillingRule,
   getDetailedWhatsAppStatus,
   listBillingMessages,
 } from "../services/whatsapp-billing-monitor";
@@ -77,6 +79,7 @@ void pool.query(`
   ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS demo_lead_id UUID;
   ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS cadence_step INTEGER;
   ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS billing_dedupe_key TEXT;
+  ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS related_transaction_ids JSONB;
   ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS template_model TEXT;
   ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'whatsapp';
   ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS origin TEXT;
@@ -96,6 +99,8 @@ void pool.query(`
   ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS disconnect_code TEXT;
   ALTER TABLE whatsapp_connections ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMP;
   ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS confirm_before_client_message BOOLEAN NOT NULL DEFAULT true;
+  ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS send_on_weekends BOOLEAN NOT NULL DEFAULT true;
+  ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS consolidate_same_day_billing BOOLEAN NOT NULL DEFAULT true;
   CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_media_type ON whatsapp_messages (media_type);
 `).catch((err) => logger.warn({ err: err?.message }, "WhatsApp media columns migration check warning"));
 const ADMIN_ROLES = ["owner", "admin", "ceo", "cto", "cmo", "member"];
@@ -109,9 +114,11 @@ const settingsInput = z.object({
   sendOnDueDate: z.boolean().optional(),
   daysAfterDue: z.number().int().min(0).max(30).optional(),
   dailySendHour: z.number().int().min(0).max(23).optional(),
+  sendOnWeekends: z.boolean().optional(),
+  consolidateSameDayBilling: z.boolean().optional(),
   pixKey: z.string().trim().max(200).nullable().optional(),
   pixKeyType: z.enum(PIX_KEY_TYPES).optional(),
-  pixMerchantName: z.string().trim().max(25).nullable().optional(),
+  pixMerchantName: z.string().trim().max(80).nullable().optional(),
   pixMerchantCity: z.string().trim().max(15).nullable().optional(),
   pixDeliveryMode: z.enum(["text", "native"]).optional(),
   withdrawalAlertsEnabled: z.boolean().optional(),
@@ -137,6 +144,8 @@ const defaultSettings = {
   sendOnDueDate: true,
   daysAfterDue: 3,
   dailySendHour: 10,
+  sendOnWeekends: true,
+  consolidateSameDayBilling: true,
   pixKey: "",
   pixKeyType: "auto" as (typeof PIX_KEY_TYPES)[number],
   pixMerchantName: "",
@@ -166,6 +175,8 @@ function publicSettings(row?: SettingsRow) {
     sendOnDueDate: row?.sendOnDueDate ?? defaultSettings.sendOnDueDate,
     daysAfterDue: row?.daysAfterDue ?? defaultSettings.daysAfterDue,
     dailySendHour: row?.dailySendHour ?? defaultSettings.dailySendHour,
+    sendOnWeekends: row?.sendOnWeekends ?? defaultSettings.sendOnWeekends,
+    consolidateSameDayBilling: row?.consolidateSameDayBilling ?? defaultSettings.consolidateSameDayBilling,
     pixKey,
     pixKeyType,
     pixMerchantName: row?.pixMerchantName ?? defaultSettings.pixMerchantName,
@@ -315,6 +326,8 @@ router.put("/settings", async (req, res) => {
       sendOnDueDate: patch.sendOnDueDate ?? current.sendOnDueDate,
       daysAfterDue: patch.daysAfterDue ?? current.daysAfterDue,
       dailySendHour: patch.dailySendHour ?? current.dailySendHour,
+      sendOnWeekends: patch.sendOnWeekends ?? current.sendOnWeekends,
+      consolidateSameDayBilling: patch.consolidateSameDayBilling ?? current.consolidateSameDayBilling,
       pixKey,
       pixKeyType,
       pixMerchantName: (patch.pixMerchantName !== undefined ? patch.pixMerchantName : current.pixMerchantName)?.trim() || null,
@@ -333,9 +346,9 @@ router.put("/settings", async (req, res) => {
       companyName: patch.companyName ?? current.companyName,
       templates,
     };
+    const warnings: string[] = [];
     if (next.autoBillingEnabled && !next.pixKey) {
-      res.status(400).json({ error: "Cadastre a chave Pix antes de ativar cobranças automáticas" });
-      return;
+      warnings.push("Chave Pix não configurada: as cobranças automáticas serão enviadas sem bloco Pix até que uma chave seja cadastrada.");
     }
     if (next.withdrawalAlertsEnabled || next.paymentAlertsEnabled) {
       await migrateLegacyContacts(wsId);
@@ -356,7 +369,7 @@ router.put("/settings", async (req, res) => {
         target: whatsappSettingsTable.workspaceId,
         set: { ...next, updatedAt: new Date() },
       }).returning();
-    res.json({ settings: publicSettings(saved) });
+    res.json({ settings: publicSettings(saved), ...(warnings.length ? { warnings } : {}) });
   } catch (error) {
     logger.error({ err: error, workspaceId: wsId }, "WhatsApp settings update failed");
     res.status(500).json({ error: "Não foi possível salvar as configurações" });
@@ -391,7 +404,7 @@ const previewInput = z.object({
     companyName: z.string().trim().max(40).optional(),
     pixKey: z.string().trim().max(200).nullable().optional(),
     pixKeyType: z.enum(PIX_KEY_TYPES).optional(),
-    pixMerchantName: z.string().trim().max(25).nullable().optional(),
+    pixMerchantName: z.string().trim().max(80).nullable().optional(),
     pixMerchantCity: z.string().trim().max(15).nullable().optional(),
     pixDeliveryMode: z.enum(["text", "native"]).optional(),
     optOutHintEnabled: z.boolean().optional(),
@@ -757,6 +770,20 @@ router.get("/status/detailed", async (req, res) => {
   } catch (error) {
     logger.error({ err: error, workspaceId: wsId }, "WhatsApp detailed status failed");
     res.status(500).json({ error: "Não foi possível consultar o status detalhado do WhatsApp" });
+  }
+});
+
+router.get("/billing-diagnostics", async (req, res) => {
+  const wsId = workspaceId(req);
+  try {
+    const diag = await diagnoseBillingRule(wsId);
+    res.json({
+      ...diag,
+      agendador: getBillingSchedulerTelemetry(),
+    });
+  } catch (error) {
+    logger.error({ err: error, workspaceId: wsId }, "WhatsApp billing diagnostics failed");
+    res.status(500).json({ error: "Não foi possível consultar o diagnóstico da régua automática" });
   }
 });
 

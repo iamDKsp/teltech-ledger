@@ -14,14 +14,19 @@ import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, sql } from "drizzl
 import { logger } from "../lib/logger";
 import {
   FinanceDomainError,
+  formatBRL,
+  formatDateISO,
   formatTimestampSaoPaulo,
   isAbonadoTransaction,
   isNonBillableClientType,
+  isNonOperationalTransaction,
+  moneyFields,
   paginateList,
   todaySaoPauloISO,
 } from "./finance-format";
 import {
   composeBilling,
+  composeConsolidatedBilling,
   dayDifference,
   dueDay,
   saoPauloNow,
@@ -111,6 +116,27 @@ export function buildBillingDedupeKey(input: {
   const m = normalizeTemplateModelKey(input.templateModel);
   const d = input.dayISO.slice(0, 10);
   return `${c}:${t}:${m}:${d}`;
+}
+
+export function buildConsolidatedBillingDedupeKey(input: {
+  clientId: string | null | undefined;
+  transactionIds: readonly string[];
+  templateModel: string;
+  dayISO: string;
+}): string {
+  const c = input.clientId || "sem_cliente";
+  const sorted = [...new Set(input.transactionIds)].sort();
+  if (sorted.length === 1) {
+    return buildBillingDedupeKey({
+      clientId: input.clientId,
+      transactionId: sorted[0],
+      templateModel: input.templateModel,
+      dayISO: input.dayISO,
+    });
+  }
+  const m = normalizeTemplateModelKey(input.templateModel);
+  const d = input.dayISO.slice(0, 10);
+  return `${c}:consolidado:${sorted.join("+")}:${m}:${d}`;
 }
 
 export function dbStatusToMcp(dbStatus: string | null | undefined): BillingStatusMcp {
@@ -299,7 +325,7 @@ export function evaluateBillingEligibility(input: {
   transaction: Pick<
     FinancialTransaction,
     "type" | "status" | "abonado" | "amount" | "pauseBilling" | "deletedAt"
-  >;
+  > & { entryKind?: string | null; excludeFromDre?: boolean | null };
   client: (Pick<Client, "status" | "whatsappOptIn" | "workspaceId"> & { clientType?: string | null }) | null | undefined;
   workspaceId: string;
   settings?: Pick<WhatsappSettings, "autoBillingEnabled"> | null;
@@ -310,6 +336,7 @@ export function evaluateBillingEligibility(input: {
 
   if (
     isAbonadoTransaction(transaction) ||
+    isNonOperationalTransaction(transaction) ||
     transaction.status === "cancelled" ||
     Boolean(transaction.deletedAt) ||
     transaction.amount <= 0
@@ -317,7 +344,9 @@ export function evaluateBillingEligibility(input: {
     return {
       allowed: false,
       reason: "lancamento_abonado",
-      detail: "Lançamento abonado ou cancelado não pode ser cobrado",
+      detail: isNonOperationalTransaction(transaction)
+        ? "Lançamento interno não operacional (conciliação/reserva) não gera cobrança"
+        : "Lançamento abonado ou cancelado não pode ser cobrado",
     };
   }
 
@@ -388,6 +417,7 @@ export interface FormattedBillingMessageMcp {
   cliente_id: string | null;
   cliente_nome: string | null;
   lancamento_id: string | null;
+  lancamentos_consolidados_ids: string[] | null;
   lancamento_descricao: string | null;
   modelo: string;
   tipo: string;
@@ -423,6 +453,10 @@ export function formatBillingMessageMcp(row: BillingMessageWithMeta): FormattedB
     cliente_id: m.clientId ?? null,
     cliente_nome: row.clientName ?? null,
     lancamento_id: m.transactionId ?? null,
+    lancamentos_consolidados_ids:
+      Array.isArray(m.relatedTransactionIds) && m.relatedTransactionIds.length > 1
+        ? m.relatedTransactionIds
+        : null,
     lancamento_descricao: row.transactionDescription ?? null,
     modelo: inferTemplateModel(m),
     tipo: m.kind,
@@ -557,7 +591,12 @@ export function filterAndPaginateBillingMessages(
 
     if (allowedDbStatuses && !allowedDbStatuses.has(m.status)) return false;
     if (args.cliente_id && m.clientId !== String(args.cliente_id)) return false;
-    if (args.lancamento_id && m.transactionId !== String(args.lancamento_id)) return false;
+    if (args.lancamento_id) {
+      const targetTxId = String(args.lancamento_id);
+      const matchesPrimary = m.transactionId === targetTxId;
+      const matchesConsolidated = Array.isArray(m.relatedTransactionIds) && m.relatedTransactionIds.includes(targetTxId);
+      if (!matchesPrimary && !matchesConsolidated) return false;
+    }
     if (originFilter && inferBillingOrigin(m) !== originFilter) return false;
     if (modeloFilter) {
       const rowModel = normalizeTemplateModelKey(inferTemplateModel(m));
@@ -587,6 +626,7 @@ export type NewBillingMessageRecord = {
   id?: string;
   workspaceId: string;
   transactionId: string | null;
+  relatedTransactionIds?: string[] | null;
   clientId: string | null;
   dedupeKey: string;
   billingDedupeKey: string | null;
@@ -769,6 +809,7 @@ export function createDbBillingMonitorDeps(): BillingMonitorDeps {
             id: record.id ?? randomUUID(),
             workspaceId: record.workspaceId,
             transactionId: record.transactionId,
+            relatedTransactionIds: record.relatedTransactionIds ?? null,
             clientId: record.clientId,
             dedupeKey: record.dedupeKey,
             billingDedupeKey: record.billingDedupeKey,
@@ -907,6 +948,37 @@ export interface DispatchBillingResult {
   created?: boolean;
 }
 
+async function hasActiveCoverageForTransaction(
+  deps: BillingMonitorDeps,
+  workspaceId: string,
+  clientId: string | null | undefined,
+  transactionId: string,
+  templateModel: string,
+  dayISO: string,
+): Promise<boolean> {
+  const singleKey = buildBillingDedupeKey({ clientId, transactionId, templateModel, dayISO });
+  if (await deps.hasActiveBillingDuplicate(workspaceId, singleKey)) {
+    return true;
+  }
+  if (typeof deps.listAllWorkspaceMessages !== "function") {
+    return false;
+  }
+  const all = await deps.listAllWorkspaceMessages(workspaceId);
+  const targetModel = normalizeTemplateModelKey(templateModel);
+  const targetDay = dayISO.slice(0, 10);
+  return all.some((m) => {
+    if (m.direction !== "outbound") return false;
+    if (!(ACTIVE_BILLING_DB_STATUSES as readonly string[]).includes(m.status)) return false;
+    const coversTx =
+      m.transactionId === transactionId ||
+      (Array.isArray(m.relatedTransactionIds) && m.relatedTransactionIds.includes(transactionId));
+    if (!coversTx) return false;
+    const keyDay = m.billingDedupeKey?.slice(-10) ?? todaySaoPauloISO(new Date(m.createdAt));
+    if (keyDay !== targetDay) return false;
+    return normalizeTemplateModelKey(inferTemplateModel(m)) === targetModel;
+  });
+}
+
 export async function dispatchBillingMessage(
   input: DispatchBillingInput,
   deps: BillingMonitorDeps = createDbBillingMonitorDeps(),
@@ -956,7 +1028,14 @@ export async function dispatchBillingMessage(
     ? canonicalBrazilianPhone(normalizedPhone) || normalizedPhone
     : rawPhone;
 
-  const hasActiveDuplicate = await deps.hasActiveBillingDuplicate(input.workspaceId, billingDedupeKey);
+  const hasActiveDuplicate = await hasActiveCoverageForTransaction(
+    deps,
+    input.workspaceId,
+    client?.id ?? transaction.clientId,
+    transaction.id,
+    resolvedModel,
+    dayISO,
+  );
   const eligibility = evaluateBillingEligibility({
     transaction,
     client,
@@ -1230,6 +1309,294 @@ export async function dispatchBillingMessage(
   };
 }
 
+export interface DispatchConsolidatedBillingInput {
+  workspaceId: string;
+  transactionIds: string[];
+  origin: BillingOrigin;
+  kind?: BillingKind;
+  templateModel?: string | null;
+  senderName?: string | null;
+  maxAttempts?: number;
+  processImmediately?: boolean;
+  disconnectPolicy?: "auto" | "queue" | "not_sent";
+}
+
+export async function dispatchConsolidatedBillingMessage(
+  input: DispatchConsolidatedBillingInput,
+  deps: BillingMonitorDeps = createDbBillingMonitorDeps(),
+): Promise<DispatchBillingResult> {
+  const uniqueIds = [...new Set(input.transactionIds)];
+  if (uniqueIds.length === 0) {
+    return { ok: false, notFound: true, reason: "Nenhum lançamento informado para cobrança consolidada" };
+  }
+  if (uniqueIds.length === 1) {
+    return dispatchBillingMessage(
+      {
+        workspaceId: input.workspaceId,
+        transactionId: uniqueIds[0],
+        origin: input.origin,
+        kind: input.kind,
+        templateModel: input.templateModel,
+        senderName: input.senderName,
+        maxAttempts: input.maxAttempts,
+        processImmediately: input.processImmediately,
+        disconnectPolicy: input.disconnectPolicy,
+      },
+      deps,
+    );
+  }
+
+  const now = deps.now();
+  const maxAttempts = Math.max(1, input.maxAttempts ?? DEFAULT_MAX_ATTEMPTS);
+  const loaded = await Promise.all(uniqueIds.map((id) => deps.loadTransactionAndClient(input.workspaceId, id)));
+  const records = loaded.filter(
+    (r): r is { transaction: FinancialTransaction; client: Client | null } => Boolean(r && r.transaction.type === "inflow"),
+  );
+  if (records.length === 0) {
+    return { ok: false, notFound: true, reason: "Lançamentos não encontrados" };
+  }
+
+  const sortedRecords = [...records].sort((a, b) => {
+    const d = dueDay(a.transaction.dueDate).localeCompare(dueDay(b.transaction.dueDate));
+    if (d !== 0) return d;
+    if (b.transaction.amount !== a.transaction.amount) return b.transaction.amount - a.transaction.amount;
+    return a.transaction.id.localeCompare(b.transaction.id);
+  });
+  const primary = sortedRecords[0];
+  const client = primary.client;
+  const transactions = sortedRecords.map((r) => r.transaction);
+  const txIds = transactions.map((t) => t.id);
+
+  const settings = await deps.loadWorkspaceSettings(input.workspaceId);
+  const kind: BillingKind = input.kind ?? "billing_due";
+  const composed = composeConsolidatedBilling(kind, transactions, client ?? { name: "Cliente" }, settings ?? {}, now);
+  const resolvedModel = normalizeTemplateModelKey(input.templateModel ?? composed.templateKind, composed.templateKind);
+  const dayISO = todaySaoPauloISO(now);
+  const billingDedupeKey = buildConsolidatedBillingDedupeKey({
+    clientId: client?.id ?? primary.transaction.clientId,
+    transactionIds: txIds,
+    templateModel: resolvedModel,
+    dayISO,
+  });
+  const bodyText = storedBody(composed);
+
+  const rawPhone = client?.phone?.trim() ?? "";
+  const normalizedPhone = normalizeWhatsAppPhone(rawPhone);
+  const canonicalPhone = normalizedPhone
+    ? canonicalBrazilianPhone(normalizedPhone) || normalizedPhone
+    : rawPhone;
+
+  const hasDupConsolidated = await deps.hasActiveBillingDuplicate(input.workspaceId, billingDedupeKey);
+  const hasAnyIndividualDup =
+    hasDupConsolidated ||
+    (
+      await Promise.all(
+        txIds.map((id) =>
+          hasActiveCoverageForTransaction(deps, input.workspaceId, client?.id ?? primary.transaction.clientId, id, resolvedModel, dayISO),
+        ),
+      )
+    ).some(Boolean);
+
+  const eligibility = evaluateBillingEligibility({
+    transaction: primary.transaction,
+    client,
+    workspaceId: input.workspaceId,
+    settings,
+    origin: input.origin,
+    hasActiveDuplicate: hasAnyIndividualDup,
+  });
+
+  if (!eligibility.allowed) {
+    const rowId = randomUUID();
+    const { inserted } = await deps.insertMessage({
+      id: rowId,
+      workspaceId: input.workspaceId,
+      transactionId: primary.transaction.id,
+      relatedTransactionIds: txIds,
+      clientId: client?.id ?? primary.transaction.clientId ?? null,
+      dedupeKey: `${input.workspaceId}:billing_blocked:${billingDedupeKey}:${rowId}`,
+      billingDedupeKey,
+      kind,
+      templateModel: resolvedModel,
+      channel: "whatsapp",
+      origin: input.origin,
+      recipient: canonicalPhone || "(sem telefone)",
+      senderName: input.senderName ?? settings?.assistantName ?? "Nexus",
+      direction: "outbound",
+      body: bodyText,
+      status: "not_sent",
+      blockReason: eligibility.reason,
+      attempts: 0,
+      maxAttempts,
+      lastError: eligibility.detail,
+      createdAt: now,
+      updatedAt: now,
+    });
+    return {
+      ok: false,
+      blocked: true,
+      conflict: eligibility.reason === "duplicada_barrada",
+      reason: eligibility.detail,
+      reasonCode: eligibility.reason,
+      message: inserted ?? undefined,
+      created: Boolean(inserted),
+    };
+  }
+
+  if (!normalizedPhone) {
+    const rowId = randomUUID();
+    const errMsg = "Telefone de destino inválido para WhatsApp";
+    const { inserted } = await deps.insertMessage({
+      id: rowId,
+      workspaceId: input.workspaceId,
+      transactionId: primary.transaction.id,
+      relatedTransactionIds: txIds,
+      clientId: client!.id,
+      dedupeKey: `${input.workspaceId}:billing_err:${billingDedupeKey}:${rowId}`,
+      billingDedupeKey,
+      kind,
+      templateModel: resolvedModel,
+      channel: "whatsapp",
+      origin: input.origin,
+      recipient: rawPhone || "(sem telefone)",
+      senderName: input.senderName ?? settings?.assistantName ?? "Nexus",
+      direction: "outbound",
+      body: bodyText,
+      status: "failed",
+      blockReason: null,
+      attempts: 1,
+      maxAttempts,
+      failedAt: now,
+      providerErrorCode: "INVALID_PHONE_NUMBER",
+      providerErrorMessage: errMsg,
+      lastError: errMsg,
+      createdAt: now,
+      updatedAt: now,
+    });
+    return {
+      ok: false,
+      providerError: true,
+      errorCode: "INVALID_PHONE_NUMBER",
+      reason: errMsg,
+      message: inserted ?? undefined,
+      created: Boolean(inserted),
+    };
+  }
+
+  const sessionSnap = await deps.getSessionSnapshot(input.workspaceId);
+  if (!sessionSnap.conectado) {
+    const policy = input.disconnectPolicy ?? "auto";
+    const shouldQueue = policy === "queue" || (policy === "auto" && canRetryOnDisconnect(sessionSnap));
+    const disconnectCode = disconnectErrorCode(sessionSnap.estadoSessao);
+    const disconnectMsg = sessionSnap.motivoDesconexao || "WhatsApp desconectado";
+    const rowId = randomUUID();
+    const attemptStatus = shouldQueue ? "queued" : "not_sent";
+    const insertRes = await deps.insertMessage({
+      id: rowId,
+      workspaceId: input.workspaceId,
+      transactionId: primary.transaction.id,
+      relatedTransactionIds: txIds,
+      clientId: client!.id,
+      dedupeKey: `${input.workspaceId}:billing:${billingDedupeKey}:${rowId}`,
+      billingDedupeKey,
+      kind,
+      templateModel: resolvedModel,
+      channel: "whatsapp",
+      origin: input.origin,
+      recipient: canonicalPhone,
+      senderName: input.senderName ?? settings?.assistantName ?? "Nexus",
+      direction: "outbound",
+      body: bodyText,
+      status: attemptStatus,
+      blockReason: "whatsapp_desconectado",
+      attempts: 0,
+      maxAttempts,
+      nextAttemptAt: shouldQueue ? new Date(now.getTime() + 60_000) : now,
+      failedAt: shouldQueue ? null : now,
+      providerErrorCode: disconnectCode,
+      providerErrorMessage: disconnectMsg,
+      lastError: disconnectMsg,
+      createdAt: now,
+      updatedAt: now,
+    });
+    return {
+      ok: shouldQueue && !insertRes.conflict,
+      blocked: !shouldQueue || insertRes.conflict,
+      conflict: insertRes.conflict,
+      queued: shouldQueue && !insertRes.conflict,
+      reason: insertRes.conflict ? "Mensagem consolidada duplicada barrada" : disconnectMsg,
+      reasonCode: insertRes.conflict ? "duplicada_barrada" : "whatsapp_desconectado",
+      errorCode: disconnectCode,
+      message: insertRes.inserted ?? undefined,
+      created: Boolean(insertRes.inserted),
+    };
+  }
+
+  const rowId = randomUUID();
+  const insertRes = await deps.insertMessage({
+    id: rowId,
+    workspaceId: input.workspaceId,
+    transactionId: primary.transaction.id,
+    relatedTransactionIds: txIds,
+    clientId: client!.id,
+    dedupeKey: `${input.workspaceId}:billing:${billingDedupeKey}:${rowId}`,
+    billingDedupeKey,
+    kind,
+    templateModel: resolvedModel,
+    channel: "whatsapp",
+    origin: input.origin,
+    recipient: canonicalPhone,
+    senderName: input.senderName ?? settings?.assistantName ?? "Nexus",
+    direction: "outbound",
+    body: bodyText,
+    status: "queued",
+    blockReason: null,
+    attempts: 0,
+    maxAttempts,
+    nextAttemptAt: now,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  if (insertRes.conflict || !insertRes.inserted) {
+    return {
+      ok: false,
+      blocked: true,
+      conflict: true,
+      reason: "Mensagem duplicada barrada: já existe cobrança consolidada enviada ou na fila hoje",
+      reasonCode: "duplicada_barrada",
+      created: false,
+    };
+  }
+
+  if (input.processImmediately !== false) {
+    const delivered = await deliverBillingMessage(
+      insertRes.inserted,
+      { skipClaimUpdate: false },
+      deps,
+    );
+    const finalStatus = delivered?.status ?? insertRes.inserted.status;
+    return {
+      ok: finalStatus === "sent" || finalStatus === "delivered" || finalStatus === "read" || finalStatus === "queued" || finalStatus === "retry",
+      blocked: finalStatus === "not_sent" || finalStatus === "cancelled",
+      queued: finalStatus === "queued" || finalStatus === "retry",
+      providerError: finalStatus === "failed",
+      reason: delivered?.providerErrorMessage ?? delivered?.lastError ?? undefined,
+      reasonCode: (delivered?.blockReason as BillingBlockReason | null) ?? undefined,
+      errorCode: delivered?.providerErrorCode ?? undefined,
+      message: delivered ?? insertRes.inserted,
+      created: true,
+    };
+  }
+
+  return {
+    ok: true,
+    queued: true,
+    message: insertRes.inserted,
+    created: true,
+  };
+}
+
 /**
  * Revalidates and delivers a single queued/retry billing message row, updating status,
  * provider message ID, provider error codes, retry attempts, and timestamps atomically.
@@ -1246,8 +1613,15 @@ export async function deliverBillingMessage(
     await deps.updateMessage(message.id, { status: "processing", updatedAt: now });
   }
 
+  const relatedIds =
+    Array.isArray(message.relatedTransactionIds) && message.relatedTransactionIds.length > 1
+      ? message.relatedTransactionIds
+      : message.transactionId
+        ? [message.transactionId]
+        : [];
+
   // Revalidate business rules at delivery time
-  if (!message.transactionId) {
+  if (relatedIds.length === 0) {
     return deps.updateMessage(message.id, {
       status: "cancelled",
       blockReason: "lancamento_abonado",
@@ -1257,8 +1631,13 @@ export async function deliverBillingMessage(
     });
   }
 
-  const record = await deps.loadTransactionAndClient(message.workspaceId, message.transactionId);
-  if (!record) {
+  const loadedRecords = await Promise.all(
+    relatedIds.map((txId) => deps.loadTransactionAndClient(message.workspaceId, txId)),
+  );
+  const existingRecords = loadedRecords.filter(
+    (r): r is { transaction: FinancialTransaction; client: Client | null } => Boolean(r),
+  );
+  if (existingRecords.length === 0) {
     return deps.updateMessage(message.id, {
       status: "cancelled",
       blockReason: "lancamento_abonado",
@@ -1270,26 +1649,37 @@ export async function deliverBillingMessage(
 
   const settings = await deps.loadWorkspaceSettings(message.workspaceId);
   const origin = inferBillingOrigin(message) ?? "manual_ui";
-  const eligibility = evaluateBillingEligibility({
-    transaction: record.transaction,
-    client: record.client,
-    workspaceId: message.workspaceId,
-    settings,
-    origin,
-    hasActiveDuplicate: false,
-  });
+  const eligibleRecords: Array<{ transaction: FinancialTransaction; client: Client }> = [];
+  let firstBlocked: Extract<BillingEligibilityResult, { allowed: false }> | null = null;
 
-  if (!eligibility.allowed) {
+  for (const rec of existingRecords) {
+    const check = evaluateBillingEligibility({
+      transaction: rec.transaction,
+      client: rec.client,
+      workspaceId: message.workspaceId,
+      settings,
+      origin,
+      hasActiveDuplicate: false,
+    });
+    if (check.allowed && rec.client) {
+      eligibleRecords.push({ transaction: rec.transaction, client: rec.client });
+    } else if (!check.allowed && !firstBlocked) {
+      firstBlocked = check;
+    }
+  }
+
+  if (eligibleRecords.length === 0) {
     return deps.updateMessage(message.id, {
       status: "cancelled",
-      blockReason: eligibility.reason,
+      blockReason: firstBlocked?.reason ?? "lancamento_abonado",
       cancelledAt: now,
-      lastError: eligibility.detail,
+      lastError: firstBlocked?.detail ?? "Lançamento não elegível no momento do envio",
       updatedAt: now,
     });
   }
 
-  const client = record.client!;
+  const record = eligibleRecords[0];
+  const client = record.client;
   const normalizedPhone = normalizeWhatsAppPhone(client.phone ?? message.recipient);
   if (!normalizedPhone) {
     const errMsg = "Telefone de destino inválido para WhatsApp";
@@ -1354,7 +1744,16 @@ export async function deliverBillingMessage(
     const billingKind: BillingKind = (BILLING_KINDS as readonly string[]).includes(message.kind)
       ? (message.kind as BillingKind)
       : "manual_billing";
-    const composed = composeBilling(billingKind, record.transaction, client, settings ?? {}, now);
+    const composed =
+      eligibleRecords.length > 1
+        ? composeConsolidatedBilling(
+            billingKind,
+            eligibleRecords.map((r) => r.transaction),
+            client,
+            settings ?? {},
+            now,
+          )
+        : composeBilling(billingKind, record.transaction, client, settings ?? {}, now);
     outbound = composed;
     storedText = storedBody(composed);
   }
@@ -1430,6 +1829,7 @@ export async function deliverBillingMessage(
 export interface RunDailyBillingRuleOptions {
   workspaceId?: string;
   ignoreSendHour?: boolean;
+  ignoreWeekendRule?: boolean;
   /**
    * When true (60-second background cron tick), avoids spamming identical rows every minute
    * for invoices already handled by `regua_automatica` today with the same outcome.
@@ -1446,19 +1846,26 @@ export async function runDailyBillingRule(
   deps: BillingMonitorDeps = createDbBillingMonitorDeps(),
 ): Promise<DispatchBillingResult[]> {
   const now = deps.now();
-  const { date: today, hour } = saoPauloNow(now);
+  const spNow = saoPauloNow(now);
+  const { date: today, hour, isWeekend } = spNow;
 
-  const settingsRows = options.workspaceId
-    ? ((await deps.loadWorkspaceSettings(options.workspaceId))
-        ? [(await deps.loadWorkspaceSettings(options.workspaceId))!]
-        : [])
-    : await deps.listAllAutoBillingSettings();
+  let settingsRows: WhatsappSettings[];
+  if (options.workspaceId) {
+    const single = await deps.loadWorkspaceSettings(options.workspaceId);
+    settingsRows = single ? [single] : [];
+  } else {
+    settingsRows = await deps.listAllAutoBillingSettings();
+  }
 
   const results: DispatchBillingResult[] = [];
 
   for (const settings of settingsRows) {
     if (!settings.autoBillingEnabled && !options.workspaceId) continue;
     if (!options.ignoreSendHour && hour < settings.dailySendHour) continue;
+    const sendOnWeekends = (settings as Partial<WhatsappSettings>).sendOnWeekends !== false;
+    if (!options.ignoreWeekendRule && isWeekend && !sendOnWeekends) continue;
+
+    const consolidateSameDay = (settings as Partial<WhatsappSettings>).consolidateSameDayBilling !== false;
 
     const earliestDue = new Date(`${today}T00:00:00Z`);
     earliestDue.setUTCDate(earliestDue.getUTCDate() - settings.daysAfterDue);
@@ -1471,52 +1878,75 @@ export async function runDailyBillingRule(
       latestDue,
     );
 
+    // Group matching transactions by (clientId, billingKind) so eligible same-day charges can consolidate cleanly
+    type AutoKind = Extract<BillingKind, "billing_before" | "billing_due" | "billing_overdue">;
+    const eligibleGroups = new Map<string, { client: Client; kind: AutoKind; transactions: FinancialTransaction[] }>();
+    const blockedItems: Array<{ transaction: FinancialTransaction; client: Client; kind: AutoKind; reason: BillingBlockReason }> = [];
+
     for (const { transaction, client } of candidates) {
+      if (isNonOperationalTransaction(transaction)) continue;
+
       const due = dueDay(transaction.dueDate);
       const daysUntilDue = dayDifference(due, today);
-      let kind: Extract<BillingKind, "billing_before" | "billing_due" | "billing_overdue"> | null = null;
+      let kind: AutoKind | null = null;
       if (settings.daysBeforeDue > 0 && daysUntilDue === settings.daysBeforeDue) kind = "billing_before";
       else if (settings.sendOnDueDate && daysUntilDue === 0) kind = "billing_due";
       else if (settings.daysAfterDue > 0 && daysUntilDue === -settings.daysAfterDue) kind = "billing_overdue";
       if (!kind) continue;
 
-      const billingDedupeKey = buildBillingDedupeKey({
-        clientId: client.id,
-        transactionId: transaction.id,
-        templateModel: kind,
-        dayISO: today,
+      const hasDup = await hasActiveCoverageForTransaction(
+        deps,
+        settings.workspaceId,
+        client.id,
+        transaction.id,
+        kind,
+        today,
+      );
+      const preCheck = evaluateBillingEligibility({
+        transaction,
+        client,
+        workspaceId: settings.workspaceId,
+        settings,
+        origin: "regua_automatica",
+        hasActiveDuplicate: hasDup,
       });
 
+      if (!preCheck.allowed) {
+        blockedItems.push({ transaction, client, kind, reason: preCheck.reason });
+        continue;
+      }
+
+      const groupKey = `${client.id}:${kind}`;
+      const grp = eligibleGroups.get(groupKey) ?? { client, kind, transactions: [] };
+      grp.transactions.push(transaction);
+      eligibleGroups.set(groupKey, grp);
+    }
+
+    // 1. Handle blocked items individually (keeps full audit trail of blocked reasons per transaction)
+    for (const item of blockedItems) {
+      const billingDedupeKey = buildBillingDedupeKey({
+        clientId: item.client.id,
+        transactionId: item.transaction.id,
+        templateModel: item.kind,
+        dayISO: today,
+      });
       if (options.schedulerMode) {
-        const hasDup = await deps.hasActiveBillingDuplicate(settings.workspaceId, billingDedupeKey);
-        const preCheck = evaluateBillingEligibility({
-          transaction,
-          client,
-          workspaceId: settings.workspaceId,
-          settings,
-          origin: "regua_automatica",
-          hasActiveDuplicate: hasDup,
-        });
-        let expectedReason: BillingBlockReason | null = preCheck.allowed ? null : preCheck.reason;
-        if (expectedReason === null) {
-          const snap = await deps.getSessionSnapshot(settings.workspaceId);
-          if (!snap.conectado) expectedReason = "whatsapp_desconectado";
-        }
         const alreadyHandled = await deps.hasAutomaticRuleHandledToday(
           settings.workspaceId,
           billingDedupeKey,
-          expectedReason,
+          item.reason,
         );
         if (alreadyHandled) continue;
+        // If duplicate was already satisfied by a manual/consolidated send today, skip spamming a duplicate row in scheduler mode
+        if (item.reason === "duplicada_barrada") continue;
       }
-
       const res = await dispatchBillingMessage(
         {
           workspaceId: settings.workspaceId,
-          transactionId: transaction.id,
+          transactionId: item.transaction.id,
           origin: "regua_automatica",
-          kind,
-          templateModel: kind,
+          kind: item.kind,
+          templateModel: item.kind,
           senderName: settings.assistantName || "Nexus",
           maxAttempts: options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
           processImmediately: options.processImmediately ?? false,
@@ -1526,9 +1956,193 @@ export async function runDailyBillingRule(
       );
       results.push(res);
     }
+
+    // 2. Dispatch eligible groups (consolidated when 2+ items for same client & kind and consolidation enabled)
+    for (const grp of eligibleGroups.values()) {
+      const sortedTxs = [...grp.transactions].sort((a, b) => {
+        const d = dueDay(a.dueDate).localeCompare(dueDay(b.dueDate));
+        if (d !== 0) return d;
+        if (b.amount !== a.amount) return b.amount - a.amount;
+        return a.id.localeCompare(b.id);
+      });
+
+      if (consolidateSameDay && sortedTxs.length > 1) {
+        const txIds = sortedTxs.map((t) => t.id);
+        const consolidatedKey = buildConsolidatedBillingDedupeKey({
+          clientId: grp.client.id,
+          transactionIds: txIds,
+          templateModel: grp.kind,
+          dayISO: today,
+        });
+        if (options.schedulerMode) {
+          const snap = await deps.getSessionSnapshot(settings.workspaceId);
+          const expectedReason: BillingBlockReason | null = snap.conectado ? null : "whatsapp_desconectado";
+          const alreadyHandled = await deps.hasAutomaticRuleHandledToday(
+            settings.workspaceId,
+            consolidatedKey,
+            expectedReason,
+          );
+          if (alreadyHandled) continue;
+        }
+        const res = await dispatchConsolidatedBillingMessage(
+          {
+            workspaceId: settings.workspaceId,
+            transactionIds: txIds,
+            origin: "regua_automatica",
+            kind: grp.kind,
+            templateModel: grp.kind,
+            senderName: settings.assistantName || "Nexus",
+            maxAttempts: options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
+            processImmediately: options.processImmediately ?? false,
+            disconnectPolicy: options.disconnectPolicy ?? "auto",
+          },
+          deps,
+        );
+        results.push(res);
+        continue;
+      }
+
+      for (const transaction of sortedTxs) {
+        const billingDedupeKey = buildBillingDedupeKey({
+          clientId: grp.client.id,
+          transactionId: transaction.id,
+          templateModel: grp.kind,
+          dayISO: today,
+        });
+        if (options.schedulerMode) {
+          const snap = await deps.getSessionSnapshot(settings.workspaceId);
+          const expectedReason: BillingBlockReason | null = snap.conectado ? null : "whatsapp_desconectado";
+          const alreadyHandled = await deps.hasAutomaticRuleHandledToday(
+            settings.workspaceId,
+            billingDedupeKey,
+            expectedReason,
+          );
+          if (alreadyHandled) continue;
+        }
+        const res = await dispatchBillingMessage(
+          {
+            workspaceId: settings.workspaceId,
+            transactionId: transaction.id,
+            origin: "regua_automatica",
+            kind: grp.kind,
+            templateModel: grp.kind,
+            senderName: settings.assistantName || "Nexus",
+            maxAttempts: options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
+            processImmediately: options.processImmediately ?? false,
+            disconnectPolicy: options.disconnectPolicy ?? "auto",
+          },
+          deps,
+        );
+        results.push(res);
+      }
+    }
   }
 
   return results;
+}
+
+export async function diagnoseBillingRule(
+  workspaceId: string,
+  deps: BillingMonitorDeps = createDbBillingMonitorDeps(),
+  options: { horizonDays?: number } = {},
+) {
+  const now = deps.now();
+  const spNow = saoPauloNow(now);
+  const settings = await deps.loadWorkspaceSettings(workspaceId);
+  const horizonDays = Math.min(60, Math.max(1, options.horizonDays ?? 30));
+
+  const effective = {
+    configuracao_salva_no_banco: Boolean(settings),
+    cobranca_automatica_ativa: settings?.autoBillingEnabled ?? false,
+    dias_antes_vencimento: settings?.daysBeforeDue ?? 3,
+    enviar_no_vencimento: settings?.sendOnDueDate ?? true,
+    dias_apos_vencimento: settings?.daysAfterDue ?? 3,
+    hora_envio_diario: settings?.dailySendHour ?? 10,
+    enviar_fins_de_semana: (settings as Partial<WhatsappSettings> | null)?.sendOnWeekends !== false,
+    consolidar_cobrancas_mesmo_dia: (settings as Partial<WhatsappSettings> | null)?.consolidateSameDayBilling !== false,
+    cobre_lancamentos_avulsos: true,
+    chave_pix_configurada: Boolean(settings?.pixKey?.trim()),
+    nome_recebedor_pix: settings?.pixMerchantName?.trim() || null,
+  };
+
+  const sessionSnap = await deps.getSessionSnapshot(workspaceId);
+  const alertas: string[] = [];
+  if (!effective.cobranca_automatica_ativa) {
+    alertas.push("Régua automática está DESATIVADA (auto_billing_enabled=false): nenhuma cobrança automática será disparada até ser ativada.");
+  }
+  if (!effective.chave_pix_configurada) {
+    alertas.push("Chave Pix não configurada: cobranças sairão apenas com valor, vencimento e pedido de comprovante (sem bloco Pix).");
+  }
+  if (spNow.isWeekend && !effective.enviar_fins_de_semana) {
+    alertas.push(`Hoje é fim de semana (${spNow.weekday}) e enviar_fins_de_semana está desativado.`);
+  }
+  if (spNow.hour < effective.hora_envio_diario) {
+    alertas.push(`Ainda antes do horário configurado (${spNow.hour}h < ${effective.hora_envio_diario}h America/Sao_Paulo).`);
+  }
+  if (!sessionSnap.conectado) {
+    alertas.push(`WhatsApp desconectado (${sessionSnap.estadoSessao}): ${sessionSnap.motivoDesconexao ?? "sem conexão"}.`);
+  }
+
+  const earliestDue = new Date(`${spNow.date}T00:00:00Z`);
+  earliestDue.setUTCDate(earliestDue.getUTCDate() - effective.dias_apos_vencimento);
+  const latestDue = new Date(`${spNow.date}T00:00:00Z`);
+  latestDue.setUTCDate(latestDue.getUTCDate() + horizonDays + 1);
+
+  const candidates = await deps.listCandidateTransactionsForDailyRule(workspaceId, earliestDue, latestDue);
+  const upcomingPending = candidates
+    .filter(({ transaction }) => transaction.status === "pending" && !isAbonadoTransaction(transaction) && !isNonOperationalTransaction(transaction))
+    .sort((a, b) => dueDay(a.transaction.dueDate).localeCompare(dueDay(b.transaction.dueDate)));
+
+  const proximosDisparos = upcomingPending.slice(0, 20).map(({ transaction, client }) => {
+    const dueISO = dueDay(transaction.dueDate);
+    const eligibility = evaluateBillingEligibility({
+      transaction,
+      client,
+      workspaceId,
+      settings: { autoBillingEnabled: true },
+      origin: "regua_automatica",
+      hasActiveDuplicate: false,
+    });
+    const triggers: Array<{ modelo: string; data_disparo: string }> = [];
+    const baseMs = Date.parse(`${dueISO}T12:00:00Z`);
+    if (effective.dias_antes_vencimento > 0) {
+      const d = formatDateISO(new Date(baseMs - effective.dias_antes_vencimento * 86_400_000))!;
+      if (d >= spNow.date) triggers.push({ modelo: "billing_before", data_disparo: d });
+    }
+    if (effective.enviar_no_vencimento && dueISO >= spNow.date) {
+      triggers.push({ modelo: "billing_due", data_disparo: dueISO });
+    }
+    if (effective.dias_apos_vencimento > 0) {
+      const d = formatDateISO(new Date(baseMs + effective.dias_apos_vencimento * 86_400_000))!;
+      if (d >= spNow.date) triggers.push({ modelo: "billing_overdue", data_disparo: d });
+    }
+    return {
+      lancamento_id: transaction.id,
+      cliente_id: client.id,
+      cliente_nome: client.name,
+      descricao: transaction.description,
+      tipo_receita: transaction.revenueType ?? (transaction.saleId ? "contrato" : "avulso"),
+      ...moneyFields(transaction.amount),
+      valor_formatado: formatBRL(transaction.amount),
+      vencimento: dueISO,
+      elegivel: eligibility.allowed,
+      motivo_bloqueio: eligibility.allowed ? null : eligibility.reason,
+      proximos_gatilhos: triggers,
+    };
+  });
+
+  return {
+    agora_sp: formatTimestampSaoPaulo(now),
+    data_sp: spNow.date,
+    hora_sp: spNow.hour,
+    dia_semana: spNow.weekday,
+    fim_de_semana: spNow.isWeekend,
+    dentro_janela_horario: spNow.hour >= effective.hora_envio_diario,
+    whatsapp_conectado: sessionSnap.conectado,
+    configuracao: effective,
+    alertas,
+    proximos_vencimentos: proximosDisparos,
+  };
 }
 
 // ─── Query Service (mensagens_listar) ─────────────────────────────────────────

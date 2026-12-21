@@ -214,10 +214,6 @@ export function WhatsAppSettingsPanel() {
     if (draft.dailySendHour < 0 || draft.dailySendHour > 23) return setError("O horário de envio deve estar entre 0 e 23.");
     if (draft.dailyMessageLimit < 1 || draft.dailyMessageLimit > 500) return setError("O limite de mensagens deve estar entre 1 e 500.");
     if (!draft.assistantName.trim() || !draft.companyName.trim()) return setError("Informe o nome do assistente e da empresa.");
-    if (draft.autoBillingEnabled && !draft.pixKey.trim()) {
-      setTab("billing");
-      return setError("Cadastre a chave Pix antes de ativar as cobranças automáticas.");
-    }
     setBusy("save");
     setError(null);
     try {
@@ -226,7 +222,7 @@ export function WhatsAppSettingsPanel() {
         templatePatch[key] = draft.templates[key] ?? null;
       }
       const { pixKeyResolved: _ignored, templates: _templates, ...rest } = draft;
-      const result = await API.put<{ settings: WhatsAppSettings }>("/whatsapp/settings", {
+      const result = await API.put<{ settings: WhatsAppSettings; warnings?: string[] }>("/whatsapp/settings", {
         ...rest,
         pixKey: draft.pixKey.trim(),
         pixMerchantName: draft.pixMerchantName.trim(),
@@ -243,7 +239,11 @@ export function WhatsAppSettingsPanel() {
         receiptEnabled: normalized.receiptEnabled,
         autoBillingEnabled: normalized.autoBillingEnabled,
       });
-      toast.success("Configurações do WhatsApp salvas.");
+      if (result.warnings?.length) {
+        toast.warning(result.warnings[0]);
+      } else {
+        toast.success("Configurações do WhatsApp salvas.");
+      }
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : "Não foi possível salvar as configurações.";
       setError(message);

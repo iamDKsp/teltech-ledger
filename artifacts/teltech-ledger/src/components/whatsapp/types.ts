@@ -24,6 +24,8 @@ export interface WhatsAppSettings {
   sendOnDueDate: boolean;
   daysAfterDue: number;
   dailySendHour: number;
+  sendOnWeekends: boolean;
+  consolidateSameDayBilling: boolean;
   pixKey: string;
   pixKeyType: PixKeyTypeSetting;
   pixMerchantName: string;
@@ -51,6 +53,8 @@ export const emptySettings: WhatsAppSettings = {
   sendOnDueDate: true,
   daysAfterDue: 3,
   dailySendHour: 10,
+  sendOnWeekends: true,
+  consolidateSameDayBilling: true,
   pixKey: "",
   pixKeyType: "auto",
   pixMerchantName: "",

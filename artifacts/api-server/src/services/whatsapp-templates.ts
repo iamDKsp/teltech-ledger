@@ -51,7 +51,9 @@ const BILLING_VARIABLES: TemplateVariable[] = [
   { key: "vencimento", label: "Data de vencimento", example: "07/10/2026" },
   { key: "prazo", label: "Prazo (em 3 dias, amanhã, hoje…)", example: "em 3 dias" },
   { key: "atraso", label: "Tempo de atraso", example: "3 dias de atraso" },
-  { key: "pix", label: "Bloco com instruções do Pix", example: "🔑 Chave Pix (Celular): +5514998364338" },
+  { key: "pix", label: "Bloco com chave Pix, recebedor e instruções", example: "🔑 *Chave Pix* (Celular): +5514998364338\n👤 *Recebedor*: Teltech" },
+  { key: "chave_pix", label: "Chave Pix configurada (vazio se não configurada)", example: "+5514998364338" },
+  { key: "recebedor_pix", label: "Nome do recebedor Pix configurado", example: "Teltech" },
 ];
 
 const RECEIPT_VARIABLES: TemplateVariable[] = [
@@ -356,20 +358,22 @@ export interface PixTextOptions {
   /** Chave exatamente como cadastrada. */
   key: string;
   typeLabel: string;
+  /** Nome do recebedor configurado nas configurações (sem hardcode). */
+  merchantName?: string | null;
 }
 
-/** Bloco {pix}: instrução curta que acompanha o botão ou o código Copia e Cola. */
+/** Bloco {pix}: chave Pix + recebedor + instrução curta que acompanha o botão ou o código Copia e Cola. */
 export function pixInstructions(options: PixTextOptions): string {
-  if (options.mode === "native") {
-    return [
-      `🔑 *Chave Pix* (${options.typeLabel}): ${options.key}`,
-      "Para pagar, toque no botão de *Pix* ou copie o código *Pix Copia e Cola* logo abaixo. 👇",
-    ].join("\n");
+  const lines = [`🔑 *Chave Pix* (${options.typeLabel}): ${options.key}`];
+  if (options.merchantName?.trim()) {
+    lines.push(`👤 *Recebedor*: ${options.merchantName.trim()}`);
   }
-  return [
-    `🔑 *Chave Pix* (${options.typeLabel}): ${options.key}`,
-    "O código *Pix Copia e Cola* vai na mensagem a seguir. 👇",
-  ].join("\n");
+  lines.push(
+    options.mode === "native"
+      ? "Para pagar, toque no botão de *Pix* ou copie o código *Pix Copia e Cola* logo abaixo. 👇"
+      : "O código *Pix Copia e Cola* vai na mensagem a seguir. 👇",
+  );
+  return lines.join("\n");
 }
 
 export const OPT_OUT_FOOTER = "Já pagou? Pode ignorar este aviso. Para não receber mais lembretes, responda PARAR.";

@@ -12,6 +12,7 @@ import { FINANCE_EXTRA_TOOLS } from "./tools-finance-extra";
 import { GOALS_MEETINGS_TOOLS } from "./tools-goals-meetings";
 import { LEADS_TOOLS } from "./tools-leads";
 import { MEMBERS_TOOLS } from "./tools-members";
+import { PROLABORE_TOOLS } from "./tools-prolabore";
 import { PROJECT_TOOLS } from "./tools-projects";
 import { READ_TOOLS } from "./tools-read";
 import { SYSTEM_TOOLS } from "./tools-system";
@@ -56,6 +57,7 @@ export const FORBIDDEN_TOOL_NAMES = new Set([
 const RAW_ALL_TOOLS: readonly McpToolDefinition[] = [
   ...READ_TOOLS,
   ...WRITE_TOOLS,
+  ...PROLABORE_TOOLS,
   ...FINANCE_EXTRA_TOOLS,
   ...SYSTEM_TOOLS,
   ...PROJECT_TOOLS,
@@ -137,8 +139,13 @@ const COMMON_FIELD_HINTS: Record<string, string[]> = {
   projeto: ["produto", "projeto"],
   categoria: ["categoria_id"],
   conta: ["conta_id"],
+  conta_saida: ["conta_id"],
+  conta_de_saida: ["conta_id"],
   cliente: ["cliente_id"],
-  socio: ["socio_id"],
+  socio: ["socio_id", "socio"],
+  socio_id: ["socio", "socio_id"],
+  observacoes: ["observacao", "observacoes"],
+  pagamento: ["forma_pagamento"],
   status: ["status_inicial", "status"],
   status_inicial: ["status", "status_inicial"],
   lancamento: ["lancamento_id", "id"],
@@ -518,7 +525,7 @@ export async function dispatchMcpRequest(
       .map((t) => {
         const entry: Record<string, unknown> = {
           name: t.name,
-          description: trimDescription(t.description, 42) ?? t.name,
+          description: trimDescription(t.description, 18) ?? t.name,
           inputSchema: compactToolInputSchema(t.inputSchema),
         };
         if (!t.isWrite) entry.annotations = { readOnlyHint: true };

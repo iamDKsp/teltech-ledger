@@ -2846,7 +2846,7 @@ router.get("/partners", requireAuth, async (req: Request, res: Response) => {
 
     const partners = validPartners.map(m => {
       const partnerTxs = transactions.filter(t => t.partnerId === m.id);
-      const withdrawalsPaid = partnerTxs.filter(t => t.costType === "partner_withdrawal" && t.status === "paid").reduce((s, t) => s + t.amount, 0);
+      const withdrawalsPaid = partnerTxs.filter(t => (t.costType === "partner_withdrawal" || t.entryKind === "prolabore") && t.status === "paid").reduce((s, t) => s + t.amount, 0);
       const reimbursementsPending = partnerTxs.filter(t => t.isReimbursement && t.status === "pending").reduce((s, t) => s + t.amount, 0);
       const reimbursementsPaid = partnerTxs.filter(t => t.isReimbursement && t.status === "paid").reduce((s, t) => s + t.amount, 0);
 

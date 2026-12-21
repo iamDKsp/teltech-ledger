@@ -135,6 +135,18 @@ export function BillingRules({ settings, onChange }: { settings: WhatsAppSetting
             checked={settings.sendOnDueDate}
             onChange={(value) => onChange({ sendOnDueDate: value })}
           />
+          <ToggleRow
+            title="Disparar também nos fins de semana (sábado e domingo)"
+            description="Mantém a régua ativa em vencimentos de sábado e domingo; desative para cobrar apenas em dias úteis."
+            checked={settings.sendOnWeekends}
+            onChange={(value) => onChange({ sendOnWeekends: value })}
+          />
+          <ToggleRow
+            title="Consolidar múltiplas cobranças do mesmo cliente no mesmo dia"
+            description="Quando o cliente tem 2 ou mais lançamentos vencendo no mesmo dia, envia uma única mensagem com o detalhamento e o valor total."
+            checked={settings.consolidateSameDayBilling}
+            onChange={(value) => onChange({ consolidateSameDayBilling: value })}
+          />
         </div>
       </Card>
 
@@ -183,8 +195,8 @@ export function BillingRules({ settings, onChange }: { settings: WhatsAppSetting
           </div>
 
           <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="Nome do recebedor" help="Aparece no app do banco quando o cliente confere o Pix. Máximo de 25 caracteres, sem acentos." hint={`Em branco: usa “${settings.companyName || "Teltech"}”.`}>
-              <TextInput maxLength={25} value={settings.pixMerchantName} onChange={(event) => onChange({ pixMerchantName: event.target.value })} placeholder={settings.companyName || "Teltech"} />
+            <Field label="Nome do recebedor" help="Exibido na mensagem de cobrança Pix e no app do banco (no BR Code é normalizado para 25 caracteres)." hint={`Em branco: usa “${settings.companyName || "Teltech"}”.`}>
+              <TextInput maxLength={80} value={settings.pixMerchantName} onChange={(event) => onChange({ pixMerchantName: event.target.value })} placeholder={settings.companyName || "Teltech"} />
             </Field>
             <Field label="Cidade do recebedor" help="Cidade exibida no Pix. Máximo de 15 caracteres, sem acentos." hint="Em branco: usa “SAO PAULO”.">
               <TextInput maxLength={15} value={settings.pixMerchantCity} onChange={(event) => onChange({ pixMerchantCity: event.target.value })} placeholder="SAO PAULO" />
