@@ -25,9 +25,11 @@ import {
   todaySaoPauloISO,
 } from "./finance-format";
 import {
+  buildPixAttachmentFromSettings,
   composeBilling,
   composeConsolidatedBilling,
   dayDifference,
+  describeInstallment,
   dueDay,
   saoPauloNow,
   storedBody,
@@ -1739,7 +1741,14 @@ export async function deliverBillingMessage(
 
   if (isCustomBody) {
     storedText = options.customBody ?? message.body;
-    outbound = { text: storedText };
+    const customPix = buildPixAttachmentFromSettings(settings ?? {}, {
+      amountCents: record.transaction.amount,
+      reference: record.transaction.id,
+      description: describeInstallment(record.transaction),
+    });
+    outbound = customPix && customPix.mode === "native"
+      ? { text: storedText, pix: customPix.pix, pixMode: "native" }
+      : { text: storedText };
   } else {
     const billingKind: BillingKind = (BILLING_KINDS as readonly string[]).includes(message.kind)
       ? (message.kind as BillingKind)

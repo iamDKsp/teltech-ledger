@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import {
   db,
@@ -26,7 +27,7 @@ import {
   parseOptionalClientMessageArg,
   resolveClientMessageDecision,
 } from "../services/client-messaging-policy";
-import { composePreview, composeReceipt, storedBody } from "../services/whatsapp-compose";
+import { buildPixAttachmentFromSettings, composePreview, composeReceipt, storedBody } from "../services/whatsapp-compose";
 import {
   canonicalBrazilianPhone,
   checkWhatsAppNumber,
@@ -37,6 +38,7 @@ import {
   phonesMatch,
   sendManualMediaMessage,
   sendManualTextMessage,
+  sendWhatsAppMessage,
 } from "../services/whatsapp-session";
 import {
   isTemplateKind,
@@ -565,14 +567,22 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
       const amountCents = parseMoneyToCents({ valor: args.valor as any, fieldName: "valor" });
       const descricao = typeof args.descricao === "string" && args.descricao.trim() ? args.descricao.trim() : "Pagamento Teltech";
       const merchantName = settings.pixMerchantName?.trim() || settings.companyName?.trim() || "Teltech";
-      const payload = generatePixPayload({
+      const pixBuilt = buildPixAttachmentFromSettings(settings, {
+        amountCents,
+        reference: isUuid(args.lancamento_id) ? args.lancamento_id : "PIXMCP",
+        description: descricao,
+      });
+      const payload = pixBuilt?.pix.code ?? generatePixPayload({
         pixKey: settings.pixKey,
         pixKeyType: (settings.pixKeyType as PixKeyType | "auto") ?? "auto",
         amountCents,
         merchantName,
         merchantCity: settings.pixMerchantCity ?? "SAO PAULO",
       });
-      const text = `Segue o Pix referente a *${descricao}* no valor de *${formatBRL(amountCents)}*:\n\n🔑 *Chave Pix*: ${settings.pixKey}\n👤 *Recebedor*: ${merchantName}\n\n📋 Pix Copia e Cola:\n${payload}`;
+      const usesNativeButton = pixBuilt?.mode === "native";
+      const text = usesNativeButton
+        ? `Segue o Pix referente a *${descricao}* no valor de *${formatBRL(amountCents)}*:\n\n🔑 *Chave Pix*: ${settings.pixKey}\n👤 *Recebedor*: ${merchantName}\n\nPara pagar, toque no botão de *Pix* abaixo para copiar a chave. 👇`
+        : `Segue o Pix referente a *${descricao}* no valor de *${formatBRL(amountCents)}*:\n\n🔑 *Chave Pix*: ${settings.pixKey}\n👤 *Recebedor*: ${merchantName}\n\n📋 Pix Copia e Cola:\n${payload}`;
 
       const explicitSend = parseOptionalClientMessageArg(args.enviar_mensagem_cliente);
       const decision = resolveClientMessageDecision({
@@ -593,6 +603,7 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
             telefone: normalized,
             valor: moneyFields(amountCents),
             descricao,
+            modo_pix: usesNativeButton ? "botao_nativo" : "texto_copia_e_cola",
             previa_mensagem: text,
             mensagem_cliente: decision.mcpPreview,
           },
@@ -609,6 +620,50 @@ export const WHATSAPP_TOOLS: McpToolDefinition[] = [
           mensagem_enviada: false,
           enviar_mensagem_cliente: false,
           motivo: "Envio ao cliente desativado (enviar_mensagem_cliente=false).",
+          payload_pix: payload,
+        };
+      }
+
+      if (usesNativeButton && pixBuilt) {
+        const messageId = randomUUID();
+        const canonicalRecipient = canonicalBrazilianPhone(normalized) || normalized;
+        const outcome = await sendWhatsAppMessage(
+          wsId,
+          normalized,
+          { text, pix: pixBuilt.pix, pixMode: "native" },
+          messageId,
+        );
+        const storedText = `${text}\n\nPix Copia e Cola:\n${payload}`;
+        await db.insert(whatsappMessagesTable).values({
+          id: messageId,
+          workspaceId: wsId,
+          clientId,
+          transactionId: isUuid(args.lancamento_id) ? args.lancamento_id : null,
+          dedupeKey: `outbound:${wsId}:${outcome.waMessageId ?? messageId}`,
+          kind: "manual_billing",
+          templateModel: "direct_pix",
+          channel: "whatsapp",
+          origin: "mcp",
+          recipient: canonicalRecipient,
+          senderName: ctx.principal.actorLabel,
+          direction: "outbound",
+          body: storedText,
+          status: "sent",
+          attempts: 1,
+          isRead: true,
+          sentAt: new Date(),
+          waMessageId: outcome.waMessageId,
+          lastError: outcome.fallbackReason
+            ? `Botão de Pix indisponível; enviado como texto (${outcome.fallbackReason})`.slice(0, 500)
+            : null,
+        }).onConflictDoNothing();
+        return {
+          ok: true,
+          dry_run: false,
+          confirmado: true,
+          mensagem_id: messageId,
+          telefone: canonicalRecipient,
+          modo_envio: outcome.mode,
           payload_pix: payload,
         };
       }

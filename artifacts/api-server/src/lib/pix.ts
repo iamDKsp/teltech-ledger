@@ -1,12 +1,16 @@
+import { randomBytes } from "node:crypto";
+
 /**
  * Utilitário para geração de Payload Pix (BR Code / Pix Copia e Cola)
- * Padrão Banco Central do Brasil (EMV QRCPS-MPM).
+ * Padrão Banco Central do Brasil (EMV QRCPS-MPM) e payload do botão nativo
+ * de copiar chave Pix no WhatsApp (`payment_info` / `pix_static_code`).
  */
 
 export type PixKeyType = "cpf" | "cnpj" | "phone" | "email" | "random";
+export type WhatsAppPixKeyType = "CPF" | "CNPJ" | "PHONE" | "EMAIL" | "EVP";
 
 /** Rótulos usados pelo WhatsApp (payment_settings.key_type). */
-export const PIX_KEY_TYPE_WHATSAPP: Record<PixKeyType, string> = {
+export const PIX_KEY_TYPE_WHATSAPP: Record<PixKeyType, WhatsAppPixKeyType> = {
   cpf: "CPF",
   cnpj: "CNPJ",
   phone: "PHONE",
@@ -187,4 +191,210 @@ export function generatePixPayload(options: GeneratePixPayloadOptions): string {
   const checksum = crc16(payloadWithCrcPrefix);
 
   return `${payloadWithCrcPrefix}${checksum}`;
+}
+
+const WHATSAPP_TO_PIX_KEY_TYPE: Record<WhatsAppPixKeyType, PixKeyType> = {
+  CPF: "cpf",
+  CNPJ: "cnpj",
+  PHONE: "phone",
+  EMAIL: "email",
+  EVP: "random",
+};
+
+function resolvePixTypeInput(rawType?: string | null): PixKeyType | "auto" {
+  const normalized = String(rawType ?? "").trim();
+  if (!normalized || normalized.toLowerCase() === "auto") return "auto";
+  const upper = normalized.toUpperCase() as WhatsAppPixKeyType;
+  if (Object.prototype.hasOwnProperty.call(WHATSAPP_TO_PIX_KEY_TYPE, upper)) {
+    return WHATSAPP_TO_PIX_KEY_TYPE[upper];
+  }
+  const lower = normalized.toLowerCase();
+  if (lower === "cpf" || lower === "cnpj" || lower === "phone" || lower === "email" || lower === "random") {
+    return lower;
+  }
+  return "auto";
+}
+
+/** Formata a chave Pix para exibição humana (prévia e logs). */
+export function formatPixKeyDisplay(key: string, keyType: PixKeyType | WhatsAppPixKeyType | string): string {
+  const upper = String(keyType).toUpperCase();
+  const digits = onlyDigits(key);
+  if ((upper === "CNPJ" || keyType === "cnpj") && digits.length === 14) {
+    return digits.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, "$1.$2.$3/$4-$5");
+  }
+  if ((upper === "CPF" || keyType === "cpf") && digits.length === 11) {
+    return digits.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, "$1.$2.$3-$4");
+  }
+  return key;
+}
+
+/** Gera reference_id alfanumérico maiúsculo de 11 caracteres no padrão do WhatsApp. */
+export function generatePixReferenceId(): string {
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  const bytes = randomBytes(11);
+  let out = "";
+  for (let i = 0; i < 11; i++) {
+    out += chars[bytes[i] % chars.length];
+  }
+  return out;
+}
+
+export interface NativePixButtonInput {
+  key: string;
+  keyType?: PixKeyType | WhatsAppPixKeyType | "auto" | string;
+  merchantName?: string | null;
+  nowSec?: number;
+  referenceId?: string;
+}
+
+export interface NativePixButtonPayload {
+  referenceId: string;
+  key: string;
+  keyType: WhatsAppPixKeyType;
+  merchantName: string;
+  buttonParams: {
+    referral: "chat_attachment";
+    reference_id: string;
+    type: "physical-goods";
+    currency: "BRL";
+    additional_note: "";
+    order: {
+      items: Array<{
+        quantity: 0;
+        name: "";
+        retailer_id: string;
+        amount: { offset: 1; value: 0 };
+      }>;
+      status: "payment_requested";
+      subtotal: { offset: 1; value: 0 };
+      order_type: "ORDER_WITHOUT_AMOUNT";
+    };
+    payment_settings: [
+      {
+        type: "pix_static_code";
+        pix_static_code: {
+          key: string;
+          flow_type: "NATIVE";
+          key_type: WhatsAppPixKeyType;
+          merchant_name: string;
+        };
+      },
+      {
+        cards: { enabled: false };
+        type: "cards";
+      },
+    ];
+    total_amount: { value: 0; offset: 1 };
+  };
+  interactiveMessage: {
+    nativeFlowMessage: {
+      buttons: Array<{
+        name: "payment_info";
+        buttonParamsJson: string;
+      }>;
+    };
+  };
+  additionalNodes: Array<{
+    tag: "biz";
+    attrs: {
+      native_flow_name: "payment_info";
+    };
+  }>;
+}
+
+/**
+ * Monta o payload nativo exato do cartão "Copiar chave Pix" do WhatsApp
+ * (`referral: "chat_attachment"`, `ORDER_WITHOUT_AMOUNT`, `flow_type: "NATIVE"`),
+ * idêntico ao botão nativo enviado pelo próprio aplicativo do WhatsApp.
+ */
+export function buildNativePixButtonPayload(input: NativePixButtonInput): NativePixButtonPayload {
+  const rawKey = String(input.key ?? "").trim();
+  if (!rawKey) {
+    throw new Error("Chave Pix não informada.");
+  }
+
+  const requestedType = resolvePixTypeInput(input.keyType);
+  const normalized = normalizePixKey(rawKey, requestedType);
+  if (!normalized) {
+    throw new Error(
+      requestedType === "auto"
+        ? "Chave Pix inválida ou não reconhecida."
+        : `Chave Pix inválida para o tipo ${PIX_KEY_TYPE_LABEL[requestedType]}.`,
+    );
+  }
+
+  const key = normalized.key;
+  const keyType = PIX_KEY_TYPE_WHATSAPP[normalized.type];
+  const merchantName = String(input.merchantName || "Pix").trim().slice(0, 60) || "Pix";
+  const nowSec = typeof input.nowSec === "number" && Number.isFinite(input.nowSec)
+    ? Math.floor(input.nowSec)
+    : Math.floor(Date.now() / 1000);
+  const referenceId = input.referenceId?.trim() || generatePixReferenceId();
+
+  const buttonParams: NativePixButtonPayload["buttonParams"] = {
+    referral: "chat_attachment",
+    reference_id: referenceId,
+    type: "physical-goods",
+    currency: "BRL",
+    additional_note: "",
+    order: {
+      items: [
+        {
+          quantity: 0,
+          name: "",
+          retailer_id: `custom-item-${nowSec}`,
+          amount: { offset: 1, value: 0 },
+        },
+      ],
+      status: "payment_requested",
+      subtotal: { offset: 1, value: 0 },
+      order_type: "ORDER_WITHOUT_AMOUNT",
+    },
+    payment_settings: [
+      {
+        type: "pix_static_code",
+        pix_static_code: {
+          key,
+          flow_type: "NATIVE",
+          key_type: keyType,
+          merchant_name: merchantName,
+        },
+      },
+      {
+        cards: { enabled: false },
+        type: "cards",
+      },
+    ],
+    total_amount: { value: 0, offset: 1 },
+  };
+
+  const interactiveMessage: NativePixButtonPayload["interactiveMessage"] = {
+    nativeFlowMessage: {
+      buttons: [
+        {
+          name: "payment_info",
+          buttonParamsJson: JSON.stringify(buttonParams),
+        },
+      ],
+    },
+  };
+
+  const additionalNodes: NativePixButtonPayload["additionalNodes"] = [
+    {
+      tag: "biz",
+      attrs: {
+        native_flow_name: "payment_info",
+      },
+    },
+  ];
+
+  return {
+    referenceId,
+    key,
+    keyType,
+    merchantName,
+    buttonParams,
+    interactiveMessage,
+    additionalNodes,
+  };
 }

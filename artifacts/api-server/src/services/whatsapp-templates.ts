@@ -370,7 +370,7 @@ export function pixInstructions(options: PixTextOptions): string {
   }
   lines.push(
     options.mode === "native"
-      ? "Para pagar, toque no botão de *Pix* ou copie o código *Pix Copia e Cola* logo abaixo. 👇"
+      ? "Para pagar, toque no botão de *Pix* abaixo para copiar a chave. 👇"
       : "O código *Pix Copia e Cola* vai na mensagem a seguir. 👇",
   );
   return lines.join("\n");

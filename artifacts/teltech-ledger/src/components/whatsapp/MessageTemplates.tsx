@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Bot, CheckCheck, Eraser, Handshake, RotateCcw, Sparkles, TriangleAlert, Users } from "lucide-react";
+import { Bot, CheckCheck, Copy, Eraser, Handshake, RotateCcw, Sparkles, TriangleAlert, Users } from "lucide-react";
 import { API } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { PreviewResult, TemplateInfo, TemplateKind, WhatsAppSettings } from "./types";
@@ -45,13 +45,20 @@ function PhonePreview({ assistant, preview, loading, audience }: { assistant: st
               </p>
             </div>
             {preview.pix && preview.pix.mode === "native" && (
-              <div className="animate-fade-up max-w-[92%] overflow-hidden rounded-2xl border border-border bg-card/90">
-                <div className="px-3 py-2.5">
-                  <p className="text-[11px] uppercase tracking-wider text-muted-foreground">Pagamento via Pix</p>
-                  <p className="text-sm font-semibold text-foreground">{(preview.pix.amountCents / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}</p>
-                  <p className="truncate text-[11px] text-muted-foreground">{preview.pix.merchantName}</p>
+              <div className="animate-fade-up max-w-[92%] overflow-hidden rounded-2xl rounded-tl-sm border border-success/30 bg-success/[0.12]">
+                <div className="space-y-1 px-3 py-2.5">
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-success">
+                    Pix · {preview.pix.keyType}
+                  </p>
+                  <p className="truncate text-xs font-semibold text-foreground">{preview.pix.merchantName}</p>
+                  <p className="truncate font-mono text-[11px] text-muted-foreground">
+                    {preview.pix.formattedKey || preview.pix.key}
+                  </p>
                 </div>
-                <div className="border-t border-border py-2 text-center text-xs font-semibold text-primary">Pagar com Pix</div>
+                <div className="flex items-center justify-center gap-1.5 border-t border-success/25 py-2 text-xs font-semibold text-success">
+                  <Copy size={12} />
+                  <span>Copiar chave Pix</span>
+                </div>
               </div>
             )}
             {preview.pix && preview.pix.mode === "text" && (

@@ -154,6 +154,7 @@ export interface PreviewResult {
   pix: {
     mode: PixDeliveryMode;
     key: string;
+    formattedKey?: string;
     keyType: string;
     code: string;
     merchantName: string;
@@ -171,4 +172,4 @@ export interface TestResult {
   messageId: string;
 }
 
-export type TestKind = "connection" | TemplateKind;
+export type TestKind = "connection" | "pix_button" | TemplateKind;

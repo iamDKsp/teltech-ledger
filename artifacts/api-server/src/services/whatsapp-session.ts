@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import makeWASocket, {
@@ -6,6 +6,7 @@ import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
+  generateMessageIDV2,
   generateWAMessageFromContent,
   proto,
   type WASocket,
@@ -18,6 +19,7 @@ import { and, desc, eq, gte, inArray, isNotNull, or, sql } from "drizzle-orm";
 import pino from "pino";
 import QRCode from "qrcode";
 import { logger } from "../lib/logger";
+import { buildNativePixButtonPayload } from "../lib/pix";
 import {
   clearWhatsAppAuth,
   extractPhoneFromCreds,
@@ -2080,110 +2082,93 @@ function withFooter(text: string, footer?: string): string {
   return footer ? `${text}\n\n_${footer}_` : text;
 }
 
-async function sendNativePix(session: Session, jid: string, message: OutboundMessage & { pix: PixAttachment }, messageId: string): Promise<string | null> {
-  const { pix } = message;
-  const amountFormatted = pix.amountCents > 0
-    ? (pix.amountCents / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" })
-    : null;
-
-  const paymentInfoParams = {
-    payment_settings: [
-      {
-        type: "pix_static_code",
-        pix_static_code: {
-          merchant_name: pix.merchantName,
-          key: pix.key,
-          key_type: pix.keyType,
-          code: pix.code,
-        },
-      },
-    ],
-  };
-
-  const ctaCopyParams = {
-    display_text: "Copiar Código Pix",
-    id: "pix_copy_code",
-    copy_code: pix.code,
-  };
-
-  const cardLines = [
-    ...(amountFormatted ? [`💰 *Valor*: ${amountFormatted}`] : []),
-    `👤 *Recebedor*: ${pix.merchantName}`,
-    `🔑 *Chave (${pix.keyType})*: ${pix.key}`,
-  ];
-
-  const content = proto.Message.create({
-    messageContextInfo: {
-      deviceListMetadata: {},
-      deviceListMetadataVersion: 2,
-    },
-    interactiveMessage: proto.Message.InteractiveMessage.create({
-      header: proto.Message.InteractiveMessage.Header.create({
-        title: "Pagamento via Pix",
-        hasMediaAttachment: false,
-      }),
-      body: proto.Message.InteractiveMessage.Body.create({
-        text: cardLines.join("\n"),
-      }),
-      footer: proto.Message.InteractiveMessage.Footer.create({
-        text: "Toque no botão abaixo para copiar o Pix",
-      }),
-      nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
-        buttons: [
-          {
-            name: "payment_info",
-            buttonParamsJson: JSON.stringify(paymentInfoParams),
-          },
-          {
-            name: "cta_copy",
-            buttonParamsJson: JSON.stringify(ctaCopyParams),
-          },
-        ],
-        messageParamsJson: "",
-        messageVersion: 1,
-      }),
-    }),
+async function sendNativePix(
+  session: Session,
+  jid: string,
+  pix: Pick<PixAttachment, "key" | "keyType" | "merchantName">,
+): Promise<string | null> {
+  const payload = buildNativePixButtonPayload({
+    key: pix.key,
+    keyType: pix.keyType,
+    merchantName: pix.merchantName,
   });
 
-  const userJid = session.socket.user?.id;
+  const userJid = (session.socket as { authState?: { creds?: { me?: { id?: string } } } })?.authState?.creds?.me?.id || session.socket.user?.id;
   if (!userJid) throw new Error("Sessão sem usuário");
-  const generated = generateWAMessageFromContent(jid, content, { userJid, messageId });
-  const relayId = generated.key.id ?? messageId;
+
+  const generatedId = generateMessageIDV2(userJid);
+  const fullMsg = generateWAMessageFromContent(
+    jid,
+    {
+      messageContextInfo: {
+        deviceListMetadata: {},
+        deviceListMetadataVersion: 2,
+        messageSecret: randomBytes(32),
+      },
+      interactiveMessage: payload.interactiveMessage,
+    },
+    {
+      userJid,
+      messageId: generatedId,
+      timestamp: new Date(),
+    },
+  );
+
+  const relayId = fullMsg.key.id ?? generatedId;
   rememberSystemSentId(relayId);
 
+  logger.info(
+    {
+      jid,
+      keyType: payload.keyType,
+      msgId: relayId,
+      ref: payload.referenceId,
+    },
+    "Sending native WhatsApp Pix button",
+  );
+
   await withTimeout(
-    session.socket.relayMessage(jid, generated.message!, {
+    session.socket.relayMessage(jid, fullMsg.message!, {
       messageId: relayId,
-      additionalNodes: [
-        {
-          tag: "biz",
-          attrs: {},
-          content: [
-            {
-              tag: "interactive",
-              attrs: { type: "native_flow", v: "1" },
-              content: [
-                {
-                  tag: "native_flow",
-                  attrs: { v: "9", name: "payment_info" },
-                },
-              ],
-            },
-          ],
-        },
-      ],
+      additionalNodes: payload.additionalNodes,
     }),
     20_000,
     "relayNativePix",
   );
+  rememberSystemSentId(relayId);
+  return relayId;
+}
+
+/**
+ * Envia exclusivamente o cartão nativo "Copiar chave Pix" do WhatsApp
+ * (`payment_info` / `pix_static_code` com `flow_type: "NATIVE"` e `ORDER_WITHOUT_AMOUNT`).
+ */
+export async function sendWhatsAppPixButton(
+  workspaceId: string,
+  recipient: string,
+  pix: Pick<PixAttachment, "key" | "keyType" | "merchantName">,
+  jid?: string | null,
+): Promise<string | null> {
+  const session = await ensureConnectedSession(workspaceId);
+  const phone = normalizeWhatsAppPhone(recipient);
+  if (!phone) {
+    throw new WhatsAppProviderError("INVALID_PHONE_NUMBER", "Telefone de destino inválido", {
+      retryable: false,
+      statusCode: 400,
+    });
+  }
+  const target = jid ?? (await resolveDestinationJid(session, phone));
+  const relayId = await sendNativePix(session, target, pix);
+  touchSessionActivity(workspaceId, session);
   return relayId;
 }
 
 /**
  * Envia uma mensagem completa. Com Pix:
  *  - envia o texto principal da cobrança (com a chave Pix);
- *  - quando pixMode === "native", envia o cartão interativo com botão de Pix do WhatsApp;
- *  - envia em seguida a mensagem limpa somente com o código Pix Copia e Cola.
+ *  - quando pixMode === "native", aguarda 600ms e envia o botão nativo "Copiar chave Pix" do WhatsApp;
+ *    se o botão nativo falhar, faz fallback automático para o código Pix Copia e Cola;
+ *  - quando pixMode === "text", envia a mensagem limpa com o código Pix Copia e Cola logo em seguida.
  * Após o envio confirmado do texto principal, falhas nos anexos Pix secundários NÃO
  * relançam erro para evitar reenvio duplicado da cobrança inteira.
  */
@@ -2222,21 +2207,24 @@ export async function sendWhatsAppMessage(
 
   let fallbackReason: string | undefined;
   let nativeSent = false;
-  if (message.pix.code && message.pixMode === "native") {
+  if (message.pix.key && message.pixMode === "native") {
     try {
-      const btnId = `${id.slice(0, 28)}BTTN`;
-      rememberSystemSentId(btnId);
-      const relayId = await sendNativePix(session, target, { ...message, pix: message.pix }, btnId);
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      const relayId = await sendNativePix(session, target, message.pix);
       rememberSystemSentId(relayId);
+      touchSessionActivity(workspaceId, session);
       nativeSent = true;
     } catch (error) {
       fallbackReason = error instanceof Error ? error.message : "Falha no botão de Pix";
-      logger.warn({ workspaceId, reason: fallbackReason }, "WhatsApp native Pix failed; continuing with Copia e Cola code");
+      logger.warn({ workspaceId, reason: fallbackReason }, "WhatsApp native Pix button failed; falling back to Copia e Cola code");
     }
   }
 
-  if (message.pix.code) {
+  if (!nativeSent && message.pix.code) {
     try {
+      if (message.pixMode !== "native") {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
       const codeId = `${id.slice(0, 28)}C0DE`;
       rememberSystemSentId(codeId);
       const codeSent = await withTimeout(

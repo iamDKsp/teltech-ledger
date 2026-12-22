@@ -46,7 +46,11 @@ export function TestSender({
   const [results, setResults] = useState<(TestResult & { at: number; kindLabel: string; targetLabel: string })[]>([]);
 
   const kindOptions = useMemo(
-    () => [{ kind: "connection" as TestKind, label: "Teste de conexão", description: "Mensagem simples para confirmar que tudo funciona." }, ...templates],
+    () => [
+      { kind: "connection" as TestKind, label: "Teste de conexão", description: "Mensagem simples para confirmar que tudo funciona." },
+      { kind: "pix_button" as TestKind, label: "Botão nativo Pix", description: "Envia apenas o cartão nativo “Copiar chave Pix” do WhatsApp com a sua chave cadastrada." },
+      ...templates,
+    ],
     [templates],
   );
   const selectedKind = kindOptions.find((option) => option.kind === kind);
@@ -106,7 +110,9 @@ export function TestSender({
       ? target === "contact"
         ? "Escolha um sócio para receber o teste."
         : "Informe o número de destino com DDD."
-      : undefined;
+      : kind === "pix_button" && !settings.pixKey.trim()
+        ? "Cadastre e salve sua chave Pix na aba Cobrança & Pix para testar o botão nativo."
+        : undefined;
 
   return (
     <div className="grid gap-6 lg:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]">
@@ -234,7 +240,13 @@ export function TestSender({
             {kind.startsWith("billing") && (
               <p className="mt-2 flex items-start gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/10 p-2.5 text-[11px] text-amber-300">
                 <AlertTriangle size={13} className="mt-0.5 shrink-0" />
-                O teste de cobrança leva um Pix de exemplo de R$ 1.250,00 com a sua chave. Envie apenas para números internos.
+                O teste de cobrança leva um Pix de exemplo de R$ 1.250,00 com a sua chave (e o botão nativo “Copiar chave Pix” se ativo). Envie apenas para números internos.
+              </p>
+            )}
+            {kind === "pix_button" && !settings.pixKey.trim() && (
+              <p className="mt-2 flex items-start gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/10 p-2.5 text-[11px] text-amber-300">
+                <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                Cadastre e salve sua chave Pix na aba “Cobrança & Pix” antes de testar o botão nativo.
               </p>
             )}
           </div>

@@ -330,7 +330,14 @@ export function WhatsAppSettingsPanel() {
 
         <TabTransition activeKey={tab}>
           {tab === "test" && <TestSender connection={connection} settings={saved} contacts={contacts} templates={templates} onSent={() => void loadMessages().catch(() => undefined)} />}
-          {tab === "billing" && <BillingRules settings={draft} onChange={patchDraft} />}
+          {tab === "billing" && (
+            <BillingRules
+              settings={draft}
+              connection={connection}
+              onChange={patchDraft}
+              onTested={() => void loadMessages().catch(() => undefined)}
+            />
+          )}
           {tab === "messages" && <MessageTemplates templates={templates} settings={draft} onChange={patchDraft} />}
           {tab === "partners" && (
             <PartnerContacts contacts={contacts} members={members} settings={draft} onSettings={patchDraft} onContactsChange={setContacts} />

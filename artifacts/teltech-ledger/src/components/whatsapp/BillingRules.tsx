@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
-import { BellRing, CalendarClock, Check, CheckCheck, CircleAlert, Clock3, Copy, Flame, QrCode, ShieldCheck, Sparkles, WalletCards } from "lucide-react";
+import { BellRing, CalendarClock, Check, CheckCheck, CircleAlert, Clock3, Copy, Flame, QrCode, Send, ShieldCheck, Sparkles, WalletCards } from "lucide-react";
 import { toast } from "sonner";
 import { API } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import type { PixKeyTypeSetting, WhatsAppSettings } from "./types";
+import type { PixKeyTypeSetting, TestResult, WhatsAppSettings, WhatsAppStatus } from "./types";
 import { Badge, Btn, Card, Field, NumberInput, Segmented, SelectInput, SubHeading, TextInput, ToggleRow } from "./ui";
 
 type Patch = (patch: Partial<WhatsAppSettings>) => void;
@@ -34,9 +34,27 @@ function TimelineStep({ active, title, subtitle, icon, tone }: { active: boolean
   );
 }
 
-export function BillingRules({ settings, onChange }: { settings: WhatsAppSettings; onChange: Patch }) {
-  const [detected, setDetected] = useState<{ type: string | null; label: string | null; normalizedKey?: string | null; code?: string | null } | null>(null);
+export function BillingRules({
+  settings,
+  connection,
+  onChange,
+  onTested,
+}: {
+  settings: WhatsAppSettings;
+  connection?: WhatsAppStatus;
+  onChange: Patch;
+  onTested?: () => void;
+}) {
+  const [detected, setDetected] = useState<{
+    type: string | null;
+    label: string | null;
+    whatsappKeyType?: string | null;
+    normalizedKey?: string | null;
+    formattedKey?: string | null;
+    code?: string | null;
+  } | null>(null);
   const [copiedPixCode, setCopiedPixCode] = useState(false);
+  const [testingPixButton, setTestingPixButton] = useState(false);
 
   useEffect(() => {
     const key = settings.pixKey.trim();
@@ -45,7 +63,14 @@ export function BillingRules({ settings, onChange }: { settings: WhatsAppSetting
       return;
     }
     const timer = window.setTimeout(() => {
-      API.post<{ type: string | null; label: string | null; normalizedKey?: string | null; code?: string | null }>("/whatsapp/pix/detect", {
+      API.post<{
+        type: string | null;
+        label: string | null;
+        whatsappKeyType?: string | null;
+        normalizedKey?: string | null;
+        formattedKey?: string | null;
+        code?: string | null;
+      }>("/whatsapp/pix/detect", {
         key,
         keyType: settings.pixKeyType,
         merchantName: settings.pixMerchantName || settings.companyName || "Teltech",
@@ -68,6 +93,31 @@ export function BillingRules({ settings, onChange }: { settings: WhatsAppSetting
       toast.error("Não foi possível copiar automaticamente. Toque no código abaixo para selecionar.");
     }
   };
+
+  const handleTestPixButton = async () => {
+    if (!detected?.normalizedKey || testingPixButton) return;
+    setTestingPixButton(true);
+    try {
+      await API.post<TestResult>("/whatsapp/test", {
+        kind: "pix_button",
+        target: "self",
+        overrides: {
+          pixKey: settings.pixKey.trim(),
+          pixKeyType: settings.pixKeyType,
+          pixMerchantName: settings.pixMerchantName.trim(),
+          companyName: settings.companyName.trim(),
+        },
+      });
+      toast.success("Botão nativo “Copiar chave Pix” enviado para o seu WhatsApp conectado!");
+      onTested?.();
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "Não foi possível enviar o teste do botão Pix.");
+    } finally {
+      setTestingPixButton(false);
+    }
+  };
+
+  const connected = connection?.status === "connected";
 
   const number = (value: string) => (value === "" ? Number.NaN : Number(value));
   const hour = Number.isFinite(settings.dailySendHour) ? `${String(settings.dailySendHour).padStart(2, "0")}:00` : "--:--";
@@ -234,10 +284,10 @@ export function BillingRules({ settings, onChange }: { settings: WhatsAppSetting
                 {
                   value: "native",
                   icon: <Sparkles size={15} />,
-                  label: "Botão de Pix do WhatsApp + Copia e Cola",
+                  label: "Botão nativo “Copiar chave Pix”",
                   badge: <Badge tone="success"><ShieldCheck size={11} /> recomendado</Badge>,
-                  description: "Envia o botão interativo de Pix dentro da conversa no WhatsApp junto com o código Pix Copia e Cola pronto para copiar.",
-                  tip: "Garante que tanto o botão interativo quanto o código Copia e Cola cheguem ao WhatsApp do cliente.",
+                  description: "Logo após a mensagem de cobrança, envia o cartão nativo do WhatsApp com o botão de copiar a chave Pix com um toque.",
+                  tip: "Se o botão nativo falhar, o sistema envia automaticamente o código Pix Copia e Cola como fallback.",
                 },
                 {
                   value: "text",
@@ -248,6 +298,50 @@ export function BillingRules({ settings, onChange }: { settings: WhatsAppSetting
                 },
               ]}
             />
+
+            {settings.pixDeliveryMode === "native" && keyFilled && detected?.normalizedKey && (
+              <div className="mt-4 flex flex-col gap-4 rounded-xl border border-border bg-background/50 p-4 sm:flex-row sm:items-center sm:justify-between">
+                <div className="w-full max-w-xs overflow-hidden rounded-2xl rounded-tl-sm border border-success/30 bg-success/[0.10] shadow-card">
+                  <div className="space-y-1.5 px-3.5 py-3">
+                    <div className="flex items-center justify-between gap-2 text-[10px] font-bold uppercase tracking-wider text-success">
+                      <span>Pix · {detected.whatsappKeyType || detected.label}</span>
+                      <Badge tone="success">nativo</Badge>
+                    </div>
+                    <p className="truncate text-xs font-semibold text-foreground">
+                      {settings.pixMerchantName.trim() || settings.companyName.trim() || "Teltech"}
+                    </p>
+                    <p className="truncate font-mono text-[11px] text-muted-foreground">
+                      {detected.formattedKey || detected.normalizedKey}
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-center gap-1.5 border-t border-success/25 bg-success/[0.06] py-2 text-xs font-semibold text-success">
+                    <Copy size={13} />
+                    <span>Copiar chave Pix</span>
+                  </div>
+                </div>
+
+                <div className="flex flex-col items-start gap-2 sm:items-end">
+                  <p className="text-[11px] leading-relaxed text-muted-foreground sm:max-w-[16rem] sm:text-right">
+                    Envie este cartão agora para o seu WhatsApp conectado para conferir como o cliente vê o botão.
+                  </p>
+                  <Btn
+                    size="sm"
+                    variant="secondary"
+                    icon={<Send size={13} />}
+                    loading={testingPixButton}
+                    disabled={!connected || !detected.normalizedKey}
+                    onClick={() => void handleTestPixButton()}
+                    tip={
+                      connected
+                        ? "Envia o cartão nativo “Copiar chave Pix” para o número conectado agora."
+                        : "Conecte o WhatsApp da empresa para enviar o teste."
+                    }
+                  >
+                    {testingPixButton ? "Enviando…" : "Testar botão Pix"}
+                  </Btn>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </Card>

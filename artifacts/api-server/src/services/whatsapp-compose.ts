@@ -133,6 +133,27 @@ function pixAttachment(setup: PixSetup, amountCents: number, reference: string, 
   };
 }
 
+/** Constrói o anexo Pix (chave normalizada + BR Code) a partir das configurações do workspace. */
+export function buildPixAttachmentFromSettings(
+  settings: SettingsLike,
+  options: { amountCents?: number; reference?: string; description?: string } = {},
+): { pix: PixAttachment; mode: "native" | "text"; setup: PixSetup } | null {
+  const setup = pixSetup(settings);
+  if (!setup) return null;
+  const amountCents = options.amountCents && options.amountCents > 0 ? options.amountCents : 0;
+  const mode = settings?.pixDeliveryMode !== "text" && setup.valid ? "native" : "text";
+  return {
+    setup,
+    mode,
+    pix: pixAttachment(
+      setup,
+      amountCents,
+      options.reference?.trim() || "PAGAMENTO",
+      options.description?.trim() || "Pagamento Pix",
+    ),
+  };
+}
+
 function billingTemplateKind(kind: BillingKind, daysUntilDue: number): Extract<TemplateKind, "billing_before" | "billing_due" | "billing_overdue"> {
   if (kind !== "manual_billing") return kind;
   if (daysUntilDue > 0) return "billing_before";
@@ -206,22 +227,22 @@ export function composeDirectPixMessage(
   const description = options?.description?.trim() || "Pagamento Pix";
   const mode = settings?.pixDeliveryMode !== "text" && setup.valid ? "native" : "text";
   const { company } = persona(settings);
-  const lines = [
+  const baseLines = [
     `Segue a chave Pix da *${company}* para pagamento:`,
     "",
     `🔑 *Chave Pix* (${setup.typeLabel}): ${setup.keyDisplay}`,
     `👤 *Recebedor*: ${setup.merchantName}`,
     ...(amountCents > 0 ? [`💰 *Valor*: ${money(amountCents)}`] : []),
     "",
-    mode === "native"
-      ? "Para pagar, toque no botão de *Pix* ou copie o código *Pix Copia e Cola* logo abaixo. 👇"
-      : "O código *Pix Copia e Cola* vai na mensagem a seguir. 👇",
   ];
-  const text = lines.join("\n");
+  const textVersion = [...baseLines, "O código *Pix Copia e Cola* vai na mensagem a seguir. 👇"].join("\n");
+  const text = mode === "native"
+    ? [...baseLines, "Para pagar, toque no botão de *Pix* abaixo para copiar a chave. 👇"].join("\n")
+    : textVersion;
   return {
     templateKind: "billing_due",
     text,
-    fallbackText: text,
+    fallbackText: mode === "native" ? textVersion : undefined,
     pix: pixAttachment(setup, amountCents, "PIXDIRETO", description),
     pixMode: mode,
   };

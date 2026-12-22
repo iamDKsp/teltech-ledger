@@ -58,7 +58,15 @@ import {
   unknownVariables,
   type TemplateKind,
 } from "../services/whatsapp-templates";
-import { detectPixKeyType, generatePixPayload, normalizePixKey, PIX_KEY_TYPE_LABEL, type PixKeyType } from "../lib/pix";
+import {
+  detectPixKeyType,
+  formatPixKeyDisplay,
+  generatePixPayload,
+  normalizePixKey,
+  PIX_KEY_TYPE_LABEL,
+  PIX_KEY_TYPE_WHATSAPP,
+  type PixKeyType,
+} from "../lib/pix";
 import { logger } from "../lib/logger";
 
 const router: IRouter = Router();
@@ -435,7 +443,15 @@ router.post("/preview", async (req, res) => {
       fallbackText: preview.fallbackText ?? null,
       footer: preview.footer ?? null,
       pix: preview.pix
-        ? { mode: preview.pixMode, key: preview.pix.key, keyType: preview.pix.keyType, code: preview.pix.code, merchantName: preview.pix.merchantName, amountCents: preview.pix.amountCents }
+        ? {
+            mode: preview.pixMode,
+            key: preview.pix.key,
+            formattedKey: formatPixKeyDisplay(preview.pix.key, preview.pix.keyType),
+            keyType: preview.pix.keyType,
+            code: preview.pix.code,
+            merchantName: preview.pix.merchantName,
+            amountCents: preview.pix.amountCents,
+          }
         : null,
       unknownVariables: unknown,
     });
@@ -643,10 +659,16 @@ router.post("/check-number", async (req, res) => {
 });
 
 const testInput = z.object({
-  kind: z.enum(["connection", ...TEMPLATE_KINDS] as [string, ...string[]]),
+  kind: z.enum(["connection", "pix_button", ...TEMPLATE_KINDS] as [string, ...string[]]),
   target: z.enum(["self", "contact", "custom"]),
   contactId: z.string().uuid().optional(),
   phone: z.string().trim().max(30).optional(),
+  overrides: z.object({
+    pixKey: z.string().trim().max(200).nullable().optional(),
+    pixKeyType: z.enum(PIX_KEY_TYPES).optional(),
+    pixMerchantName: z.string().trim().max(80).nullable().optional(),
+    companyName: z.string().trim().max(40).optional(),
+  }).optional(),
 }).strict();
 
 router.post("/test", async (req, res) => {
@@ -656,7 +678,7 @@ router.post("/test", async (req, res) => {
     res.status(400).json({ error: "Teste inválido" });
     return;
   }
-  const { kind, target, contactId, phone } = parsed.data;
+  const { kind, target, contactId, phone, overrides } = parsed.data;
   try {
     let destination: string | null | undefined;
     let recipientName: string | undefined;
@@ -688,6 +710,7 @@ router.post("/test", async (req, res) => {
       kind: kind as Parameters<typeof sendTestMessage>[1]["kind"],
       phone: destination,
       recipientName,
+      overrides,
     });
     res.json(result);
   } catch (error) {
@@ -854,7 +877,7 @@ router.post("/pix/detect", (req, res) => {
   const parsed = z.object({
     key: z.string().max(200),
     keyType: z.enum(PIX_KEY_TYPES).optional(),
-    merchantName: z.string().max(40).optional(),
+    merchantName: z.string().max(80).optional(),
     merchantCity: z.string().max(25).optional(),
     amountCents: z.number().int().min(0).optional(),
   }).strict().safeParse(req.body);
@@ -877,7 +900,9 @@ router.post("/pix/detect", (req, res) => {
   res.json({
     type: finalType,
     label: finalType ? PIX_KEY_TYPE_LABEL[finalType] : null,
+    whatsappKeyType: resolved ? PIX_KEY_TYPE_WHATSAPP[resolved.type] : null,
     normalizedKey: resolved?.key ?? null,
+    formattedKey: resolved ? formatPixKeyDisplay(resolved.key, resolved.type) : null,
     code,
   });
 });

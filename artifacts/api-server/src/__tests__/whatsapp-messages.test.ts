@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { detectPixKeyType, generatePixPayload, normalizePixKey } from "../lib/pix";
+import {
+  buildNativePixButtonPayload,
+  detectPixKeyType,
+  formatPixKeyDisplay,
+  generatePixPayload,
+  generatePixReferenceId,
+  normalizePixKey,
+} from "../lib/pix";
 import {
   TEMPLATE_KINDS,
   TEMPLATE_META,
@@ -13,7 +20,9 @@ import {
   unknownVariables,
 } from "../services/whatsapp-templates";
 import {
+  buildPixAttachmentFromSettings,
   composeBilling,
+  composeDirectPixMessage,
   composeExpensePaid,
   composeExpenseRegistered,
   composeIncomeRegistered,
@@ -215,5 +224,124 @@ test("composeIncomeRegistered avisa os sócios sobre novas receitas", () => {
   assert.match(income.text, /Empresa Parceira Ltda/);
   assert.match(income.text, /R\$\s*5\.000,00/);
   assert.match(income.text, /Registrado por: Tarcísio/);
+});
+
+test("buildNativePixButtonPayload replica o protocolo nativo exato do WhatsApp (ORDER_WITHOUT_AMOUNT + flow_type NATIVE)", () => {
+  const cases = [
+    { raw: "54.240.232/0001-46", inputType: "cnpj", expectedKey: "54240232000146", expectedType: "CNPJ" },
+    { raw: "529.982.247-25", inputType: "cpf", expectedKey: "52998224725", expectedType: "CPF" },
+    { raw: "(14) 99836-4338", inputType: "PHONE", expectedKey: "+5514998364338", expectedType: "PHONE" },
+    { raw: "Financeiro@Teltech.com.br", inputType: "EMAIL", expectedKey: "financeiro@teltech.com.br", expectedType: "EMAIL" },
+    { raw: "123E4567-E89B-12D3-A456-426614174000", inputType: "EVP", expectedKey: "123e4567-e89b-12d3-a456-426614174000", expectedType: "EVP" },
+  ] as const;
+
+  for (const c of cases) {
+    const built = buildNativePixButtonPayload({
+      key: c.raw,
+      keyType: c.inputType,
+      merchantName: "Teltech Soluções",
+      nowSec: 1_760_000_000,
+      referenceId: "REF12345678",
+    });
+
+    assert.equal(built.key, c.expectedKey);
+    assert.equal(built.keyType, c.expectedType);
+    assert.equal(built.merchantName, "Teltech Soluções");
+    assert.equal(built.referenceId, "REF12345678");
+
+    // Estrutura interactiveMessage limpa (somente nativeFlowMessage com payment_info)
+    assert.deepEqual(Object.keys(built.interactiveMessage), ["nativeFlowMessage"]);
+    assert.equal(built.interactiveMessage.nativeFlowMessage.buttons.length, 1);
+    const btn = built.interactiveMessage.nativeFlowMessage.buttons[0];
+    assert.equal(btn.name, "payment_info");
+
+    const parsedParams = JSON.parse(btn.buttonParamsJson);
+    assert.equal(parsedParams.referral, "chat_attachment");
+    assert.equal(parsedParams.reference_id, "REF12345678");
+    assert.equal(parsedParams.type, "physical-goods");
+    assert.equal(parsedParams.currency, "BRL");
+    assert.equal(parsedParams.additional_note, "");
+    assert.deepEqual(parsedParams.total_amount, { value: 0, offset: 1 });
+    assert.equal(parsedParams.order.status, "payment_requested");
+    assert.equal(parsedParams.order.order_type, "ORDER_WITHOUT_AMOUNT");
+    assert.deepEqual(parsedParams.order.subtotal, { offset: 1, value: 0 });
+    assert.deepEqual(parsedParams.order.items, [
+      {
+        quantity: 0,
+        name: "",
+        retailer_id: "custom-item-1760000000",
+        amount: { offset: 1, value: 0 },
+      },
+    ]);
+    assert.deepEqual(parsedParams.payment_settings, [
+      {
+        type: "pix_static_code",
+        pix_static_code: {
+          key: c.expectedKey,
+          flow_type: "NATIVE",
+          key_type: c.expectedType,
+          merchant_name: "Teltech Soluções",
+        },
+      },
+      {
+        cards: { enabled: false },
+        type: "cards",
+      },
+    ]);
+
+    // Stanza biz exata aceita pelo WhatsApp sem erro 473
+    assert.deepEqual(built.additionalNodes, [
+      {
+        tag: "biz",
+        attrs: {
+          native_flow_name: "payment_info",
+        },
+      },
+    ]);
+  }
+});
+
+test("generatePixReferenceId, formatPixKeyDisplay e validações do botão nativo Pix", () => {
+  const ref = generatePixReferenceId();
+  assert.match(ref, /^[A-Z0-9]{11}$/);
+
+  assert.equal(formatPixKeyDisplay("54240232000146", "CNPJ"), "54.240.232/0001-46");
+  assert.equal(formatPixKeyDisplay("52998224725", "cpf"), "529.982.247-25");
+  assert.equal(formatPixKeyDisplay("+5514998364338", "PHONE"), "+5514998364338");
+
+  const longName = "A".repeat(80);
+  const capped = buildNativePixButtonPayload({ key: "financeiro@teltech.com", merchantName: longName });
+  assert.equal(capped.merchantName.length, 60);
+
+  const fallbackName = buildNativePixButtonPayload({ key: "financeiro@teltech.com", merchantName: "   " });
+  assert.equal(fallbackName.merchantName, "Pix");
+
+  assert.throws(() => buildNativePixButtonPayload({ key: "" }), /Chave Pix não informada/);
+  assert.throws(() => buildNativePixButtonPayload({ key: "123", keyType: "CNPJ" }), /inválida/i);
+});
+
+test("buildPixAttachmentFromSettings e composeDirectPixMessage habilitam botão nativo quando pixDeliveryMode=native", () => {
+  const nativeSettings = {
+    assistantName: "Nexus",
+    companyName: "Teltech",
+    pixKey: "54.240.232/0001-46",
+    pixKeyType: "cnpj",
+    pixMerchantName: "Teltech Soluções",
+    pixDeliveryMode: "native",
+  } as never;
+
+  const built = buildPixAttachmentFromSettings(nativeSettings, { amountCents: 35_000, reference: "tx-1", description: "Mensalidade" });
+  assert.ok(built);
+  assert.equal(built.mode, "native");
+  assert.equal(built.pix.key, "54240232000146");
+  assert.equal(built.pix.keyType, "CNPJ");
+  assert.equal(built.pix.merchantName, "Teltech Soluções");
+
+  const direct = composeDirectPixMessage(nativeSettings, { amountCents: 35_000 });
+  assert.ok(direct);
+  assert.equal(direct.pixMode, "native");
+  assert.match(direct.text, /botão de \*Pix\*/);
+  assert.equal(direct.pix?.keyType, "CNPJ");
+  assert.ok(direct.fallbackText);
 });
 
