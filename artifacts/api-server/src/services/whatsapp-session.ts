@@ -2141,7 +2141,7 @@ async function sendNativePix(
 
 /**
  * Envia exclusivamente o cartão nativo "Copiar chave Pix" do WhatsApp
- * (`payment_info` / `pix_static_code` com `flow_type: "NATIVE"` e `ORDER_WITHOUT_AMOUNT`).
+ * (`payment_info` / `pix_static_code` com `ORDER_WITHOUT_AMOUNT`, sem `flow_type: "NATIVE"`).
  */
 export async function sendWhatsAppPixButton(
   workspaceId: string,

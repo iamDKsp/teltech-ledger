@@ -226,7 +226,7 @@ test("composeIncomeRegistered avisa os sócios sobre novas receitas", () => {
   assert.match(income.text, /Registrado por: Tarcísio/);
 });
 
-test("buildNativePixButtonPayload replica o protocolo nativo exato do WhatsApp (ORDER_WITHOUT_AMOUNT + flow_type NATIVE)", () => {
+test("buildNativePixButtonPayload monta cartão Copiar chave Pix (ORDER_WITHOUT_AMOUNT sem flow_type NATIVE)", () => {
   const cases = [
     { raw: "54.240.232/0001-46", inputType: "cnpj", expectedKey: "54240232000146", expectedType: "CNPJ" },
     { raw: "529.982.247-25", inputType: "cpf", expectedKey: "52998224725", expectedType: "CPF" },
@@ -256,7 +256,7 @@ test("buildNativePixButtonPayload replica o protocolo nativo exato do WhatsApp (
     assert.equal(btn.name, "payment_info");
 
     const parsedParams = JSON.parse(btn.buttonParamsJson);
-    assert.equal(parsedParams.referral, "chat_attachment");
+    assert.equal("referral" in parsedParams, false);
     assert.equal(parsedParams.reference_id, "REF12345678");
     assert.equal(parsedParams.type, "physical-goods");
     assert.equal(parsedParams.currency, "BRL");
@@ -278,7 +278,6 @@ test("buildNativePixButtonPayload replica o protocolo nativo exato do WhatsApp (
         type: "pix_static_code",
         pix_static_code: {
           key: c.expectedKey,
-          flow_type: "NATIVE",
           key_type: c.expectedType,
           merchant_name: "Teltech Soluções",
         },
@@ -288,6 +287,7 @@ test("buildNativePixButtonPayload replica o protocolo nativo exato do WhatsApp (
         type: "cards",
       },
     ]);
+    assert.equal("flow_type" in parsedParams.payment_settings[0].pix_static_code, false);
 
     // Stanza biz exata aceita pelo WhatsApp sem erro 473
     assert.deepEqual(built.additionalNodes, [

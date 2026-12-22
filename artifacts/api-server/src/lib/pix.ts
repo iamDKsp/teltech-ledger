@@ -253,7 +253,6 @@ export interface NativePixButtonPayload {
   keyType: WhatsAppPixKeyType;
   merchantName: string;
   buttonParams: {
-    referral: "chat_attachment";
     reference_id: string;
     type: "physical-goods";
     currency: "BRL";
@@ -274,7 +273,6 @@ export interface NativePixButtonPayload {
         type: "pix_static_code";
         pix_static_code: {
           key: string;
-          flow_type: "NATIVE";
           key_type: WhatsAppPixKeyType;
           merchant_name: string;
         };
@@ -303,9 +301,9 @@ export interface NativePixButtonPayload {
 }
 
 /**
- * Monta o payload nativo exato do cartão "Copiar chave Pix" do WhatsApp
- * (`referral: "chat_attachment"`, `ORDER_WITHOUT_AMOUNT`, `flow_type: "NATIVE"`),
- * idêntico ao botão nativo enviado pelo próprio aplicativo do WhatsApp.
+ * Monta o payload do cartão "Copiar chave Pix" do WhatsApp
+ * (`ORDER_WITHOUT_AMOUNT` + `pix_static_code` sem `flow_type: "NATIVE"`),
+ * para exibir o botão de copiar a chave em vez do fluxo "Pagar com Pix" no WhatsApp.
  */
 export function buildNativePixButtonPayload(input: NativePixButtonInput): NativePixButtonPayload {
   const rawKey = String(input.key ?? "").trim();
@@ -332,7 +330,6 @@ export function buildNativePixButtonPayload(input: NativePixButtonInput): Native
   const referenceId = input.referenceId?.trim() || generatePixReferenceId();
 
   const buttonParams: NativePixButtonPayload["buttonParams"] = {
-    referral: "chat_attachment",
     reference_id: referenceId,
     type: "physical-goods",
     currency: "BRL",
@@ -355,7 +352,6 @@ export function buildNativePixButtonPayload(input: NativePixButtonInput): Native
         type: "pix_static_code",
         pix_static_code: {
           key,
-          flow_type: "NATIVE",
           key_type: keyType,
           merchant_name: merchantName,
         },
