@@ -137,8 +137,30 @@ type Session = {
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   connectTimeoutTimer: ReturnType<typeof setTimeout> | null;
   stopped: boolean;
+  revoked: boolean;
+  isPaired: boolean;
   flushCreds: () => Promise<void>;
+  revokeCreds: () => Promise<void>;
 };
+
+/**
+ * Only flush in-memory Baileys credentials back to PostgreSQL when the session
+ * is paired and has NOT been revoked (`401`/`403`/`500`/`411` or manual logout).
+ * Flushing a revoked session resurrects expired credentials in the database and
+ * traps subsequent manual "Conectar" attempts in a 401 loop without a QR Code.
+ */
+export function shouldFlushSessionCreds(session: {
+  status: SessionStatus;
+  sessionState: WhatsAppSessionState;
+  revoked?: boolean;
+  isPaired?: boolean;
+}): boolean {
+  if (session.revoked) return false;
+  if (session.status === "logged_out" || session.status === "banned") return false;
+  if (session.sessionState === "sessao_expirada" || session.sessionState === "banido") return false;
+  if (!session.isPaired) return false;
+  return true;
+}
 
 type CachedTelemetry = {
   sessionState: WhatsAppSessionState;
@@ -1219,7 +1241,7 @@ export interface ConnectWhatsAppOptions {
 }
 
 async function createSocket(workspaceId: string, options: ConnectWhatsAppOptions = {}): Promise<void> {
-  await finalizing.get(workspaceId);
+  await finalizing.get(workspaceId)?.catch(() => undefined);
   if (!isWhatsAppEncryptionConfigured()) throw new Error("WHATSAPP_SESSION_KEY não configurada ou inválida");
   const existing = sessions.get(workspaceId);
   if (existing && !existing.stopped) {
@@ -1229,7 +1251,15 @@ async function createSocket(workspaceId: string, options: ConnectWhatsAppOptions
   }
 
   const previousAttempt = options.manual ? 0 : (existing?.reconnectAttempt ?? 0);
-  const previousPhone = existing?.phone ?? null;
+  const existingWasRevoked = Boolean(
+    existing &&
+      (existing.revoked ||
+        existing.status === "logged_out" ||
+        existing.status === "banned" ||
+        existing.sessionState === "sessao_expirada" ||
+        existing.sessionState === "banido"),
+  );
+  const previousPhone = existingWasRevoked ? null : (existing?.phone ?? null);
 
   if (existing) {
     existing.stopped = true;
@@ -1242,20 +1272,25 @@ async function createSocket(workspaceId: string, options: ConnectWhatsAppOptions
       existing.connectTimeoutTimer = null;
     }
     await existing.socket.end(undefined).catch(() => undefined);
-    await existing.flushCreds().catch(() => undefined);
+    if (shouldFlushSessionCreds(existing)) {
+      await existing.flushCreds().catch(() => undefined);
+    } else {
+      await existing.revokeCreds().catch(() => undefined);
+    }
   }
 
-  const [{ state, saveCreds }, resolvedVersion] = await Promise.all([
+  const [{ state, saveCreds, revokeCreds }, resolvedVersion] = await Promise.all([
     useEncryptedDbAuthState(workspaceId),
     resolveWhatsAppVersion({ forceRefresh: options.forceVersionRefresh }),
   ]);
+  const initialPaired = isCredsPaired(state.creds);
   const initialPhone = extractPhoneFromCreds(state.creds) ?? previousPhone;
   logger.info(
     {
       workspaceId,
       waVersion: resolvedVersion.version.join("."),
       versionSource: resolvedVersion.source,
-      paired: isCredsPaired(state.creds),
+      paired: initialPaired,
       manual: Boolean(options.manual),
     },
     "Starting WhatsApp Baileys socket",
@@ -1285,7 +1320,10 @@ async function createSocket(workspaceId: string, options: ConnectWhatsAppOptions
     reconnectTimer: null,
     connectTimeoutTimer: null,
     stopped: false,
+    revoked: false,
+    isPaired: initialPaired,
     flushCreds: saveCreds,
+    revokeCreds,
   };
   sessions.set(workspaceId, session);
 
@@ -1327,7 +1365,10 @@ async function createSocket(workspaceId: string, options: ConnectWhatsAppOptions
     if (updatedPhone) {
       session.phone = updatedPhone;
     }
-    if (session.status === "logged_out" || session.status === "banned") return;
+    if (session.revoked || session.status === "logged_out" || session.status === "banned") return;
+    if (isCredsPaired(state.creds)) {
+      session.isPaired = true;
+    }
     void saveCreds().catch((error) => {
       session.lastError = "Falha ao persistir sessão";
       logger.error({ err: error, workspaceId }, "WhatsApp credentials persistence failed");
@@ -1425,6 +1466,7 @@ async function createSocket(workspaceId: string, options: ConnectWhatsAppOptions
       const now = new Date();
       session.status = "connected";
       session.sessionState = "conectado";
+      session.isPaired = true;
       session.qr = null;
       session.phone =
         socket.user?.id?.split(":")[0]?.split("@")[0] ??
@@ -1478,6 +1520,8 @@ async function createSocket(workspaceId: string, options: ConnectWhatsAppOptions
 
       if (classified.isRevoked) {
         session.stopped = true;
+        session.revoked = true;
+        session.isPaired = false;
         const disconnectedDate = new Date(session.disconnectedAt);
         updateMemoryTelemetry(workspaceId, {
           sessionState: classified.sessionState,
@@ -1488,6 +1532,7 @@ async function createSocket(workspaceId: string, options: ConnectWhatsAppOptions
           disconnectCode: classified.code,
         });
         const cleanup = (async () => {
+          await session.revokeCreds().catch(() => undefined);
           await clearWhatsAppAuth(workspaceId, {
             sessionState: classified.sessionState,
             disconnectedAt: disconnectedDate,
@@ -1700,6 +1745,8 @@ export async function disconnectWhatsApp(
   const lastPhone = session?.phone ?? sessionTelemetry.get(workspaceId)?.phone ?? null;
   if (session) {
     session.stopped = true;
+    session.revoked = true;
+    session.isPaired = false;
     session.status = "disconnected";
     session.sessionState = "desconectado";
     session.connectedAt = null;
@@ -1718,8 +1765,8 @@ export async function disconnectWhatsApp(
       logger.warn({ err: error, workspaceId }, "WhatsApp logout request failed");
     }
     await session.socket.end(undefined).catch(() => undefined);
-    await session.flushCreds().catch((error) => {
-      logger.error({ err: error, workspaceId }, "WhatsApp credential flush failed");
+    await session.revokeCreds().catch((error) => {
+      logger.error({ err: error, workspaceId }, "WhatsApp credential revoke drain failed");
     });
   }
   updateMemoryTelemetry(workspaceId, {
@@ -2276,9 +2323,16 @@ export async function stopWhatsAppSessions(): Promise<void> {
     session.stopped = true;
     if (session.reconnectTimer) clearTimeout(session.reconnectTimer);
     if (session.connectTimeoutTimer) clearTimeout(session.connectTimeoutTimer);
-    pending.push(session.socket.end(undefined)
-      .catch(() => undefined)
-      .then(() => session.flushCreds().catch(() => undefined)));
+    pending.push(
+      session.socket
+        .end(undefined)
+        .catch(() => undefined)
+        .then(() =>
+          shouldFlushSessionCreds(session)
+            ? session.flushCreds().catch(() => undefined)
+            : session.revokeCreds().catch(() => undefined),
+        ),
+    );
   }
   sessions.clear();
   await Promise.all(pending);

@@ -126,3 +126,110 @@ test("resolveEffectiveConnectionStatus expõe connecting durante pareamento não
     "disconnected",
   );
 });
+
+test("shouldFlushSessionCreds bloqueia flush de sessões revogadas, expiradas, banidas ou não pareadas", async () => {
+  const { shouldFlushSessionCreds } = await loadSessionModule();
+
+  // Sessão expirada (401) nunca deve regravar credenciais no banco ao reconectar
+  assert.equal(
+    shouldFlushSessionCreds({
+      status: "logged_out",
+      sessionState: "sessao_expirada",
+      revoked: true,
+      isPaired: true,
+    }),
+    false,
+  );
+
+  // Mesmo se flag revoked não estivesse setada, status logged_out ou banned bloqueia flush
+  assert.equal(
+    shouldFlushSessionCreds({
+      status: "logged_out",
+      sessionState: "sessao_expirada",
+      revoked: false,
+      isPaired: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldFlushSessionCreds({
+      status: "banned",
+      sessionState: "banido",
+      revoked: false,
+      isPaired: true,
+    }),
+    false,
+  );
+
+  // Sessão em QR ou handshake ainda não pareada não deve persistir credenciais vazias
+  assert.equal(
+    shouldFlushSessionCreds({
+      status: "qr",
+      sessionState: "aguardando_qr",
+      revoked: false,
+      isPaired: false,
+    }),
+    false,
+  );
+
+  // Sessão pareada conectada ou em desconexão transitória (ex.: 408/428/515) pode fazer flush
+  assert.equal(
+    shouldFlushSessionCreds({
+      status: "connected",
+      sessionState: "conectado",
+      revoked: false,
+      isPaired: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldFlushSessionCreds({
+      status: "disconnected",
+      sessionState: "desconectado",
+      revoked: false,
+      isPaired: true,
+    }),
+    true,
+  );
+});
+
+test("createCredsSaveController drena gravação em voo no revoke e impede regravações posteriores", async () => {
+  const { createCredsSaveController } = await import("../services/whatsapp-auth");
+  const events: string[] = [];
+  let markFirstStarted!: () => void;
+  const firstWriteStarted = new Promise<void>((resolve) => {
+    markFirstStarted = resolve;
+  });
+  let releaseFirstWrite!: () => void;
+
+  const controller = createCredsSaveController(async () => {
+    events.push("write_start");
+    if (events.length === 1) {
+      markFirstStarted();
+      await new Promise<void>((resolve) => {
+        releaseFirstWrite = resolve;
+      });
+    }
+    events.push("write_end");
+  });
+
+  // Inicia 1ª gravação e aguarda ela estar realmente em voo no banco
+  const firstSave = controller.save();
+  await firstWriteStarted;
+
+  // Enfileira 2ª gravação e dispara revoke() (simulando 401 durante creds.update)
+  const secondQueuedSave = controller.save();
+  const revokePromise = controller.revoke().then(() => {
+    events.push("revoked_then_clear_db");
+  });
+
+  // Libera a gravação que já tinha iniciado antes do revoke
+  releaseFirstWrite();
+  await Promise.all([firstSave, secondQueuedSave, revokePromise]);
+
+  // Qualquer tentativa posterior de flush após revoke é ignorada
+  await controller.save();
+
+  assert.equal(controller.isRevoked(), true);
+  assert.deepEqual(events, ["write_start", "write_end", "revoked_then_clear_db"]);
+});

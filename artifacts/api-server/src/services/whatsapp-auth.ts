@@ -90,11 +90,49 @@ export async function readStoredWhatsAppCredsInfo(workspaceId: string): Promise<
   }
 }
 
+export interface CredsSaveController {
+  save: () => Promise<void>;
+  revoke: () => Promise<void>;
+  isRevoked: () => boolean;
+}
+
+/**
+ * Serializes credential writes and provides a permanent `revoke()` fence:
+ * once revoked, no new writes can start and `revoke()` drains any in-flight
+ * write so a subsequent `clearWhatsAppAuth()` can never be overwritten by a
+ * stale `creds.update` or `flushCreds()` call.
+ */
+export function createCredsSaveController(persist: () => Promise<void>): CredsSaveController {
+  let revoked = false;
+  let inFlight: Promise<void> = Promise.resolve();
+
+  const save = (): Promise<void> => {
+    if (revoked) return inFlight.catch(() => undefined);
+    inFlight = inFlight.catch(() => undefined).then(async () => {
+      if (revoked) return;
+      await persist();
+    });
+    return inFlight;
+  };
+
+  const revoke = async (): Promise<void> => {
+    revoked = true;
+    await inFlight.catch(() => undefined);
+  };
+
+  return {
+    save,
+    revoke,
+    isRevoked: () => revoked,
+  };
+}
+
 // Baileys updates Signal keys during sends and receives. Each set call is fully
 // committed before it resolves, so a process restart can restore the session.
 export async function useEncryptedDbAuthState(workspaceId: string): Promise<{
   state: AuthenticationState;
   saveCreds: () => Promise<void>;
+  revokeCreds: () => Promise<void>;
 }> {
   sessionKey();
   const [saved] = await db.select({ credsCiphertext: whatsappConnectionsTable.credsCiphertext })
@@ -183,20 +221,16 @@ export async function useEncryptedDbAuthState(workspaceId: string): Promise<{
     },
   };
 
-  let saveInFlight = Promise.resolve();
-  const saveCreds = () => {
-    saveInFlight = saveInFlight.catch(() => undefined).then(async () => {
-      const credsCiphertext = encrypt(workspaceId, "creds", creds);
-      await db.insert(whatsappConnectionsTable)
-        .values({ workspaceId, credsCiphertext, updatedAt: new Date() })
-        .onConflictDoUpdate({
-          target: whatsappConnectionsTable.workspaceId,
-          set: { credsCiphertext, updatedAt: new Date() },
-        });
-    });
-    return saveInFlight;
-  };
-  return { state, saveCreds };
+  const credsController = createCredsSaveController(async () => {
+    const credsCiphertext = encrypt(workspaceId, "creds", creds);
+    await db.insert(whatsappConnectionsTable)
+      .values({ workspaceId, credsCiphertext, updatedAt: new Date() })
+      .onConflictDoUpdate({
+        target: whatsappConnectionsTable.workspaceId,
+        set: { credsCiphertext, updatedAt: new Date() },
+      });
+  });
+  return { state, saveCreds: credsController.save, revokeCreds: credsController.revoke };
 }
 
 export async function clearWhatsAppAuth(
